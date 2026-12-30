@@ -1,7 +1,7 @@
 //! Strict physical-GPU regression for the planetary placement producer.
 #![cfg(feature = "terrain_scatter")]
 
-#[path = "../src/planet_placement_fixed_math.rs"]
+#[path = "../../src/planet_placement_fixed_math.rs"]
 mod fixed_math;
 
 use std::{convert::Infallible, sync::Arc, time::Duration};

@@ -5,7 +5,7 @@
 fn placement_reset_uses_two_read_write_storage_bindings_and_core_u32_atomics() {
     use wgpu::naga::{AddressSpace, ScalarKind, StorageAccess, TypeInner};
 
-    let source = include_str!("../src/shaders/heightfield_placement_reset.wgsl");
+    let source = include_str!("../../src/shaders/heightfield_placement_reset.wgsl");
     let module = wgpu::naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|error| panic!("placement reset: {}", error.emit_to_string(source)));
     wgpu::naga::valid::Validator::new(
@@ -60,14 +60,14 @@ fn placement_shaders_match_core_integer_binding_and_record_abi() {
     for (name, source, uniform_size, accesses, entries) in [
         (
             "placement source",
-            include_str!("../src/shaders/heightfield_placement_source.wgsl"),
+            include_str!("../../src/shaders/heightfield_placement_source.wgsl"),
             192,
             vec![store],
             vec!["placement_main"],
         ),
         (
             "placement projection",
-            include_str!("../src/shaders/heightfield_placement_project.wgsl"),
+            include_str!("../../src/shaders/heightfield_placement_project.wgsl"),
             128,
             vec![store, load, store, store, store, store],
             vec!["project_main", "finalize_main"],
@@ -133,7 +133,7 @@ fn placement_shaders_match_core_integer_binding_and_record_abi() {
 #[cfg(feature = "gpu")]
 #[test]
 fn field_brush_hierarchy_uses_core_integer_types_and_the_existing_binding_abi() {
-    let source = include_str!("../src/shaders/scatter_field.wgsl");
+    let source = include_str!("../../src/shaders/scatter_field.wgsl");
     let module = wgpu::naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|error| panic!("field parse: {}", error.emit_to_string(source)));
     wgpu::naga::valid::Validator::new(
@@ -179,7 +179,7 @@ fn field_brush_hierarchy_uses_core_integer_types_and_the_existing_binding_abi() 
 #[cfg(feature = "gpu")]
 #[test]
 fn deletion_scatter_uses_core_integer_features_and_exact_binding_access() {
-    let source = include_str!("../src/shaders/scatter_deletion.wgsl");
+    let source = include_str!("../../src/shaders/scatter_deletion.wgsl");
     let module = wgpu::naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|error| panic!("deletion parse: {}", error.emit_to_string(source)));
     wgpu::naga::valid::Validator::new(
@@ -225,7 +225,7 @@ fn deletion_scatter_uses_core_integer_features_and_exact_binding_access() {
 #[cfg(feature = "gpu")]
 #[test]
 fn sdf_lookup_uses_sorted_integer_key_and_packed_sample_abi() {
-    let source = include_str!("../src/shaders/sdf_lookup.wgsl");
+    let source = include_str!("../../src/shaders/sdf_lookup.wgsl");
     let module = wgpu::naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|error| panic!("SDF lookup parse: {}", error.emit_to_string(source)));
     wgpu::naga::valid::Validator::new(
@@ -282,7 +282,7 @@ fn sdf_lookup_uses_sorted_integer_key_and_packed_sample_abi() {
 #[cfg(feature = "gpu")]
 #[test]
 fn sdf_toroidal_lookup_uses_direct_integer_slots_and_packed_sample_abi() {
-    let source = include_str!("../src/shaders/sdf_toroidal_lookup.wgsl");
+    let source = include_str!("../../src/shaders/sdf_toroidal_lookup.wgsl");
     let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|error| {
         panic!(
             "SDF toroidal lookup parse: {}",
@@ -333,7 +333,7 @@ fn sdf_toroidal_lookup_uses_direct_integer_slots_and_packed_sample_abi() {
 #[cfg(feature = "terrain_scatter")]
 #[test]
 fn placement_deletion_uses_the_independent_56_byte_key_abi() {
-    let source = include_str!("../src/shaders/heightfield_placement_deletion.wgsl");
+    let source = include_str!("../../src/shaders/heightfield_placement_deletion.wgsl");
     let module = wgpu::naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|error| panic!("placement deletion parse: {error}"));
     wgpu::naga::valid::Validator::new(
@@ -383,7 +383,7 @@ fn placement_deletion_uses_the_independent_56_byte_key_abi() {
 #[cfg(feature = "terrain_scatter")]
 #[test]
 fn heightfield_scatter_uses_only_core_integer_features_and_six_storage_bindings() {
-    let source = include_str!("../src/shaders/scatter_heightfield.wgsl");
+    let source = include_str!("../../src/shaders/scatter_heightfield.wgsl");
     let module = wgpu::naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|error| panic!("heightfield parse: {}", error.emit_to_string(source)));
     wgpu::naga::valid::Validator::new(
@@ -433,7 +433,7 @@ fn heightfield_scatter_uses_only_core_integer_features_and_six_storage_bindings(
 #[cfg(feature = "gpu")]
 #[test]
 fn proxy_visibility_shader_parses_and_validates() {
-    let source = include_str!("../src/shaders/proxy_visibility.wgsl");
+    let source = include_str!("../../src/shaders/proxy_visibility.wgsl");
     let module =
         wgpu::naga::front::wgsl::parse_str(source).expect("world visibility WGSL must parse");
     let mut validator = wgpu::naga::valid::Validator::new(
@@ -486,32 +486,32 @@ fn world_shaders_validate_and_match_declared_binding_counts() {
     for (name, source, storage, uniform) in [
         (
             "density",
-            include_str!("../src/shaders/proxy_density.wgsl"),
+            include_str!("../../src/shaders/proxy_density.wgsl"),
             4,
             2,
         ),
         (
             "density compact",
-            include_str!("../src/shaders/proxy_compact_density.wgsl"),
+            include_str!("../../src/shaders/proxy_compact_density.wgsl"),
             4,
             1,
         ),
         ("dither", prism_world_gpu::DENSITY_DITHER_WGSL, 0, 0),
         (
             "integer scatter",
-            include_str!("../src/shaders/scatter.wgsl"),
+            include_str!("../../src/shaders/scatter.wgsl"),
             3,
             1,
         ),
         (
             "integer scatter author field",
-            include_str!("../src/shaders/scatter_field.wgsl"),
+            include_str!("../../src/shaders/scatter_field.wgsl"),
             5,
             1,
         ),
         (
             "full-key scatter deletions",
-            include_str!("../src/shaders/scatter_deletion.wgsl"),
+            include_str!("../../src/shaders/scatter_deletion.wgsl"),
             6,
             1,
         ),

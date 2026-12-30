@@ -15,8 +15,8 @@ fn work_budget_is_explicit_and_shader_uses_core_capabilities() {
     // body (see `planet_placement.rs`), so the contract test must parse the same
     // concatenation; parsing the body alone fails on the `I256` alias.
     let source = concat!(
-        include_str!("../src/shaders/planet_placement_u256.wgsl"),
-        include_str!("../src/shaders/planet_placement.wgsl")
+        include_str!("../../src/shaders/planet_placement_u256.wgsl"),
+        include_str!("../../src/shaders/planet_placement.wgsl")
     );
     let module = wgpu::naga::front::wgsl::parse_str(source).expect("planet shader parses");
     wgpu::naga::valid::Validator::new(

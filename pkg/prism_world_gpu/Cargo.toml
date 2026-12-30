@@ -48,6 +48,120 @@ name = "scatter_wind_placement_gpu"
 path = "text/integration/scatter_wind_placement_gpu.rs"
 required-features = ["gpu"]
 
+[[test]]
+name = "density_visibility"
+path = "text/integration/density_visibility.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "gpu_parity"
+path = "text/integration/gpu_parity.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "heightfield_placement"
+path = "text/integration/heightfield_placement.rs"
+required-features = ["terrain_scatter"]
+
+[[test]]
+name = "heightfield_placement_deletion"
+path = "text/integration/heightfield_placement_deletion.rs"
+required-features = ["terrain_scatter"]
+
+[[test]]
+name = "placement_rhi"
+path = "text/integration/placement_rhi.rs"
+required-features = ["placement_rhi"]
+
+[[test]]
+name = "planet_placement"
+path = "text/integration/planet_placement.rs"
+required-features = ["terrain_scatter"]
+
+[[test]]
+name = "planet_placement_deletion"
+path = "text/integration/planet_placement_deletion.rs"
+required-features = ["terrain_scatter"]
+
+[[test]]
+name = "planet_placement_draw"
+path = "text/integration/planet_placement_draw.rs"
+required-features = ["placement_rhi"]
+
+[[test]]
+name = "planet_placement_gpu"
+path = "text/integration/planet_placement_gpu.rs"
+required-features = ["terrain_scatter"]
+
+[[test]]
+name = "planet_placement_rhi"
+path = "text/integration/planet_placement_rhi.rs"
+required-features = ["placement_rhi"]
+
+[[test]]
+name = "planet_placement_u256_gpu"
+path = "text/integration/planet_placement_u256_gpu.rs"
+required-features = ["terrain_scatter"]
+
+[[test]]
+name = "planet_terrain_rhi"
+path = "text/integration/planet_terrain_rhi.rs"
+required-features = ["planet_terrain_rhi"]
+
+[[test]]
+name = "resident_visibility"
+path = "text/integration/resident_visibility.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "scatter_brush_index"
+path = "text/integration/scatter_brush_index.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "scatter_deletion"
+path = "text/integration/scatter_deletion.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "scatter_deletion_composed"
+path = "text/integration/scatter_deletion_composed.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "scatter_field"
+path = "text/integration/scatter_field.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "scatter_generation"
+path = "text/integration/scatter_generation.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "scatter_heightfield"
+path = "text/integration/scatter_heightfield.rs"
+required-features = ["terrain_scatter"]
+
+[[test]]
+name = "sdf_gpu"
+path = "text/integration/sdf_gpu.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "sdf_toroidal_gpu"
+path = "text/integration/sdf_toroidal_gpu.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "terrain_draw"
+path = "text/integration/terrain_draw.rs"
+required-features = ["gpu"]
+
+[[test]]
+name = "wgsl_compile"
+path = "text/integration/wgsl_compile.rs"
+
 [[bench]]
 name = "resident_visibility"
 harness = false

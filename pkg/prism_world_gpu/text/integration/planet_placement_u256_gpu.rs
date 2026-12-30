@@ -1,7 +1,7 @@
 //! Strict physical-GPU parity for the planetary U256 WGSL primitives.
 #![cfg(feature = "terrain_scatter")]
 
-#[path = "../src/planet_placement_fixed_math.rs"]
+#[path = "../../src/planet_placement_fixed_math.rs"]
 mod fixed_math;
 
 use std::time::Duration;
@@ -42,7 +42,7 @@ fn read(context: &GpuContext, buffer: &wgpu::Buffer) -> Vec<u8> {
 }
 
 fn append_shader() -> String {
-    let mut source = include_str!("../src/shaders/planet_placement_u256.wgsl").to_owned();
+    let mut source = include_str!("../../src/shaders/planet_placement_u256.wgsl").to_owned();
     source.push_str(
         r#"
 @group(0) @binding(0) var<storage, read> input_words: array<u32>;

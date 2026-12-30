@@ -1,6 +1,6 @@
 //! Bounded full-chain GPU deletion timings, with complete validation per sample.
 
-#[path = "../tests/support/scatter_deletion.rs"]
+#[path = "../text/integration/support/scatter_deletion.rs"]
 mod support;
 
 use std::time::Instant;

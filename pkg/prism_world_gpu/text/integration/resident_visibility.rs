@@ -589,7 +589,7 @@ fn resident_compact_indices_feed_a_real_indirect_instanced_draw() {
 #[test]
 fn compact_and_test_draw_shaders_validate_without_a_device() {
     for source in [
-        include_str!("../src/shaders/proxy_compact.wgsl"),
+        include_str!("../../src/shaders/proxy_compact.wgsl"),
         DRAW_SHADER,
     ] {
         let module = wgpu::naga::front::wgsl::parse_str(source).expect("resident WGSL parses");
