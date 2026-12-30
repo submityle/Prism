@@ -110,10 +110,10 @@ const TRIANGLE_BYTES: usize = 12;
 const HEIGHT_BYTES: usize = 4;
 
 /// FNV-1a offset basis, used by the state fingerprint.
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// FNV-1a prime, used by the state fingerprint.
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// The ladder node a seam band is being drawn at.
 ///
@@ -1660,7 +1660,7 @@ fn normalise(vector: [f32; 3]) -> Option<[f32; 3]> {
 }
 
 /// The closest point of a triangle to `point` (Ericson's region test).
-fn closest_on_triangle(point: [f64; 3], triangle: [[f64; 3]; 3]) -> [f64; 3] {
+pub(crate) fn closest_on_triangle(point: [f64; 3], triangle: [[f64; 3]; 3]) -> [f64; 3] {
     let [a, b, c] = triangle;
     let ab = subtract(b, a);
     let ac = subtract(c, a);
@@ -1729,23 +1729,23 @@ fn closest_on_triangle(point: [f64; 3], triangle: [[f64; 3]; 3]) -> [f64; 3] {
 }
 
 /// Component-wise subtraction.
-fn subtract(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn subtract(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 /// Dot product.
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// Squared distance between two points.
-fn squared_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn squared_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     let delta = subtract(a, b);
     dot(delta, delta)
 }
 
 /// One FNV-1a step.
-fn fold(hash: u64, value: u64) -> u64 {
+pub(crate) fn fold(hash: u64, value: u64) -> u64 {
     let mut hash = hash ^ value;
     for _ in 0..8 {
         hash = if hash & 1 == 0 {

@@ -69,10 +69,18 @@ mod surface_query_tests;
 #[cfg(test)]
 mod surface_tests;
 mod terrain_collision;
+mod terrain_collision_dc;
+#[cfg(test)]
+#[path = "../text/unit/terrain_collision_dc_tests.rs"]
+mod terrain_collision_dc_tests;
 mod terrain_collision_lod;
 #[cfg(test)]
 #[path = "../text/unit/terrain_collision_lod_tests.rs"]
 mod terrain_collision_lod_tests;
+mod terrain_collision_switch;
+#[cfg(test)]
+#[path = "../text/unit/terrain_collision_switch_tests.rs"]
+mod terrain_collision_switch_tests;
 #[cfg(test)]
 #[path = "../text/unit/terrain_collision_tests.rs"]
 mod terrain_collision_tests;
@@ -209,12 +217,24 @@ pub use terrain_collision::{
     CollisionRayHit, CollisionSeam, CollisionSeamKind, CollisionSeamReceipt, TerrainCollision,
     TerrainCollisionError, TERRAIN_COLLISION_VERSION,
 };
+pub use terrain_collision_dc::{
+    build_dc_collision_lod, dc_collision_pool_fingerprint, DcCollisionClosestPoint,
+    DcCollisionLodError, DcCollisionLodLimits, DcCollisionLodReceipt, DcCollisionLodRepresentation,
+    DcCollisionLodState, DcCollisionLodStats, DC_COLLISION_TRIANGLE_BYTES,
+    DC_COLLISION_VERTEX_BYTES, TERRAIN_COLLISION_DC_VERSION,
+};
 pub use terrain_collision_lod::{
     build_collision_lod, CollisionLodBand, CollisionLodClosestPoint, CollisionLodError,
     CollisionLodLimits, CollisionLodReceipt, CollisionLodRepresentation, CollisionLodState,
     CollisionLodStats, CollisionMorphMode, MorphSample, MorphWeight,
     COLLISION_LOD_DEVICE_RELATIVE_ERROR, COLLISION_LOD_MAX_DELTA, COLLISION_LOD_SAMPLE_BYTES,
     TERRAIN_COLLISION_LOD_VERSION,
+};
+pub use terrain_collision_switch::{
+    CollisionRepresentationKind, CollisionSwitchLimits, CollisionSwitchReceipt,
+    CollisionSwitchState, RegionClosestPoint, RegionCollisionError, RegionCollisionRepresentation,
+    RegionCollisionSwitchError, SwitchAnswer, SwitchHeightSample, SwitchRayHit,
+    TERRAIN_COLLISION_SWITCH_VERSION,
 };
 pub use terrain_material::{
     HeightBand, MaterialBatch, MaterialBudget, MaterialError, MaterialLayer, MaterialLayerRule,
