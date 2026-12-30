@@ -54,6 +54,10 @@ mod scatter_filter_tests;
 mod scatter_placement;
 mod stream_adapter;
 mod surface;
+mod surface_query;
+#[cfg(test)]
+#[path = "../text/unit/surface_query_tests.rs"]
+mod surface_query_tests;
 #[cfg(test)]
 mod surface_tests;
 mod terrain_representation_transition;
@@ -163,6 +167,12 @@ pub use scatter_placement::{
 };
 pub use stream_adapter::{TerrainStreamAdapter, TerrainStreamConfig, TerrainStreamError};
 pub use surface::{SdfSurfaceMesh, SurfaceCost, SurfaceError, SurfaceGeometry, SurfaceLimits};
+pub use surface_query::{
+    HeightfieldLattice, SurfaceClosestPoint, SurfaceHeightSample, SurfaceHeightSource,
+    SurfaceQuery, SurfaceQueryError, SurfaceQueryLimits, SurfaceQueryWork, SurfaceRay,
+    SurfaceRayHit, HEIGHT_INTERPOLATION_ULPS, LATTICE_UNIFORMITY_RELATIVE, RAY_EDGE_SLACK_ULPS,
+    RAY_T_BUCKET_RELATIVE, SURFACE_QUERY_VERSION,
+};
 pub use terrain_representation_transition::{
     predict_transition, switch_representation, RegionRepresentation, RegionSurface,
     RepresentationSwitchReceipt, RepresentationSwitchState, RepresentationTransitionError,
