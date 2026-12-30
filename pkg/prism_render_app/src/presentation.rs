@@ -1677,3 +1677,7 @@ mod view_trace_key_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../text/unit/window_path_evidence.rs"]
+mod window_path_evidence_tests;
