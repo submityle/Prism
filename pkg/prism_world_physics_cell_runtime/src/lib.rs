@@ -31,6 +31,7 @@ mod checksum;
 mod codec;
 mod sdf;
 mod sdf_codec;
+mod streaming;
 mod terrain_codec;
 mod terrain_collision;
 
@@ -50,6 +51,16 @@ pub use sdf::{
 pub use sdf_codec::{
     SdfCellCodec, SdfCellCodecError, SdfCellCodecLimits, SdfCellCodecResource,
     SDF_CELL_CODEC_VERSION,
+};
+pub use streaming::{
+    BudgetDimension, BudgetPolicy, BudgetUsage, CellPriority, DeferralReason, DemandToken,
+    FetchOutcome, PhysicsCellApplyError, PhysicsCellApplyReport, PhysicsCellBudget,
+    PhysicsCellBudgetError, PhysicsCellDeferral, PhysicsCellDemand, PhysicsCellEviction,
+    PhysicsCellFrameReport, PhysicsCellHostSink, PhysicsCellLifecycleError, PhysicsCellLoad,
+    PhysicsCellPlan, PhysicsCellPlanError, PhysicsCellSink, PhysicsCellSinkError,
+    PhysicsCellSource, PhysicsCellStreamError, PhysicsCellStreaming,
+    PhysicsCellStreamingFingerprint, PlanOutcome, PHYSICS_CELL_PLAN_VERSION, WORK_PER_EVICTION,
+    WORK_PER_LOAD,
 };
 pub use terrain_codec::{
     encode_cell_payload, TerrainCollisionCellCodec, TerrainCollisionCodecError,

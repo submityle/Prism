@@ -408,3 +408,6 @@ fn same_coordinator_retries_a_repaired_file_without_losing_old_field() {
 
 #[path = "terrain_cell_collision_runtime.rs"]
 mod terrain_cell_collision_runtime;
+
+#[path = "streaming_host.rs"]
+mod streaming_host;
