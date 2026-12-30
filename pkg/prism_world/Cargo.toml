@@ -23,6 +23,11 @@ simulation = ["dep:prism_world_sim"]
 [dev-dependencies]
 prism_reflect = { path = "../prism_reflect" }
 
+[[test]]
+name = "scene_transaction"
+path = "text/unit/scene_transaction.rs"
+required-features = ["scene_host"]
+
 [[bench]]
 name = "world_tick"
 harness = false

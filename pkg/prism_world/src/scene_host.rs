@@ -468,42 +468,87 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
         &mut self,
         sectors: &[SectorId],
     ) -> Result<(), SceneEcsHostError<P::Error>> {
-        let mut sectors = sectors.to_vec();
-        sectors.sort_unstable();
-        if sectors.windows(2).any(|pair| pair[0] == pair[1]) {
+        let batch = self.stage_cell_batch(sectors, None)?;
+        self.publish_staged_cell_batch(batch);
+        Ok(())
+    }
+
+    /// Stages, replays durable cell state, and atomically publishes a group of
+    /// replacements against one authoritative persistence snapshot.
+    pub fn reload_cells_atomic_with_persistence(
+        &mut self,
+        sectors: &[SectorId],
+        log: &AppendOnlyLog,
+    ) -> Result<(), SceneEcsHostError<P::Error>> {
+        let batch = self.stage_cell_batch(sectors, Some(log))?;
+        self.publish_staged_cell_batch(batch);
+        Ok(())
+    }
+
+    /// Stages a cell reload batch without touching published ownership.
+    ///
+    /// This is the cell half of the unified scene reload transaction; see
+    /// [`crate::scene_transaction::SceneEcsHost::reload_cells_and_trees_atomic`].
+    /// Sectors are sorted first, so both the staging order and the reported
+    /// failure point are independent of caller order. An optional persistence
+    /// log is replayed exactly once for the whole batch and its `next_sequence`
+    /// is reported in the returned batch so every cell of the batch replays
+    /// against the same authoritative snapshot.
+    ///
+    /// On success the previous cells are still authoritative and the caller
+    /// owns the staged replacements: publishing them is infallible, discarding
+    /// them despawns the replacements. On error nothing was published and every
+    /// staged replacement has already been despawned.
+    pub(crate) fn stage_cell_batch(
+        &mut self,
+        sectors: &[SectorId],
+        log: Option<&AppendOnlyLog>,
+    ) -> Result<StagedCellBatch, SceneEcsHostError<P::Error>> {
+        let mut ordered = sectors.to_vec();
+        ordered.sort_unstable();
+        if ordered.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(SceneEcsHostError::DuplicateReloadSector);
         }
-        if let Some(&sector) = sectors
+        if let Some(&sector) = ordered
             .iter()
             .find(|sector| !self.ownership().cells.contains_key(sector))
         {
             return Err(SceneEcsHostError::CellNotLoaded(sector));
         }
-        if sectors.is_empty() {
-            return Ok(());
+        if ordered.is_empty() {
+            return Ok(StagedCellBatch {
+                cells: Vec::new(),
+                snapshot: None,
+            });
         }
-
+        let mut replayed = Vec::new();
+        let mut snapshot = None;
+        if let Some(log) = log {
+            snapshot = Some(log.next_sequence());
+            let world_state = Timeline::replay(&Snapshot::new(0, WorldState::new()), log)
+                .map_err(SceneEcsHostError::PersistenceReplay)?;
+            for &sector in &ordered {
+                replayed.push(self.restore_cell_persistence(sector, &world_state, None)?);
+            }
+        }
+        let mut staged: Vec<StagedCell> = Vec::with_capacity(ordered.len());
         let mut protected_entities: BTreeSet<_> = self
             .ownership()
             .cells
             .values()
             .flat_map(|spawn| spawn.remap().entities().map(|(_, entity)| entity))
             .collect();
-        let mut staged: Vec<(SectorId, SceneSpawn, SceneSpawn, ())> =
-            Vec::with_capacity(sectors.len());
-        for sector in sectors {
-            let previous = self
-                .ownership()
-                .cells
-                .get(&sector)
-                .cloned()
-                .expect("all target cells were validated");
+        for (index, sector) in ordered.iter().copied().enumerate() {
+            let Some(previous) = self.ownership().cells.get(&sector).cloned() else {
+                self.cleanup_staged_cells(&staged);
+                return Err(SceneEcsHostError::CellNotLoaded(sector));
+            };
             let Some(old_root) = previous.root else {
-                self.cleanup_staged_reloads(&staged);
+                self.cleanup_staged_cells(&staged);
                 return Err(SceneEcsHostError::InvalidReloadReplacement(sector));
             };
             let Some(previous_instance) = self.world.get::<SceneInstance>(old_root).cloned() else {
-                self.cleanup_staged_reloads(&staged);
+                self.cleanup_staged_cells(&staged);
                 return Err(SceneEcsHostError::SceneNotAttached(sector));
             };
             let replacement = match self.provider.stage_cell_reload(
@@ -514,7 +559,7 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
             ) {
                 Ok(replacement) => replacement,
                 Err(error) => {
-                    self.cleanup_staged_reloads(&staged);
+                    self.cleanup_staged_cells(&staged);
                     return Err(SceneEcsHostError::Provider(error));
                 }
             };
@@ -528,139 +573,12 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
                 .iter()
                 .any(|candidate| protected_entities.contains(candidate));
             if aliases_live_or_staged {
-                self.cleanup_staged_reloads(&staged);
+                despawn_instance(self.world, &replacement);
+                self.cleanup_staged_cells(&staged);
                 return Err(SceneEcsHostError::AliasedReloadReplacement(sector));
             }
 
             let replacement_valid = replacement.root.is_some_and(|root| {
-                replacement.resolve(LocalEntityId::new(0)) == Some(root)
-                    && self.world.get::<SceneInstance>(root).is_some()
-                    && self.world.entities().contains(root)
-            }) && replacement.remap().entities().all(|(_, entity)| {
-                self.world.entities().contains(entity)
-                    && self
-                        .world
-                        .entities()
-                        .location(entity)
-                        .is_some_and(|location| !location.is_empty())
-            });
-            if !replacement_valid {
-                despawn_instance(self.world, &replacement);
-                self.cleanup_staged_reloads(&staged);
-                return Err(SceneEcsHostError::InvalidReloadReplacement(sector));
-            }
-            if let Some((&residency_id, binding)) =
-                self.ownership().bindings.iter().find(|(_, binding)| {
-                    binding.sector == sector && replacement.resolve(binding.local).is_none()
-                })
-            {
-                let error = SceneEcsHostError::ReloadBindingUnavailable {
-                    residency_id,
-                    sector,
-                    local: binding.local,
-                };
-                despawn_instance(self.world, &replacement);
-                self.cleanup_staged_reloads(&staged);
-                return Err(error);
-            }
-
-            let new_root = replacement.root.expect("replacement root was validated");
-            let Some(mut new_instance) = self.world.get_mut::<SceneInstance>(new_root) else {
-                despawn_instance(self.world, &replacement);
-                self.cleanup_staged_reloads(&staged);
-                return Err(SceneEcsHostError::InvalidReloadReplacement(sector));
-            };
-            new_instance.overrides = previous_instance.overrides.clone();
-            new_instance.persistent = previous_instance.persistent;
-            new_instance.tier = previous_instance.tier;
-            protected_entities.extend(replacement_entities);
-            staged.push((sector, previous, replacement, ()));
-        }
-
-        {
-            let ownership = self.ownership_mut();
-            for (sector, previous, replacement, _) in &staged {
-                ownership.cells.insert(*sector, replacement.clone());
-                ownership.retired_cells.push((*sector, previous.clone()));
-            }
-        }
-        self.retry_retired_cells();
-        Ok(())
-    }
-
-    /// Stages, replays durable cell state, and atomically publishes a group of
-    /// replacements against one authoritative persistence snapshot.
-    pub fn reload_cells_atomic_with_persistence(
-        &mut self,
-        sectors: &[SectorId],
-        log: &AppendOnlyLog,
-    ) -> Result<(), SceneEcsHostError<P::Error>> {
-        let mut sectors = sectors.to_vec();
-        sectors.sort_unstable();
-        if sectors.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(SceneEcsHostError::DuplicateReloadSector);
-        }
-        if let Some(&sector) = sectors
-            .iter()
-            .find(|sector| !self.ownership().cells.contains_key(sector))
-        {
-            return Err(SceneEcsHostError::CellNotLoaded(sector));
-        }
-        if sectors.is_empty() {
-            return Ok(());
-        }
-        let world_state = Timeline::replay(&Snapshot::new(0, WorldState::new()), log)
-            .map_err(SceneEcsHostError::PersistenceReplay)?;
-        let mut persistence = Vec::with_capacity(sectors.len());
-        for &sector in &sectors {
-            let (objects, states, snapshot) =
-                self.restore_cell_persistence(sector, &world_state, None)?;
-            persistence.push((sector, objects, states, snapshot));
-        }
-
-        let mut staged: Vec<(SectorId, SceneSpawn, SceneSpawn, Vec<WorldPersistentId>)> =
-            Vec::with_capacity(sectors.len());
-        let mut protected_entities: BTreeSet<_> = self
-            .ownership()
-            .cells
-            .values()
-            .flat_map(|spawn| spawn.remap().entities().map(|(_, entity)| entity))
-            .collect();
-        for (sector, objects, states, snapshot) in persistence {
-            let previous = self.ownership().cells[&sector].clone();
-            let Some(old_root) = previous.root else {
-                self.cleanup_staged_reloads(&staged);
-                return Err(SceneEcsHostError::InvalidReloadReplacement(sector));
-            };
-            let Some(previous_instance) = self.world.get::<SceneInstance>(old_root).cloned() else {
-                self.cleanup_staged_reloads(&staged);
-                return Err(SceneEcsHostError::SceneNotAttached(sector));
-            };
-            let replacement = match self.provider.stage_cell_reload(
-                self.world,
-                sector,
-                &previous,
-                &previous_instance,
-            ) {
-                Ok(replacement) => replacement,
-                Err(error) => {
-                    self.cleanup_staged_reloads(&staged);
-                    return Err(SceneEcsHostError::Provider(error));
-                }
-            };
-            let replacement_entities: Vec<_> = replacement
-                .remap()
-                .entities()
-                .map(|(_, entity)| entity)
-                .collect();
-            if replacement_entities
-                .iter()
-                .any(|entity| protected_entities.contains(entity))
-            {
-                self.cleanup_staged_reloads(&staged);
-                return Err(SceneEcsHostError::AliasedReloadReplacement(sector));
-            }
-            let valid = replacement.root.is_some_and(|root| {
                 replacement.resolve(LocalEntityId::new(0)) == Some(root)
                     && self.world.get::<SceneInstance>(root).is_some()
                     && self.world.entities().contains(root)
@@ -672,9 +590,9 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
                         .location(*entity)
                         .is_some_and(|location| !location.is_empty())
             });
-            if !valid {
+            if !replacement_valid {
                 despawn_instance(self.world, &replacement);
-                self.cleanup_staged_reloads(&staged);
+                self.cleanup_staged_cells(&staged);
                 return Err(SceneEcsHostError::InvalidReloadReplacement(sector));
             }
             if let Some((&residency_id, binding)) =
@@ -688,52 +606,90 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
                     local: binding.local,
                 };
                 despawn_instance(self.world, &replacement);
-                self.cleanup_staged_reloads(&staged);
+                self.cleanup_staged_cells(&staged);
                 return Err(error);
             }
-            if let Err(error) = self.provider.replay_cell_persistence(
-                self.world,
-                sector,
-                &states,
-                snapshot.as_ref(),
-            ) {
-                despawn_instance(self.world, &replacement);
-                self.cleanup_staged_reloads(&staged);
-                return Err(SceneEcsHostError::Provider(error));
+            let mut persistence_objects = None;
+            if let Some((object_ids, states, scene_snapshot)) = replayed.get(index) {
+                if let Err(error) = self.provider.replay_cell_persistence(
+                    self.world,
+                    sector,
+                    states,
+                    scene_snapshot.as_ref(),
+                ) {
+                    despawn_instance(self.world, &replacement);
+                    self.cleanup_staged_cells(&staged);
+                    return Err(SceneEcsHostError::Provider(error));
+                }
+                persistence_objects = Some(object_ids.clone());
             }
-            let new_root = replacement.root.expect("replacement root was validated");
+            let Some(new_root) = replacement.root else {
+                despawn_instance(self.world, &replacement);
+                self.cleanup_staged_cells(&staged);
+                return Err(SceneEcsHostError::InvalidReloadReplacement(sector));
+            };
             let Some(mut instance) = self.world.get_mut::<SceneInstance>(new_root) else {
                 despawn_instance(self.world, &replacement);
-                self.cleanup_staged_reloads(&staged);
+                self.cleanup_staged_cells(&staged);
                 return Err(SceneEcsHostError::InvalidReloadReplacement(sector));
             };
             instance.overrides = previous_instance.overrides.clone();
             instance.persistent = previous_instance.persistent;
             instance.tier = previous_instance.tier;
             protected_entities.extend(replacement_entities);
-            staged.push((sector, previous, replacement, objects));
+            staged.push(StagedCell {
+                sector,
+                previous,
+                replacement,
+                persistence_objects,
+            });
         }
+        Ok(StagedCellBatch {
+            cells: staged,
+            snapshot,
+        })
+    }
 
+    /// Switches ownership for every staged cell at once.
+    ///
+    /// This is the commit half of a cell reload batch and cannot fail: every
+    /// replacement was already validated during staging. All ownership tokens
+    /// change inside one registry update, so no observer can see a mixture of
+    /// old and new cells; the previous cells are then retired through the
+    /// world-owned retirement queue.
+    pub(crate) fn publish_staged_cell_batch(&mut self, batch: StagedCellBatch) {
+        if batch.cells.is_empty() {
+            return;
+        }
         {
             let ownership = self.ownership_mut();
-            for (sector, previous, replacement, objects) in &staged {
-                ownership.cells.insert(*sector, replacement.clone());
+            for cell in &batch.cells {
                 ownership
-                    .persistence_objects
-                    .insert(*sector, objects.clone());
-                ownership.retired_cells.push((*sector, previous.clone()));
+                    .cells
+                    .insert(cell.sector, cell.replacement.clone());
+                if let Some(objects) = &cell.persistence_objects {
+                    ownership
+                        .persistence_objects
+                        .insert(cell.sector, objects.clone());
+                }
+                ownership
+                    .retired_cells
+                    .push((cell.sector, cell.previous.clone()));
             }
         }
         self.retry_retired_cells();
-        Ok(())
     }
 
-    fn cleanup_staged_reloads<T>(&mut self, staged: &[(SectorId, SceneSpawn, SceneSpawn, T)]) {
-        for (_, _, replacement, _) in staged.iter().rev() {
-            despawn_instance(self.world, replacement);
+    /// Destroys every staged replacement, leaving the previous cells owner.
+    pub(crate) fn discard_staged_cell_batch(&mut self, batch: StagedCellBatch) {
+        self.cleanup_staged_cells(&batch.cells);
+    }
+
+    fn cleanup_staged_cells(&mut self, staged: &[StagedCell]) {
+        for cell in staged.iter().rev() {
+            despawn_instance(self.world, &cell.replacement);
         }
     }
-
     fn reload_cell_with_state(
         &mut self,
         sector: SectorId,
@@ -1092,6 +1048,42 @@ impl<P: SceneEcsProvider> crate::SceneHost for SceneEcsHost<'_, P> {
                 completed,
                 error: SceneEcsHostError::Provider(error),
             })
+    }
+}
+
+/// One fully staged cell replacement inside an atomic reload batch.
+///
+/// A staged cell keeps its previous ownership token alive: publishing is an
+/// infallible ownership switch, discarding only has to despawn the replacement.
+pub(crate) struct StagedCell {
+    /// Sector whose current ownership token is still authoritative.
+    pub(crate) sector: SectorId,
+    /// Ownership token that stays published until the batch commits.
+    pub(crate) previous: SceneSpawn,
+    /// Staged replacement instance that is not published yet.
+    pub(crate) replacement: SceneSpawn,
+    /// Persistence objects to publish with this cell, if the batch replayed a log.
+    pub(crate) persistence_objects: Option<Vec<WorldPersistentId>>,
+}
+
+/// Cell-side staging result of one atomic reload batch.
+///
+/// The batch is the unit of publication: either every staged cell becomes the
+/// owner of its sector in one registry update, or none of them does.
+pub(crate) struct StagedCellBatch {
+    cells: Vec<StagedCell>,
+    snapshot: Option<u64>,
+}
+
+impl StagedCellBatch {
+    /// Sector list in the exact order this batch commits.
+    pub(crate) fn sectors(&self) -> Vec<SectorId> {
+        self.cells.iter().map(|cell| cell.sector).collect()
+    }
+
+    /// Authoritative persistence snapshot the batch replayed, when one was used.
+    pub(crate) fn snapshot(&self) -> Option<u64> {
+        self.snapshot
     }
 }
 

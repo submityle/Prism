@@ -15,6 +15,9 @@ extern crate std;
 #[cfg(feature = "scene_host")]
 pub mod scene_host;
 
+#[cfg(feature = "scene_host")]
+pub mod scene_transaction;
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use prism_world_persist::{AppendOnlyLog, LogError, Transaction};
@@ -39,6 +42,11 @@ pub use scene_host::{
     SceneObjectBinding, ScenePersistenceBatch, ScenePersistenceBridgeError,
     ScenePersistenceCapture, ScenePersistenceRestoreLayout, ScenePersistenceSchema,
     SceneResidencyTransition,
+};
+#[cfg(feature = "scene_host")]
+pub use scene_transaction::{
+    SceneReloadError, SceneReloadOutcome, SceneTreeKey, SceneTreeLedger, SceneTreeReloadFailure,
+    SceneTreeStageError, StagedTreeBatch,
 };
 
 /// Per-frame budgets for the two hot policy paths.
