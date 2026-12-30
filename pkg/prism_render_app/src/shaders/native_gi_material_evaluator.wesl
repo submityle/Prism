@@ -684,12 +684,12 @@ fn native_incident_lighting_is_valid() -> bool {
     let ac=execution_table[base+4u];
     // Mode 1 is the analytic publication without areas, mode 3 is the same
     // publication carrying area emitters, and mode 2 is the oracle. The config
-    // ABI only names 1 and 2, so class 1 accepts header 1 or 3 and class 2
-    // requires the oracle.
+    // names that same class, so a producer that publishes area rows behind a
+    // class which cannot express them is malformed instead of degraded.
     let abi_mode=evaluator_config.lighting_mode;
     if execution_table[base]!=0x50474931u || dc>1024u || pc>1024u || ac>1024u
         || (mode!=1u && mode!=2u && mode!=3u) || ((mode==3u)!=(ac!=0u))
-        || (abi_mode==2u && mode!=2u) || (abi_mode!=2u && mode==2u)
+        || abi_mode!=mode
         || (mode==2u && (dc!=0u || pc!=0u || ac!=0u))
         || execution_table[base+5u]!=0u || execution_table[base+6u]!=0u || execution_table[base+7u]!=0u
         || words-base<24u+dc*8u+pc*20u+ac*28u {return false;}
@@ -819,6 +819,36 @@ fn native_incident_area_source_cosine(row:u32,point:vec3<f32>,direction:vec3<f32
     let radial=native_normalize_or(point-center,native_incident_area_tangent(axis));
     return max(dot(radial,towards_light),0.0);
 }
+
+// One quadrature sample of one area row, spelled exactly like the composite
+// lane's per-sample irradiance (`measure*0.25*cos_source/d²`). A zero
+// illuminance means "no contribution", so degenerate geometry, a zero measure
+// or a back-facing source can never leak a NaN or a negative lobe into a
+// response.
+fn native_incident_area_direct_sample(
+    row:u32,
+    sample:u32,
+    measure:f32,
+    energy:vec3<f32>,
+    visibility:f32,
+    point:vec3<f32>,
+) -> DirectLightSample {
+    var out: DirectLightSample;
+    out.direction=vec3<f32>(0.0,1.0,0.0);
+    out.illuminance=vec3<f32>(0.0);
+    out.visibility=0.0;
+    if !finite(measure)||measure<=0.0 {return out;}
+    let position=native_incident_area_sample(row,sample);
+    let delta=position-point;let d2=dot(delta,delta);
+    if !finite(d2)||d2<=1e-8 {return out;}
+    let direction=delta*inverseSqrt(d2);
+    let source_cosine=native_incident_area_source_cosine(row,position,direction);
+    if source_cosine<=0.0 {return out;}
+    out.direction=direction;
+    out.illuminance=energy*(measure*0.25*source_cosine/d2);
+    out.visibility=visibility;
+    return out;
+}
 const NATIVE_INCIDENT_NO_PUNCTUAL: u32 = 0xFFFFFFFFu;
 
 // The light-tree seam. A build that binds a hierarchy replaces both bodies
@@ -836,6 +866,10 @@ fn native_incident_context(frame:RegisteredFrame,position:vec3<f32>) -> Register
     lighting.frame=frame;lighting.world_position=position;
     lighting.directional_count=native_incident_directional_count();lighting.punctual_count=native_incident_punctual_count();
     lighting.punctual_count=native_incident_selection_count(lighting);
+    // Area emitters are published as their own rows, so a registered program
+    // reads them through `registered_area` instead of having them folded into
+    // the directional/punctual counts it already loops over.
+    lighting.area_count=native_incident_area_count();
     lighting.specular_weight=vec3<f32>(1.0);lighting.environment.exposure=1.0;
     lighting.environment.directional_count=lighting.directional_count;
     lighting.environment.punctual_count=lighting.punctual_count;
@@ -883,7 +917,27 @@ fn registered_area(lighting: RegisteredLightingContext, index: u32) -> Registere
     invalid.shape = 0xffffffffu;
     invalid.two_sided = 0u;
     invalid.pad0 = 0u;
-    return invalid;
+    // Areas are published as their own rows directly after the punctual rows.
+    // An index past the published count, or a row that does not fit the packed
+    // suffix, yields the invalid record rather than an out-of-bounds read.
+    if index >= lighting.area_count { return invalid; }
+    let row = native_incident_area_base() + index * 28u;
+    if row + 28u > arrayLength(&execution_table) { return invalid; }
+    // Field-for-field the same record the composite lane publishes
+    // (`lighting_gpu.rs` `registered_area`): origin, range, radiance with its
+    // intensity, the rectangle axes and half extents, and the kind/visibility
+    // words. `radius`/`pad0` stay zero in both lanes.
+    return RegisteredArea(
+        native_incident_f32(row), native_incident_f32(row + 1u), native_incident_f32(row + 2u),
+        native_incident_f32(row + 23u),
+        native_incident_f32(row + 16u), native_incident_f32(row + 17u), native_incident_f32(row + 18u),
+        native_incident_f32(row + 19u),
+        native_incident_f32(row + 8u), native_incident_f32(row + 9u), native_incident_f32(row + 10u),
+        native_incident_f32(row + 20u),
+        native_incident_f32(row + 12u), native_incident_f32(row + 13u), native_incident_f32(row + 14u),
+        native_incident_f32(row + 21u),
+        execution_table[row + 24u], execution_table[row + 25u], 0.0, 0u,
+    );
 }
 
 fn registered_custom_word(custom: RegisteredCustomData, index: u32) -> u32 {
@@ -1296,6 +1350,22 @@ fn native_builtin_response(
             let incident=registered_light(lighting,i);if incident.valid==0.0 {continue;}
             out.direct+=stylized_direct(direct_surface,frame,DirectLightSample(incident.direction,incident.illuminance,incident.visibility),stylized);
         }
+        // Area emitters reach the stylized branch as the same quadrature
+        // samples the OpenPBR branch below consumes. Skipping them would make
+        // the stylized response darker than the physical one on the exact same
+        // publication, which is the energy hole this branch used to have.
+        for(var i=0u;i<native_incident_area_count();i++) {
+            let row=native_incident_area_base()+i*28u;
+            let measure=native_incident_area_measure(row);
+            if !finite(measure)||measure<=0.0 {continue;}
+            let visibility=clamp(f32(execution_table[row+25u]),0.0,1.0);
+            let energy=native_incident_vec3(row+16u);
+            for(var s=0u;s<4u;s++) {
+                let sample=native_incident_area_direct_sample(row,s,measure,energy,visibility,world_position);
+                if all(sample.illuminance==vec3<f32>(0.0)) {continue;}
+                out.direct+=stylized_direct(direct_surface,frame,sample,stylized);
+            }
+        }
         out.emission = surface.emissive;
         out.alpha = alpha;
         let response = out.direct + out.emission;
@@ -1324,15 +1394,10 @@ fn native_builtin_response(
         let visibility=clamp(f32(execution_table[row+25u]),0.0,1.0);
         let energy=native_incident_vec3(row+16u);
         for(var s=0u;s<4u;s++) {
-            let point=native_incident_area_sample(row,s);
-            let delta=point-world_position;let d2=dot(delta,delta);
-            if !finite(d2)||d2<=1e-8 {continue;}
-            let direction=delta*inverseSqrt(d2);
-            let source_cosine=native_incident_area_source_cosine(row,point,direction);
-            if source_cosine<=0.0 {continue;}
-            let illuminance=energy*(measure*0.25*source_cosine/d2);
+            let sample=native_incident_area_direct_sample(row,s,measure,energy,visibility,world_position);
+            if all(sample.illuminance==vec3<f32>(0.0)) {continue;}
             let channels=principled_direct_channels_with(
-                surface,frame,DirectLightSample(direction,illuminance,visibility),pre);
+                surface,frame,sample,pre);
             out.direct+=channels.direct;out.transmission+=channels.transmission;
         }
     }

@@ -1062,9 +1062,11 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
         inputs: &'a crate::lighting::ExtractedLightingInputs,
     ) -> Self {
         self.incident_lighting = NativeGiIncidentLighting::Analytic(inputs);
-        // The config ABI only names modes 1 and 2, so it carries the capability
-        // class while the packed suffix header carries the finer mode.
-        self.config.lighting_mode = self.incident_lighting.config_mode();
+        // The config names the exact publication class, including the class
+        // that carries area emitters, so the shader can require the header and
+        // the config to agree instead of inferring capability from a coarse
+        // `analytic` bucket.
+        self.config.lighting_mode = self.incident_lighting.mode();
         self
     }
 
@@ -1114,7 +1116,7 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
         // Common metadata admission is followed by the actual resource/owner
         // checks below; a logical heap count alone never proves a binding.
         if self.config.validate().is_err()
-            || self.config.lighting_mode != self.incident_lighting.config_mode()
+            || self.config.lighting_mode != self.incident_lighting.mode()
         {
             return Err(TraceGpuError::InvalidMaterialEvaluator);
         }

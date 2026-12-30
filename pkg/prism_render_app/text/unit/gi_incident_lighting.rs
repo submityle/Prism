@@ -346,6 +346,33 @@ fn incident_area_suffix_publishes_one_fixed_record_per_emitter() {
     assert_eq!(&packed[base + 26..base + 28], &[0, 0]);
 }
 
+/// The evaluator config and the packed header must name the same publication
+/// class, and an area-free publication must keep the historical mode-1 bytes.
+/// This is the regression guard for "no area emitters is bit-identical": the
+/// capability word is the only difference, and no directional or punctual row
+/// moves when it is set.
+#[test]
+fn incident_mode_names_exactly_the_published_area_capability() {
+    use NativeGiIncidentLighting as Source;
+    let area_free = scene();
+    assert_eq!(Source::Unavailable.mode(), 0);
+    assert_eq!(Source::Analytic(&area_free).mode(), 1);
+    let mut with_area = scene();
+    with_area.areas.push(rect_light());
+    assert_eq!(Source::Analytic(&with_area).mode(), 3);
+
+    let mut plain = Vec::new();
+    Source::Analytic(&area_free).append(&mut plain).unwrap();
+    assert_eq!(&plain[..5], &[incident_lighting::MAGIC, 1, 2, 2, 0]);
+    assert_eq!(plain.len(), incident_lighting::suffix_words(2, 2, 0));
+
+    let mut packed = Vec::new();
+    Source::Analytic(&with_area).append(&mut packed).unwrap();
+    assert_eq!(&packed[..5], &[incident_lighting::MAGIC, 3, 2, 2, 1]);
+    assert_eq!(&packed[8..plain.len()], &plain[8..]);
+    assert_eq!(packed.len(), plain.len() + 28);
+}
+
 /// D1: the CPU oracle integrates the composite lane's four-sample quadrature.
 /// Every expectation below is analytic, not a copy of the implementation.
 #[test]
@@ -606,6 +633,103 @@ fn hardware_scene_lights_drive_registered_programs() {
 #[test]
 fn hardware_scene_lights_drive_npr_with_published_style_controls() {
     run_scene(Arm::Npr);
+}
+
+/// D2: the stylized branch integrates the same four-sample area quadrature as
+/// the OpenPBR branch. Without it a stylized material would be strictly darker
+/// than a physical one on the exact same publication — the energy hole this
+/// branch used to have. `bands = 4` keeps every sample's band fraction at
+/// 0.01/0.19..0.21/0.91, outside the softstep window, so the expectation can
+/// never straddle a band boundary and the comparison is meaningful.
+#[test]
+fn hardware_npr_area_emitters_match_the_stylized_oracle() {
+    let mut input = ExtractedLightingInputs::default();
+    input.stylized = scene().stylized;
+    input.stylized.bands = 4;
+    input.areas = vec![rect_light()];
+    let expected = expected(&input, Arm::Npr);
+    assert!(
+        expected.iter().all(|rgb| rgb.iter().any(|v| *v > 1.0e-3)),
+        "the stylized expectation must actually carry the area emitter"
+    );
+    run_hardware_material_evaluator_geometry_probe(
+        material(),
+        1 << prism_render_material::ClosureKind::Emission as u32,
+        String::new(),
+        &expected,
+        false,
+        None,
+        None,
+        None,
+        Some(SceneProbe {
+            inputs: &input,
+            arm: Arm::Npr,
+            corruption: None,
+            coverage: None,
+        }),
+    );
+}
+
+/// D1: a registered program reads the published area rows through
+/// `registered_area`. The body sums `radiance * intensity * half extents`, so
+/// it only matches when the row offsets, the 28-word stride and the field
+/// mapping are the published ones; a single misplaced word changes the sum.
+/// One past the published count must return the invalid record (all words zero,
+/// `shape == 0xffffffff`), so an out-of-range read contributes nothing instead
+/// of reaching a neighboring row.
+#[test]
+fn hardware_registered_programs_read_published_area_rows() {
+    let mut second = rect_light();
+    second.origin = [1.0, 0.0, 3.0, 0.0];
+    second.radiance = [0.25, 0.5, 1.0, 2.0];
+    second.shape = [0.3, 0.7, 0.0, 0.0];
+    let mut input = ExtractedLightingInputs::default();
+    input.areas = vec![rect_light(), second];
+    let body = "var rgb=vec3<f32>(0.0);\
+for(var i=0u;i<lighting.area_count;i++){\
+let a=registered_area(lighting,i);\
+rgb+=vec3<f32>(a.color_x,a.color_y,a.color_z)*a.intensity*(a.half_width*a.half_height);}\
+let past=registered_area(lighting,lighting.area_count);\
+if past.shape!=0xffffffffu||past.intensity!=0.0||past.half_width!=0.0 {rgb+=vec3<f32>(1.0e6);}\
+return RegisteredResponse(rgb,vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),surface.sample.emissive,1.0);";
+    let link = prism_render_material::response_source::linked_registered_response_wgsl(&[
+        prism_render_material::response_source::RegisteredResponseSource::new(
+            23,
+            vec![body.into(); 3],
+        ),
+    ]);
+    let emissive = prism_render_shading::surface_sample_from_parameters(&material()).emissive;
+    // An area-free publication must leave the response at the emission value:
+    // no row is published and the accessor still answers with the invalid
+    // record, never with a NaN or a neighboring row.
+    for scene_input in [input, ExtractedLightingInputs::default()] {
+        let gain: [f32; 3] = core::array::from_fn(|channel| {
+            scene_input
+                .areas
+                .iter()
+                .map(|light| {
+                    light.radiance[channel] * light.radiance[3] * light.shape[0] * light.shape[1]
+                })
+                .sum()
+        });
+        let expected = vec![core::array::from_fn(|c| emissive[c] + gain[c]); 3];
+        run_hardware_material_evaluator_geometry_probe(
+            material(),
+            1 << prism_render_material::ClosureKind::Emission as u32,
+            link.clone(),
+            &expected,
+            false,
+            None,
+            None,
+            None,
+            Some(SceneProbe {
+                inputs: &scene_input,
+                arm: Arm::Registered,
+                corruption: None,
+                coverage: None,
+            }),
+        );
+    }
 }
 
 /// Runtime layer fields and textures are integrated per incident direction,

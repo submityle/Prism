@@ -82,9 +82,14 @@ impl<'a> NativeGiIncidentLighting<'a> {
         }
     }
 
-    /// The mode stored in the packed header. Mode 3 marks an analytic
-    /// publication that also carries area emitters; modes 1 and 2 keep their
-    /// historical meaning so the shader's oracle branch stays byte-identical.
+    /// The mode stored in the packed header and in the evaluator config.
+    ///
+    /// Mode 3 marks an analytic publication that also carries area emitters;
+    /// modes 1 and 2 keep their historical meaning so the shader's oracle
+    /// branch stays byte-identical. The config ABI names the same value
+    /// (`NativeGiMaterialEvaluatorConfig::lighting_mode` accepts `1 | 2 | 3`),
+    /// so a producer can never publish area rows behind a class that cannot
+    /// express them.
     pub(super) fn mode(self) -> u32 {
         match self {
             Self::Unavailable => 0,
@@ -97,20 +102,6 @@ impl<'a> NativeGiIncidentLighting<'a> {
             }
             #[cfg(test)]
             Self::UnitNormalProbe => 2,
-        }
-    }
-
-    /// The mode the evaluator config ABI can name (1 analytic, 2 oracle).
-    ///
-    /// The architecture config still rejects any mode outside `1 | 2`
-    /// (`prism_render_architecture/src/ray_scene/native_material_evaluator.rs:212`),
-    /// so the config carries the capability class while the suffix header
-    /// carries the finer mode. Areas therefore reach the shader as header mode
-    /// 3 behind a class-1 config.
-    pub(super) fn config_mode(self) -> u32 {
-        match self.mode() {
-            3 => 1,
-            mode => mode,
         }
     }
 

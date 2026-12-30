@@ -147,8 +147,13 @@ pub struct NativeGiMaterialEvaluatorConfig {
     pub texture_slot_count: u32,
     /// Number of words in the VT page table.
     pub vt_page_table_word_count: u32,
-    /// Explicit incident source: 1 is analytic scene input, 2 a test oracle.
-    /// Zero is unavailable and cannot authorize a material dispatch.
+    /// Explicit incident source: 1 is analytic scene input without area
+    /// emitters, 3 the same publication carrying area emitters, 2 a test
+    /// oracle. Zero is unavailable and cannot authorize a material dispatch.
+    ///
+    /// The value names the capability class of the publication, so a consumer
+    /// that only understands modes 1/2 rejects mode 3 instead of silently
+    /// dropping the area rows the producer published.
     pub lighting_mode: u32,
     /// Keeps the uniform at the declared 16-word ABI size.
     pub _padding: [u32; 2],
@@ -209,7 +214,7 @@ impl NativeGiMaterialEvaluatorConfig {
         {
             return Err(NativeGiMaterialEvaluatorConfigError::InvalidVtPageTableLayout);
         }
-        if !matches!(self.lighting_mode, 1 | 2) {
+        if !matches!(self.lighting_mode, 1 | 2 | 3) {
             return Err(
                 NativeGiMaterialEvaluatorConfigError::UnsupportedLightingMode(self.lighting_mode),
             );
@@ -560,6 +565,23 @@ mod tests {
             Ok(()),
             "metadata admission does not replace the consumer's heap-owner proof"
         );
+
+        // The lighting class names the publication's capability, so the class
+        // carrying area emitters is admissible and anything unnamed stays
+        // fail-closed.
+        config.lighting_mode = 3;
+        assert_eq!(
+            config.validate(),
+            Ok(()),
+            "mode 3 is the analytic publication with area emitters"
+        );
+        for unsupported in [0, 4, u32::MAX] {
+            config.lighting_mode = unsupported;
+            assert_eq!(
+                config.validate(),
+                Err(NativeGiMaterialEvaluatorConfigError::UnsupportedLightingMode(unsupported))
+            );
+        }
     }
 
     #[test]
