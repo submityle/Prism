@@ -28,6 +28,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "mmap")]
+mod backpressure;
 pub mod block;
 mod budget;
 mod chunk;
@@ -45,8 +47,12 @@ mod payload;
 mod range_batch;
 mod range_source;
 mod reader;
+#[cfg(feature = "mmap")]
+mod stream_decode;
 mod writer;
 
+#[cfg(feature = "mmap")]
+pub use backpressure::{StreamDecodeLimits, StreamPressureStats};
 pub use block::{
     BlockCodec, BlockDecodeBackend, BlockDecodePath, BlockDecodeReport, BlockDecodeRequest,
     BlockDecodeSummary, CpuBlockDecodeBackend,
@@ -101,6 +107,11 @@ pub use range_source::{
 pub use reader::ContainerReader;
 #[cfg(feature = "mmap")]
 pub use reader::{EntryStreamStatus, MmapV2DirectoryView};
+#[cfg(feature = "mmap")]
+pub use stream_decode::{
+    classify_stream_codec, IncrementalDelivery, IncrementalPath, IncrementalReport,
+    StreamDecodeStats, StreamSupport,
+};
 pub use writer::{ContainerWriter, WriteEntry};
 
 /// A strict [`prism_asset::AssetReader`] backed by an owned runtime manifest

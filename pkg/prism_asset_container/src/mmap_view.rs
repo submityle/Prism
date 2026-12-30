@@ -20,9 +20,13 @@ use crate::format::{
 use crate::patch_apply::{
     PatchLimits, PatchView, INCREMENTAL_PATCH_HEADER_SIZE, INCREMENTAL_PATCH_MAGIC,
 };
+use crate::stream_decode::{
+    classify_stream_codec, IncrementalDelivery, IncrementalPath, IncrementalReport,
+    StreamDecodeStats, StreamSupport, StreamingDecoder,
+};
 use crate::{
     CellPayload, ContainerReadBudget, MmapRangeSource, PayloadCacheLimits, PayloadCacheStats,
-    PayloadDeliveryStats, RangeSource, SharedChunk,
+    PayloadDeliveryStats, RangeSource, SharedChunk, StreamDecodeLimits,
 };
 
 use super::decode_chunk_source;
@@ -43,6 +47,7 @@ pub struct MmapV2DirectoryView {
     budget: ContainerReadBudget,
     patch: Option<PatchView>,
     delivery: Arc<DeliveryCache>,
+    stream: Arc<StreamingDecoder>,
 }
 
 /// Cumulative delivery counters, shared by every clone of a view.
@@ -767,6 +772,10 @@ impl MmapV2DirectoryView {
             budget,
             patch,
             delivery: Arc::new(DeliveryCache::default()),
+            stream: Arc::new(StreamingDecoder::new(
+                StreamDecodeLimits::default(),
+                PayloadCacheLimits::default(),
+            )),
         })
     }
 
@@ -1039,6 +1048,175 @@ impl MmapV2DirectoryView {
         }
     }
 
+    /// Delivers one validated entry by decoding only the bytes it needs.
+    ///
+    /// This is the on-demand alternative to [`Self::entry_payload`]. A `Raw`
+    /// chunk, and a `BlockDeflate` chunk whose covering blocks all store their
+    /// bytes raw, still deliver a window of the mapping with no decode. Everything
+    /// else is inflated for the entry's own window only:
+    ///
+    /// - A whole-chunk `Deflate` stream is read forward from the chunk start until
+    ///   the entry's last byte, discarding the prefix and never inflating the
+    ///   chunk tail, so a small entry in a large chunk costs a small decode. The
+    ///   returned [`IncrementalReport::decoded_bytes`] is the number of bytes the
+    ///   inflater had to produce, which is what makes that saving assertable.
+    /// - A `BlockDeflate` chunk decodes only the blocks covering the entry
+    ///   ([`BlockIndex::decode_range_with_backend_report`]), and the report counts
+    ///   the bytes those blocks decode — the whole chunk is never decoded.
+    ///
+    /// Windows are retained in a bounded least-recently-used cache and deduplicated
+    /// in flight, so repeating the request costs no decode. Every decode is
+    /// admitted against [`StreamDecodeLimits`] first; a request over a ceiling is
+    /// refused with [`ContainerError::ResourceLimit`] before any read or
+    /// allocation, which is the backpressure signal
+    /// [`Self::stream_decode_stats`] also exposes.
+    ///
+    /// The delivered bytes are checked against the directory checksum of the
+    /// entry. The chunk checksum is deliberately not checked here: verifying it
+    /// would require decoding the whole chunk, which is the cost this path exists
+    /// to avoid. Block windows are additionally covered by per-block checksums.
+    ///
+    /// A codec and backend combination that cannot decode incrementally returns
+    /// [`IncrementalDelivery::NotStreamable`] without decoding anything, and is
+    /// counted in [`StreamDecodeStats::not_streamable`]; it never falls back to a
+    /// silent whole-chunk decode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerError::MissingAsset`] for an unknown GUID,
+    /// [`ContainerError::OutOfBounds`] or [`ContainerError::Truncated`] when a
+    /// validated range falls outside the mapping,
+    /// [`ContainerError::HashMismatch`] when the bytes no longer match the
+    /// directory checksum, and [`ContainerError::ResourceLimit`] when a streaming
+    /// ceiling refuses the decode.
+    pub fn entry_payload_incremental(
+        &self,
+        guid: StableGuid,
+    ) -> Result<IncrementalDelivery, ContainerError> {
+        self.entry_payload_incremental_with_backend(guid, &crate::block::CpuBlockDecodeBackend)
+    }
+
+    /// Delivers one validated entry incrementally using an explicit block backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same variants as [`Self::entry_payload_incremental`], plus
+    /// whatever the block backend reports.
+    pub fn entry_payload_incremental_with_backend(
+        &self,
+        guid: StableGuid,
+        block_decode_backend: &dyn BlockDecodeBackend,
+    ) -> Result<IncrementalDelivery, ContainerError> {
+        if let Some(patch) = &self.patch {
+            if let Some(payload) = patch.payload(guid) {
+                let bytes = payload.to_vec();
+                let delivered =
+                    u64::try_from(bytes.len()).map_err(|_| ContainerError::IntegerOverflow)?;
+                return Ok(IncrementalDelivery::Delivered {
+                    payload: CellPayload::Owned(bytes),
+                    report: IncrementalReport {
+                        path: IncrementalPath::Inline,
+                        decoded_bytes: 0,
+                        delivered_bytes: delivered,
+                        chunk_raw_bytes: 0,
+                        blocks: 0,
+                    },
+                });
+            }
+            if patch.is_deleted(guid) {
+                return Err(ContainerError::MissingAsset(guid));
+            }
+        }
+        let entry = self.entry(guid).ok_or(ContainerError::MissingAsset(guid))?;
+        let chunk = self
+            .chunk(entry.chunk_id)
+            .ok_or(ContainerError::InvalidDirectory)?;
+        if let StreamSupport::NotStreamable { codec } =
+            classify_stream_codec(chunk.codec, block_decode_backend)
+        {
+            self.stream.count_not_streamable();
+            return Ok(IncrementalDelivery::NotStreamable { codec });
+        }
+        if chunk.codec == Codec::Raw {
+            let start = chunk
+                .offset
+                .checked_add(entry.raw_offset)
+                .ok_or(ContainerError::IntegerOverflow)?;
+            let range = self.mapped_window(start, &entry)?;
+            DeliveryCounters::bump(&self.delivery.stats.mapped_windows);
+            return Ok(self.mapped_incremental(range, &entry, chunk.raw_len));
+        }
+        let index = if chunk.codec == Codec::BlockDeflate {
+            Some(self.block_index(chunk)?)
+        } else {
+            None
+        };
+        if let Some(index) = &index
+            && let Some(stored_offset) = index.identity_window(entry.raw_offset, entry.raw_len)?
+        {
+            let start = chunk
+                .offset
+                .checked_add(stored_offset)
+                .ok_or(ContainerError::IntegerOverflow)?;
+            let range = self.mapped_window(start, &entry)?;
+            DeliveryCounters::bump(&self.delivery.stats.mapped_windows);
+            return Ok(self.mapped_incremental(range, &entry, chunk.raw_len));
+        }
+        let window = entry.raw_offset
+            ..entry
+                .raw_offset
+                .checked_add(entry.raw_len)
+                .ok_or(ContainerError::IntegerOverflow)?;
+        let delivery = self.stream.window(
+            self.source.as_ref(),
+            &chunk,
+            index.as_deref(),
+            window,
+            &self.budget,
+            block_decode_backend,
+        )?;
+        let len = usize::try_from(entry.raw_len).map_err(|_| ContainerError::IntegerOverflow)?;
+        if delivery.bytes.len() != len {
+            return Err(ContainerError::LengthMismatch);
+        }
+        if blake3::hash(delivery.bytes.bytes()).as_bytes() != &entry.hash {
+            return Err(ContainerError::HashMismatch);
+        }
+        DeliveryCounters::bump(&self.delivery.stats.streamed_entries);
+        Ok(IncrementalDelivery::Delivered {
+            payload: CellPayload::shared(delivery.bytes, 0..len),
+            report: IncrementalReport {
+                path: IncrementalPath::Windowed,
+                decoded_bytes: delivery.decoded_bytes,
+                delivered_bytes: entry.raw_len,
+                chunk_raw_bytes: chunk.raw_len,
+                blocks: delivery.blocks,
+            },
+        })
+    }
+
+    /// Wraps one verified mapping window as an incremental delivery report.
+    fn mapped_incremental(
+        &self,
+        range: Range<usize>,
+        entry: &EntryInfo,
+        chunk_raw_len: u64,
+    ) -> IncrementalDelivery {
+        IncrementalDelivery::Delivered {
+            payload: CellPayload::Mapped {
+                source: Arc::clone(&self.source),
+                range,
+            },
+            report: IncrementalReport {
+                path: IncrementalPath::Mapped,
+                decoded_bytes: 0,
+                delivered_bytes: entry.raw_len,
+                chunk_raw_bytes: chunk_raw_len,
+                blocks: 0,
+            },
+        }
+    }
+
     /// Returns the cumulative delivery counters of this view.
     ///
     /// Clones of a view share the counters, so a reader that hands out clones
@@ -1061,7 +1239,9 @@ impl MmapV2DirectoryView {
     /// view that is already in use would leave its clones on the old cache.
     #[must_use]
     pub fn with_payload_cache_limits(mut self, limits: PayloadCacheLimits) -> Self {
+        let stream_limits = self.stream.limits();
         self.delivery = Arc::new(DeliveryCache::new(limits));
+        self.stream = Arc::new(StreamingDecoder::new(stream_limits, limits));
         self
     }
 
@@ -1075,7 +1255,8 @@ impl MmapV2DirectoryView {
         self.delivery.snapshot()
     }
 
-    /// Drops every cached decoded chunk and parsed block index.
+    /// Drops every cached decoded chunk, parsed block index, and retained
+    /// streaming window.
     ///
     /// This releases the in-flight budget reservation held on behalf of the cache
     /// slots. Payloads already delivered keep their own reference to the decoded
@@ -1085,6 +1266,37 @@ impl MmapV2DirectoryView {
         let mut state = self.delivery.lock_state();
         state.slots.clear();
         state.cached_bytes = 0;
+        drop(state);
+        self.stream.clear();
+    }
+
+    /// Returns the streaming-decode ceilings this view enforces.
+    #[must_use]
+    pub fn stream_decode_limits(&self) -> StreamDecodeLimits {
+        self.stream.limits()
+    }
+
+    /// Replaces the streaming-decode ceilings of a fresh view.
+    ///
+    /// Call this before the view delivers its first entry or hands out clones: the
+    /// admission gate and the window cache are shared by clones, so replacing them
+    /// on a view that is already in use would leave its clones on the old decoder.
+    #[must_use]
+    pub fn with_stream_decode_limits(mut self, limits: StreamDecodeLimits) -> Self {
+        self.stream = Arc::new(StreamingDecoder::new(limits, self.delivery.limits));
+        self
+    }
+
+    /// Returns the streaming-decode occupancy and counters.
+    ///
+    /// Clones of a view share the gate and the window cache, so they report one
+    /// consistent history. `pressure` is the backpressure surface: it names the
+    /// in-flight decodes, the waiters queued behind them, the requests refused so
+    /// far, and the peaks of both, which lets a caller slow down before the next
+    /// request is refused.
+    #[must_use]
+    pub fn stream_decode_stats(&self) -> StreamDecodeStats {
+        self.stream.snapshot()
     }
 
     /// Validates and returns the mapping window for one entry.

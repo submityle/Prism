@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "stream_backpressure.rs"]
+mod stream_backpressure;
+
 use prism_asset::StableGuid;
 use prism_asset_container::{
     BlockCodec, BlockDecodeBackend, BlockDecodePath, BlockDecodeReport, BlockDecodeRequest,

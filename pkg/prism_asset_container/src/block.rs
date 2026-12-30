@@ -176,6 +176,21 @@ pub trait BlockDecodeBackend: Send + Sync {
         request: BlockDecodeRequest<'_>,
         output: &mut [u8],
     ) -> Result<BlockDecodeReport, ContainerError>;
+
+    /// Reports whether part of a block series can be decoded on its own.
+    ///
+    /// The streaming entry path asks for exactly the blocks covering one entry
+    /// window, never for a whole payload. A backend that can only decode a whole
+    /// payload at once must answer `false`: `BlockDeflate` chunks then classify as
+    /// [`crate::StreamSupport::NotStreamable`] and are counted, instead of the
+    /// streaming API silently decoding a whole chunk behind the caller's back.
+    ///
+    /// The default is `true`, because decoding one block at a time is what
+    /// [`Self::decode_block`] already promises, so existing backends keep their
+    /// behaviour without a change.
+    fn supports_incremental_windows(&self) -> bool {
+        true
+    }
 }
 
 /// The deterministic CPU `BlockDeflate` decoder used by default.
