@@ -13,7 +13,9 @@
 mod sdf;
 
 pub use sdf::{
-    SdfBounds, SdfBridgeError, SdfContactCache, SdfContactCacheError, SdfContactCacheLimits,
+    SdfBounds, SdfBridgeError, SdfBroadPhase, SdfBroadPhaseCandidate, SdfBroadPhaseCell,
+    SdfBroadPhaseConfig, SdfBroadPhaseError, SdfBroadPhaseLimits, SdfBroadPhaseReport,
+    SdfBroadPhaseSphere, SdfContactCache, SdfContactCacheError, SdfContactCacheLimits,
     SdfContactEndTickReport, SdfContactGenerateReport, SdfContactKey, SdfContactMaterial,
     SdfContactSolveReport, SdfContactSolverConfig, SdfDistanceGradient, SdfPersistentContact,
     SdfPhysicsBridgeBudget, SdfPhysicsSnapshot, SdfQueryResult, SdfRebakeError, SdfRebakeLimits,

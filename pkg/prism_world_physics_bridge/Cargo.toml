@@ -29,6 +29,18 @@ path = "text/unit/sdf_sampling.rs"
 name = "sdf_contact_cache"
 path = "text/unit/sdf_contact_cache.rs"
 
+[[test]]
+name = "sdf_broad_phase"
+path = "text/unit/sdf_broad_phase.rs"
+
+[[test]]
+name = "sdf_broad_phase_contacts"
+path = "text/integration/sdf_broad_phase_contacts.rs"
+
+[[test]]
+name = "sdf_broad_phase_bench"
+path = "text/integration/sdf_broad_phase_bench.rs"
+
 [[bench]]
 name = "sdf_sampling"
 path = "text/integration/sdf_sampling_bench.rs"

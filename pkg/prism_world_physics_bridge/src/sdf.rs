@@ -26,6 +26,11 @@ pub use contact_cache::{
     SdfContactGenerateReport, SdfContactKey, SdfContactMaterial, SdfContactSolveReport,
     SdfContactSolverConfig, SdfPersistentContact,
 };
+mod broad_phase;
+pub use broad_phase::{
+    SdfBroadPhase, SdfBroadPhaseCandidate, SdfBroadPhaseCell, SdfBroadPhaseConfig,
+    SdfBroadPhaseError, SdfBroadPhaseLimits, SdfBroadPhaseReport, SdfBroadPhaseSphere,
+};
 mod rebake;
 pub use rebake::{
     SdfRebakeError, SdfRebakeLimits, SdfRebakePoint, SdfRebakeRegion, SdfRebakeReport,
