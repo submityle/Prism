@@ -18,6 +18,7 @@ extern crate alloc;
 mod clipmap;
 mod hlod;
 mod hlod_bake;
+mod hlod_cluster;
 mod hlod_streaming;
 mod pcg;
 mod qos;
@@ -41,6 +42,11 @@ pub use hlod::{
 pub use hlod_bake::{
     bake_hlod, HlodBakeBudget, HlodBakeConfig, HlodBakeError, HlodBakeOutput, HlodBudgetKind,
     HlodProxyRecord,
+};
+pub use hlod_cluster::{
+    build_hlod_clusters, HlodClusterBounds, HlodClusterBudget, HlodClusterBudgetKind,
+    HlodClusterConfig, HlodClusterDiff, HlodClusterError, HlodClusterErrorPolicy, HlodClusterLeaf,
+    HlodClusterNode, HlodClusterPartition, HlodClusterWork,
 };
 pub use hlod_streaming::{
     hlod_distance_units, HlodAdmission, HlodAssetState, HlodClusterDecision, HlodClusterResidency,
@@ -92,6 +98,10 @@ pub use sdf::{
 #[cfg(test)]
 #[path = "../text/unit/hlod_streaming.rs"]
 mod hlod_streaming_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/hlod_cluster.rs"]
+mod hlod_cluster_tests;
 
 #[cfg(test)]
 #[path = "../text/unit/scatter_wind.rs"]
