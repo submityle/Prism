@@ -10,6 +10,11 @@
 //! does not depend on `serde`, `std`, or any external hashing implementation.
 //! The crate is suitable for embedded builds because its only allocation
 //! dependency is `alloc`.
+//!
+//! Beside the world-state snapshot the crate can persist a *scene residency*
+//! segment: the resident sectors and scene trees with their entity mappings
+//! and variant values. See [`SceneResidencySnapshot`] and
+//! [`CheckpointedWorld::restore_scene`].
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![warn(missing_docs)]
@@ -24,6 +29,8 @@ mod crdt;
 mod durable;
 mod hash;
 mod log;
+mod scene;
+mod scene_codec;
 mod timeline;
 mod types;
 
@@ -46,6 +53,16 @@ pub use durable::{
 };
 pub use hash::{checksum32, hash64};
 pub use log::{AppendOnlyLog, LogError, ObjectLogIter};
+pub use scene::{
+    EntityBinding, InstanceVariant, LocalInstanceId, RestoredSceneResidency, SceneBudgetKind,
+    SceneGenerationExpectation, SceneResidencySnapshot, SceneSegmentBudget, SceneSegmentError,
+    SceneTemplatePresence, SceneTreeKey, SceneTreeSnapshot, SectorKey, SectorResidency, TemplateId,
+    MAX_INSTANCE_TIER, MAX_SCENE_ENTITY_BINDINGS, MAX_SCENE_SECTORS, MAX_SCENE_SEGMENT_BYTES,
+    MAX_SCENE_TREES,
+};
+pub use scene_codec::{
+    decode_checkpoint_bundle, decode_scene_frame, encode_scene_frame, CheckpointBundle,
+};
 pub use timeline::{Snapshot, Timeline, TimelineError};
 pub use types::{
     ActorId, DeltaError, FieldId, FieldOverride, LogicalClock, ObjectState, OverrideDelta,
@@ -59,3 +76,7 @@ mod tests;
 #[cfg(all(test, feature = "std"))]
 #[path = "../text/unit/durable_tests.rs"]
 mod durable_tests;
+
+#[cfg(all(test, feature = "std"))]
+#[path = "../text/unit/scene_tests.rs"]
+mod scene_tests;

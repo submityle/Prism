@@ -133,6 +133,20 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, CodecError> {
     Ok(Snapshot::new(sequence, state))
 }
 
+/// Decodes one snapshot frame that may be followed by more bytes.
+///
+/// A checkpoint generation stores the snapshot frame first and may append a
+/// scene segment after it, so the loader needs the frame length as well as the
+/// decoded snapshot. The returned offset is the first byte after the frame.
+pub(crate) fn decode_snapshot_prefix(bytes: &[u8]) -> Result<(Snapshot, usize), CodecError> {
+    let (payload, consumed) = unframe_prefix(bytes, KIND_SNAPSHOT)?;
+    let mut reader = Reader::new(payload);
+    let sequence = reader.u64()?;
+    let state = read_state(&mut reader)?;
+    reader.finish()?;
+    Ok((Snapshot::new(sequence, state), consumed))
+}
+
 fn frame(kind: u8, payload: Vec<u8>) -> Result<Vec<u8>, CodecError> {
     if payload.len() > MAX_PAYLOAD {
         return Err(CodecError::LengthOverflow);
@@ -148,6 +162,16 @@ fn frame(kind: u8, payload: Vec<u8>) -> Result<Vec<u8>, CodecError> {
 }
 
 fn unframe(bytes: &[u8], expected_kind: u8) -> Result<&[u8], CodecError> {
+    let (payload, consumed) = unframe_prefix(bytes, expected_kind)?;
+    if consumed == bytes.len() {
+        Ok(payload)
+    } else {
+        Err(CodecError::TrailingBytes)
+    }
+}
+
+/// Splits one frame off the front of `bytes` and reports its total length.
+fn unframe_prefix(bytes: &[u8], expected_kind: u8) -> Result<(&[u8], usize), CodecError> {
     let mut reader = Reader::new(bytes);
     if reader.take(4)? != MAGIC {
         return Err(CodecError::InvalidMagic);
@@ -163,12 +187,11 @@ fn unframe(bytes: &[u8], expected_kind: u8) -> Result<&[u8], CodecError> {
     }
     let payload = reader.take(length_usize)?;
     let expected = reader.u32()?;
-    reader.finish()?;
     let actual = checksum32(payload);
     if actual != expected {
         return Err(CodecError::ChecksumMismatch { expected, actual });
     }
-    Ok(payload)
+    Ok((payload, reader.position))
 }
 
 fn write_state(output: &mut Vec<u8>, state: &WorldState) -> Result<(), CodecError> {
@@ -228,7 +251,7 @@ fn read_transaction(reader: &mut Reader<'_>) -> Result<Transaction, CodecError> 
         .map_err(CodecError::InvalidDelta)
 }
 
-fn write_delta(output: &mut Vec<u8>, delta: &OverrideDelta) -> Result<(), CodecError> {
+pub(crate) fn write_delta(output: &mut Vec<u8>, delta: &OverrideDelta) -> Result<(), CodecError> {
     put_count(output, delta.len())?;
     for change in delta.iter() {
         put_u64(output, change.field.0);
@@ -237,7 +260,7 @@ fn write_delta(output: &mut Vec<u8>, delta: &OverrideDelta) -> Result<(), CodecE
     Ok(())
 }
 
-fn read_delta(reader: &mut Reader<'_>) -> Result<OverrideDelta, CodecError> {
+pub(crate) fn read_delta(reader: &mut Reader<'_>) -> Result<OverrideDelta, CodecError> {
     let count = reader.count()?;
     let mut changes = Vec::new();
     for _ in 0..count {
@@ -287,7 +310,7 @@ fn read_value(reader: &mut Reader<'_>) -> Result<OverrideValue, CodecError> {
     }
 }
 
-fn put_count(output: &mut Vec<u8>, count: usize) -> Result<(), CodecError> {
+pub(crate) fn put_count(output: &mut Vec<u8>, count: usize) -> Result<(), CodecError> {
     let count = u32::try_from(count).map_err(|_| CodecError::LengthOverflow)?;
     if count > MAX_ITEMS {
         return Err(CodecError::ItemCountTooLarge(count));
@@ -296,29 +319,29 @@ fn put_count(output: &mut Vec<u8>, count: usize) -> Result<(), CodecError> {
     Ok(())
 }
 
-fn put_u32(output: &mut Vec<u8>, value: u32) {
+pub(crate) fn put_u32(output: &mut Vec<u8>, value: u32) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
-fn put_u64(output: &mut Vec<u8>, value: u64) {
+pub(crate) fn put_u64(output: &mut Vec<u8>, value: u64) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
-fn put_u128(output: &mut Vec<u8>, value: u128) {
+pub(crate) fn put_u128(output: &mut Vec<u8>, value: u128) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
 }
 
 impl<'a> Reader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, position: 0 }
     }
 
-    fn take(&mut self, length: usize) -> Result<&'a [u8], CodecError> {
+    pub(crate) fn take(&mut self, length: usize) -> Result<&'a [u8], CodecError> {
         let end = self
             .position
             .checked_add(length)
@@ -331,32 +354,32 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
-    fn u8(&mut self) -> Result<u8, CodecError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, CodecError> {
         self.take(1)?
             .first()
             .copied()
             .ok_or(CodecError::UnexpectedEof)
     }
 
-    fn u32(&mut self) -> Result<u32, CodecError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, CodecError> {
         let mut bytes = [0_u8; 4];
         bytes.copy_from_slice(self.take(4)?);
         Ok(u32::from_le_bytes(bytes))
     }
 
-    fn u64(&mut self) -> Result<u64, CodecError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, CodecError> {
         let mut bytes = [0_u8; 8];
         bytes.copy_from_slice(self.take(8)?);
         Ok(u64::from_le_bytes(bytes))
     }
 
-    fn u128(&mut self) -> Result<u128, CodecError> {
+    pub(crate) fn u128(&mut self) -> Result<u128, CodecError> {
         let mut bytes = [0_u8; 16];
         bytes.copy_from_slice(self.take(16)?);
         Ok(u128::from_le_bytes(bytes))
     }
 
-    fn count(&mut self) -> Result<u32, CodecError> {
+    pub(crate) fn count(&mut self) -> Result<u32, CodecError> {
         let count = self.u32()?;
         if count > MAX_ITEMS {
             Err(CodecError::ItemCountTooLarge(count))
@@ -365,7 +388,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn finish(&self) -> Result<(), CodecError> {
+    pub(crate) fn finish(&self) -> Result<(), CodecError> {
         if self.position == self.bytes.len() {
             Ok(())
         } else {

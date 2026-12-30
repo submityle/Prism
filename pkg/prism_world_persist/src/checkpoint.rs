@@ -18,6 +18,13 @@
 //! The journal file is deliberately not truncated here. Dropping the journal
 //! prefix is a separate compaction concern; this module shortens *recovery
 //! work* to the journal tail after the checkpoint.
+//!
+//! A generation may also carry a [`SceneResidencySnapshot`] after the snapshot
+//! frame: the resident sectors, scene trees, entity mappings, and variant
+//! values that must survive a restart. Both halves share one sequence, one
+//! manifest byte length, and one CRC-32, so a scene segment can never be
+//! accepted without the snapshot it belongs to, and a generation with no
+//! segment is still a valid pre-scene checkpoint that reads as "no scene".
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -27,9 +34,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::hash::checksum32;
+use crate::scene::{
+    RestoredSceneResidency, SceneGenerationExpectation, SceneResidencySnapshot, SceneSegmentBudget,
+    SceneSegmentError, SceneTemplatePresence,
+};
+use crate::scene_codec::{decode_checkpoint_bundle, encode_scene_frame};
 use crate::{
-    decode_snapshot, encode_snapshot, CodecError, FileJournal, JournalError, JournalRecovery,
-    Snapshot, Timeline, TimelineError, Transaction, WorldState,
+    encode_snapshot, CodecError, FileJournal, JournalError, JournalRecovery, Snapshot, Timeline,
+    TimelineError, Transaction, WorldState,
 };
 
 const MANIFEST_MAGIC: [u8; 4] = *b"PWCM";
@@ -76,6 +88,10 @@ pub enum CheckpointFallback {
     SequenceMismatch,
     /// The generation covered a sequence after the journal end.
     AheadOfJournal,
+    /// The scene segment after the snapshot frame failed its own validation.
+    InvalidSceneSegment,
+    /// The scene segment covered a sequence the snapshot frame did not claim.
+    SceneSequenceMismatch,
 }
 
 /// Details about a checkpoint generation that was skipped during recovery.
@@ -101,6 +117,7 @@ impl CheckpointRollback {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadedCheckpoint {
     snapshot: Snapshot,
+    scene: Option<SceneResidencySnapshot>,
     generation: u64,
     rollback: Option<CheckpointRollback>,
 }
@@ -111,6 +128,14 @@ impl LoadedCheckpoint {
         &self.snapshot
     }
 
+    /// Returns the scene segment stored beside the snapshot, when present.
+    ///
+    /// `None` means the generation predates scene segments or was committed
+    /// without one; it is a valid legacy checkpoint, not a failure.
+    pub const fn scene(&self) -> Option<&SceneResidencySnapshot> {
+        self.scene.as_ref()
+    }
+
     /// Returns the generation number this checkpoint was read from.
     pub const fn generation(&self) -> u64 {
         self.generation
@@ -119,6 +144,11 @@ impl LoadedCheckpoint {
     /// Returns details about the skipped newer generation, when there was one.
     pub const fn rollback(&self) -> Option<CheckpointRollback> {
         self.rollback
+    }
+
+    /// Consumes the checkpoint and returns the snapshot and its scene segment.
+    pub fn into_parts(self) -> (Snapshot, Option<SceneResidencySnapshot>) {
+        (self.snapshot, self.scene)
     }
 }
 
@@ -158,6 +188,8 @@ pub enum CheckpointError {
     },
     /// Replaying journal records onto the checkpoint state was rejected.
     Replay(TimelineError),
+    /// The scene segment could not be encoded, validated, or restored.
+    Scene(SceneSegmentError),
 }
 
 impl fmt::Display for CheckpointError {
@@ -183,6 +215,7 @@ impl fmt::Display for CheckpointError {
                 "journal tail of {tail} transactions exceeds the {max}-transaction recovery budget"
             ),
             Self::Replay(error) => write!(formatter, "checkpoint replay error: {error:?}"),
+            Self::Scene(error) => write!(formatter, "checkpoint scene error: {error}"),
         }
     }
 }
@@ -221,6 +254,12 @@ impl From<TimelineError> for CheckpointError {
     }
 }
 
+impl From<SceneSegmentError> for CheckpointError {
+    fn from(error: SceneSegmentError) -> Self {
+        Self::Scene(error)
+    }
+}
+
 /// Fail-closed limits applied while recovering a checkpointed world.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveryBudget {
@@ -255,6 +294,7 @@ impl Default for RecoveryBudget {
 pub struct CheckpointStore {
     base: PathBuf,
     max_bytes: u64,
+    scene_budget: SceneSegmentBudget,
 }
 
 impl CheckpointStore {
@@ -263,6 +303,7 @@ impl CheckpointStore {
         Self {
             base: base.into(),
             max_bytes: MAX_CHECKPOINT_BYTES,
+            scene_budget: SceneSegmentBudget::DEFAULT,
         }
     }
 
@@ -271,6 +312,7 @@ impl CheckpointStore {
         Self {
             base: base.into(),
             max_bytes,
+            scene_budget: SceneSegmentBudget::DEFAULT,
         }
     }
 
@@ -284,6 +326,17 @@ impl CheckpointStore {
         self.max_bytes
     }
 
+    /// Returns the scene-segment budget applied to saves and loads.
+    pub const fn scene_budget(&self) -> SceneSegmentBudget {
+        self.scene_budget
+    }
+
+    /// Returns a store with a different scene-segment budget.
+    pub fn with_scene_budget(mut self, budget: SceneSegmentBudget) -> Self {
+        self.scene_budget = budget;
+        self
+    }
+
     /// Writes `snapshot` as a new generation and commits it through the manifest.
     ///
     /// The generation file is flushed, synced, and renamed before the manifest
@@ -293,7 +346,42 @@ impl CheckpointStore {
     /// failure therefore rejects the save while the current checkpoint stays
     /// valid. Returns the committed generation number.
     pub fn save(&self, snapshot: &Snapshot) -> Result<u64, CheckpointError> {
-        let bytes = encode_snapshot(snapshot)?;
+        self.commit(snapshot, None)
+    }
+
+    /// Writes `snapshot` plus `scene` as one generation and commits it.
+    ///
+    /// The snapshot frame and the scene segment share one sequence, one
+    /// manifest length, and one CRC-32, so recovery accepts both or neither.
+    /// The sequence agreement and both budgets are checked before the
+    /// directory is created, so a rejected save performs no I/O at all and
+    /// leaves the checkpoint directory untouched.
+    pub fn save_with_scene(
+        &self,
+        snapshot: &Snapshot,
+        scene: &SceneResidencySnapshot,
+    ) -> Result<u64, CheckpointError> {
+        self.commit(snapshot, Some(scene))
+    }
+
+    /// Encodes, validates, and commits one generation.
+    fn commit(
+        &self,
+        snapshot: &Snapshot,
+        scene: Option<&SceneResidencySnapshot>,
+    ) -> Result<u64, CheckpointError> {
+        let mut bytes = encode_snapshot(snapshot)?;
+        if let Some(scene) = scene {
+            if scene.sequence() != snapshot.sequence() {
+                return Err(CheckpointError::Scene(
+                    SceneSegmentError::SequenceMismatch {
+                        scene: scene.sequence(),
+                        checkpoint: snapshot.sequence(),
+                    },
+                ));
+            }
+            bytes.extend_from_slice(&encode_scene_frame(scene, self.scene_budget)?);
+        }
         let length = bytes.len() as u64;
         if length > self.max_bytes {
             return Err(CheckpointError::SnapshotTooLarge {
@@ -307,8 +395,8 @@ impl CheckpointStore {
         let manifest = CheckpointManifest {
             generation,
             sequence: snapshot.sequence(),
-            snapshot_len: length,
-            snapshot_crc32: checksum32(&bytes),
+            bytes_len: length,
+            bytes_crc32: checksum32(&bytes),
         };
         write_atomic(&self.generation_path(generation), &bytes)?;
         write_atomic(&self.manifest_path(), &manifest.encode())?;
@@ -374,14 +462,15 @@ impl CheckpointStore {
                 _ => None,
             };
             match self.read_generation(generation, expected, sequence_limit)? {
-                Ok(snapshot) => {
+                Ok(decoded) => {
                     let skipped = start.saturating_sub(generation);
                     let rollback = reason.map(|reason| CheckpointRollback {
                         reason,
                         skipped_generations: skipped,
                     });
                     return Ok(Some(LoadedCheckpoint {
-                        snapshot,
+                        snapshot: decoded.snapshot,
+                        scene: decoded.scene,
                         generation,
                         rollback,
                     }));
@@ -436,7 +525,7 @@ impl CheckpointStore {
         generation: u64,
         expected: Option<CheckpointManifest>,
         sequence_limit: u64,
-    ) -> Result<Result<Snapshot, CheckpointFallback>, CheckpointError> {
+    ) -> Result<Result<LoadedGeneration, CheckpointFallback>, CheckpointError> {
         let path = self.generation_path(generation);
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
@@ -456,16 +545,22 @@ impl CheckpointStore {
             Err(error) => return Err(CheckpointError::Io(error)),
         };
         if let Some(manifest) = expected {
-            if bytes.len() as u64 != manifest.snapshot_len {
+            if bytes.len() as u64 != manifest.bytes_len {
                 return Ok(Err(CheckpointFallback::LengthMismatch));
             }
-            if checksum32(&bytes) != manifest.snapshot_crc32 {
+            if checksum32(&bytes) != manifest.bytes_crc32 {
                 return Ok(Err(CheckpointFallback::ChecksumMismatch));
             }
         }
-        let snapshot = match decode_snapshot(&bytes) {
-            Ok(snapshot) => snapshot,
-            Err(_) => return Ok(Err(CheckpointFallback::InvalidEncoding)),
+        let (snapshot, scene) = match decode_checkpoint_bundle(&bytes, self.scene_budget) {
+            Ok(bundle) => bundle.into_parts(),
+            Err(SceneSegmentError::Codec(_)) => {
+                return Ok(Err(CheckpointFallback::InvalidEncoding));
+            }
+            Err(SceneSegmentError::SequenceMismatch { .. }) => {
+                return Ok(Err(CheckpointFallback::SceneSequenceMismatch));
+            }
+            Err(_) => return Ok(Err(CheckpointFallback::InvalidSceneSegment)),
         };
         if let Some(manifest) = expected
             && snapshot.sequence() != manifest.sequence
@@ -475,7 +570,7 @@ impl CheckpointStore {
         if snapshot.sequence() > sequence_limit {
             return Ok(Err(CheckpointFallback::AheadOfJournal));
         }
-        Ok(Ok(snapshot))
+        Ok(Ok(LoadedGeneration { snapshot, scene }))
     }
 
     /// Reads and validates the commit manifest.
@@ -573,6 +668,7 @@ pub struct CheckpointedWorld {
     store: CheckpointStore,
     journal: FileJournal,
     state: WorldState,
+    scene: Option<SceneResidencySnapshot>,
     report: CheckpointReport,
 }
 
@@ -599,13 +695,14 @@ impl CheckpointedWorld {
         let journal = FileJournal::open(journal_path)?;
         let journal_end = journal.cursor().next_sequence();
         let loaded = store.load_at_most(journal_end)?;
-        let (snapshot, generation, rollback) = match loaded {
+        let (snapshot, scene, generation, rollback) = match loaded {
             Some(loaded) => {
                 let generation = loaded.generation();
                 let rollback = loaded.rollback();
-                (loaded.snapshot().clone(), Some(generation), rollback)
+                let (snapshot, scene) = loaded.into_parts();
+                (snapshot, scene, Some(generation), rollback)
             }
-            None => (Snapshot::new(0, WorldState::new()), None, None),
+            None => (Snapshot::new(0, WorldState::new()), None, None, None),
         };
         let base_sequence = snapshot.sequence();
         let tail = journal
@@ -632,6 +729,7 @@ impl CheckpointedWorld {
             store,
             journal,
             state,
+            scene,
             report,
         })
     }
@@ -659,6 +757,56 @@ impl CheckpointedWorld {
     pub fn checkpoint(&self) -> Result<u64, CheckpointError> {
         let snapshot = Snapshot::new(self.journal.cursor().next_sequence(), self.state.clone());
         self.store.save(&snapshot)
+    }
+
+    /// Commits the current state and `scene` as one generation.
+    ///
+    /// `scene.sequence()` must equal the journal sequence the checkpoint
+    /// covers, so the segment and the snapshot frame keep one sequence.
+    pub fn checkpoint_with_scene(
+        &self,
+        scene: &SceneResidencySnapshot,
+    ) -> Result<u64, CheckpointError> {
+        let snapshot = Snapshot::new(self.journal.cursor().next_sequence(), self.state.clone());
+        self.store.save_with_scene(&snapshot, scene)
+    }
+
+    /// Returns the scene segment recovered with this world.
+    pub const fn scene(&self) -> Option<&SceneResidencySnapshot> {
+        self.scene.as_ref()
+    }
+
+    /// Returns the restored scene structure, without needing a template provider.
+    ///
+    /// `Ok(None)` means the recovered generation has no scene segment, which is
+    /// a valid older checkpoint: the world state was restored and the caller
+    /// rebuilds residency from scratch. An inconsistent segment is an error,
+    /// never a silently dropped scene.
+    pub fn restore_scene(&self) -> Result<Option<RestoredSceneResidency>, SceneSegmentError> {
+        let Some(scene) = self.scene.as_ref() else {
+            return Ok(None);
+        };
+        scene.restore(self.report.base_sequence()).map(Some)
+    }
+
+    /// Restores the scene structure and optionally requires templates and generations.
+    ///
+    /// The structure is validated first, so a missing template or a stale
+    /// generation is reported only after the scene segment matched its
+    /// checkpoint. The provider is consulted for geometry only.
+    pub fn resume_world(
+        &self,
+        provider: &dyn SceneTemplatePresence,
+        expectation: Option<&SceneGenerationExpectation>,
+    ) -> Result<Option<RestoredSceneResidency>, SceneSegmentError> {
+        let Some(restored) = self.restore_scene()? else {
+            return Ok(None);
+        };
+        restored.require_templates(provider)?;
+        if let Some(expectation) = expectation {
+            restored.validate_generations(expectation)?;
+        }
+        Ok(Some(restored))
     }
 
     /// Returns the materialized state covering every journal record.
@@ -733,8 +881,8 @@ impl CheckpointReport {
 struct CheckpointManifest {
     generation: u64,
     sequence: u64,
-    snapshot_len: u64,
-    snapshot_crc32: u32,
+    bytes_len: u64,
+    bytes_crc32: u32,
 }
 
 impl CheckpointManifest {
@@ -745,8 +893,8 @@ impl CheckpointManifest {
         bytes[4..8].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
         bytes[8..16].copy_from_slice(&self.generation.to_le_bytes());
         bytes[16..24].copy_from_slice(&self.sequence.to_le_bytes());
-        bytes[24..32].copy_from_slice(&self.snapshot_len.to_le_bytes());
-        bytes[32..36].copy_from_slice(&self.snapshot_crc32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.bytes_len.to_le_bytes());
+        bytes[32..36].copy_from_slice(&self.bytes_crc32.to_le_bytes());
         let checksum = checksum32(&bytes[..MANIFEST_COVERED_LEN]);
         bytes[MANIFEST_COVERED_LEN..].copy_from_slice(&checksum.to_le_bytes());
         bytes
@@ -768,10 +916,17 @@ impl CheckpointManifest {
         Some(Self {
             generation: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
             sequence: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
-            snapshot_len: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
-            snapshot_crc32: u32::from_le_bytes(bytes[32..36].try_into().ok()?),
+            bytes_len: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
+            bytes_crc32: u32::from_le_bytes(bytes[32..36].try_into().ok()?),
         })
     }
+}
+
+/// One decoded generation: the snapshot frame and its optional scene segment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LoadedGeneration {
+    snapshot: Snapshot,
+    scene: Option<SceneResidencySnapshot>,
 }
 
 /// Outcome of reading the manifest file.
