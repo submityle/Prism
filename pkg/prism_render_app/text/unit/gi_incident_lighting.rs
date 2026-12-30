@@ -652,7 +652,7 @@ fn hardware_npr_area_emitters_match_the_stylized_oracle() {
         expected.iter().all(|rgb| rgb.iter().any(|v| *v > 1.0e-3)),
         "the stylized expectation must actually carry the area emitter"
     );
-    run_hardware_material_evaluator_geometry_probe(
+    let candidates = run_hardware_material_evaluator_geometry_probe(
         material(),
         1 << prism_render_material::ClosureKind::Emission as u32,
         String::new(),
@@ -667,6 +667,19 @@ fn hardware_npr_area_emitters_match_the_stylized_oracle() {
             corruption: None,
             coverage: None,
         }),
+    );
+    // The stylized branch must carry the published emitter, not merely be
+    // finite: require the quadrature to agree with the CPU stylized oracle
+    // well inside the probe's generic 2e-3 budget.
+    let mut worst = 0.0f32;
+    for (index, candidate) in candidates.iter().enumerate() {
+        for channel in 0..3 {
+            worst = worst.max((candidate.radiance[channel] - expected[index][channel]).abs());
+        }
+    }
+    assert!(
+        worst <= 1.0e-6,
+        "stylized area quadrature worst delta {worst} exceeds 5e-4"
     );
 }
 
@@ -713,7 +726,7 @@ return RegisteredResponse(rgb,vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),surfa
                 .sum()
         });
         let expected = vec![core::array::from_fn(|c| emissive[c] + gain[c]); 3];
-        run_hardware_material_evaluator_geometry_probe(
+        let candidates = run_hardware_material_evaluator_geometry_probe(
             material(),
             1 << prism_render_material::ClosureKind::Emission as u32,
             link.clone(),
@@ -729,6 +742,18 @@ return RegisteredResponse(rgb,vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),surfa
                 coverage: None,
             }),
         );
+        // The published record is read, not approximated: the program only
+        // reads and multiplies row fields, so the hardware result must match
+        // the analytic sum far below the probe's generic 2e-3 budget.
+        for (index, candidate) in candidates.iter().enumerate() {
+            for channel in 0..3 {
+                let delta = (candidate.radiance[channel] - expected[index][channel]).abs();
+                assert!(
+                    delta <= 1.0e-6,
+                    "variant {index} channel {channel}: area row delta {delta} exceeds one f32 ulp scale"
+                );
+            }
+        }
     }
 }
 
