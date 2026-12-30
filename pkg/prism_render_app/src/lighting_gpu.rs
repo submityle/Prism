@@ -657,6 +657,272 @@ pub(crate) fn gi_bilateral_resolve(
     }
 }
 
+/// Switches the GI spatial filter on for a world that carries this resource.
+///
+/// The resource is the switch, exactly like [`GiCellOptIn`]: it is inserted only
+/// by [`crate::PrismRenderPlugin::with_gi_denoise`], so a default world can
+/// neither reach the dispatch nor bind the filtered buffer, and the frame it
+/// records is bit-for-bit the frame it recorded before the pass existed.
+#[derive(Clone, Copy, Debug, Default, Resource)]
+pub struct GiDenoiseOptIn(pub bool);
+
+/// Number of à-trous levels the GI spatial filter runs.
+///
+/// Three levels at strides 1, 2 and 4 cells cover a 9x9-cell footprint with
+/// 24 neighbour reads per cell instead of the 80 a single 9x9 pass would cost,
+/// and each level's 3x3 kernel stays inside one wavefront-sized dispatch.
+pub(crate) const GI_DENOISE_LEVELS: usize = 3;
+
+/// Cell stride of one à-trous level: level `l` reads neighbours `2^l` cells out.
+///
+/// Expressed in *cells*, not pixels, because the filter's unit of work is the
+/// published cell: one cell is one receiver with one traced radiance, whatever
+/// `cell_size` the frame planned.
+pub(crate) const fn gi_denoise_stride(level: usize) -> u32 {
+    if level < u32::BITS as usize {
+        1u32 << level
+    } else {
+        0
+    }
+}
+
+/// Largest signed distance, in metres, from a neighbour's centre to the
+/// receiver's own tangent plane.
+///
+/// Mirrors `GI_DENOISE_PLANE_METRES` in [`GI_DENOISE_WGSL`]. The distance is
+/// measured against the receiver's *normal*, not against a world axis: §25.3 of
+/// `docs/prism_native_lighting_m1_implementation_status_zh.md` records what an
+/// axis difference costs on a 45° surface, where two centres one cell apart are
+/// more than 5 cm apart along `z` while lying exactly on the same plane. An
+/// orientation-free measure keeps a slope from looking like a step, while a real
+/// step still leaves the plane and is refused.
+pub(crate) const GI_DENOISE_PLANE_METRES: f32 = 0.05;
+
+/// Smallest normal agreement, as a cosine, that still lets a neighbour filter
+/// into the receiver.
+///
+/// `cos(25.84°)`: two centres whose normals differ by more than that are
+/// different surfaces meeting at a crease, and averaging across the crease is
+/// exactly the bleed the filter must not do. Mirrors `GI_DENOISE_NORMAL_COS` in
+/// [`GI_DENOISE_WGSL`].
+pub(crate) const GI_DENOISE_NORMAL_COS: f32 = 0.9;
+
+/// Sharpening exponent of the normal weight.
+///
+/// The hard cosine gate already refuses a crease; the exponent shapes what
+/// survives it, so a slightly bent surface contributes less than a coplanar one
+/// without ever being cut off.
+pub(crate) const GI_DENOISE_NORMAL_POWER: f32 = 16.0;
+
+/// Relative tolerance of the plane weight: `sigma = scale * max(1, |p|)`.
+///
+/// The falloff is scaled by the receiver's distance from the eye so the filter
+/// does not become a projectively varying blur: the same 2 cm of out-of-plane
+/// offset is a small deviation on a wall 20 m away and a large one 40 cm from the
+/// near plane. The `max(1, ..)` floor is what keeps that from collapsing to zero
+/// for geometry inside the unit sphere, where `|p|` says nothing useful about
+/// how much a metre is worth.
+pub(crate) const GI_DENOISE_PLANE_SIGMA_SCALE: f32 = 0.02;
+
+/// Workgroup size of the denoise dispatch: one invocation per cell.
+///
+/// Matches [`GI_CELL_WORKGROUP_X`] and [`WORKGROUP_SIZE`] so a cell index means
+/// the same thing in the build, the trace and the filter.
+pub(crate) const GI_DENOISE_WORKGROUP_X: u32 = 64;
+
+/// Bytes of one level's parameter record: `counts` and `gates`, two `vec4`s.
+pub(crate) const GI_DENOISE_PARAM_BYTES: u64 = 32;
+
+/// One neighbour cell as the à-trous gate sees it.
+///
+/// Field-for-field the same shape as [`GiBilateralTap`] (the composite's tap),
+/// because the two filters must agree on what "the same surface" means: the
+/// upsample gates a screen pixel against four cell centres, the denoise gates a
+/// cell centre against nine, and a neighbour either passes both or neither.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GiDenoiseTap {
+    /// World-space position of the cell's centre texel.
+    pub position: [f32; 3],
+    /// World-space normal of the cell's centre texel.
+    pub normal: [f32; 3],
+    /// Whether the cell published a covered receiver.
+    ///
+    /// An uncovered cell carries no geometry to gate against and no transport of
+    /// its own, so it neither contributes radiance nor is written by the pass.
+    pub covered: bool,
+}
+
+/// The cell a 3x3 neighbour offset addresses at one à-trous level.
+///
+/// `cell` is the receiver's cell index, `offset` is `[i, j]` in `-1..=1` cells
+/// *before* the level stride is applied, and the result is clamped to the grid so
+/// the border replicates instead of wrapping into the row above (the same
+/// clamping the composite's bilinear tap does).
+///
+/// CPU mirror of the index arithmetic in [`GI_DENOISE_WGSL`].
+pub(crate) fn gi_denoise_neighbour(cell: u32, grid: GiCellGrid, stride: u32, offset: [i32; 2]) -> u32 {
+    if grid.cells_x == 0 || grid.cells_y == 0 || grid.cell_count == 0 {
+        return 0;
+    }
+    let column = cell % grid.cells_x;
+    let row = cell / grid.cells_x;
+    let last_column = i64::from(grid.cells_x - 1);
+    let last_row = i64::from(grid.cells_y - 1);
+    let stride = i64::from(stride);
+    let x = (i64::from(column) + i64::from(offset[0]) * stride).clamp(0, last_column);
+    let y = (i64::from(row) + i64::from(offset[1]) * stride).clamp(0, last_row);
+    let x = u32::try_from(x).unwrap_or(0);
+    let y = u32::try_from(y).unwrap_or(0);
+    y * grid.cells_x + x
+}
+
+/// The nine cells one receiver reads at one à-trous level, row-major
+/// `(j, i) = (-1..=1, -1..=1)`.
+///
+/// The order is the kernel's order, so `taps[4]` is always the receiver itself
+/// and the two are interchangeable in a test that wants to read the centre.
+pub(crate) fn gi_denoise_taps(cell: u32, grid: GiCellGrid, stride: u32) -> [u32; 9] {
+    let mut taps = [0u32; 9];
+    let mut slot = 0usize;
+    for j in -1i32..=1 {
+        for i in -1i32..=1 {
+            taps[slot] = gi_denoise_neighbour(cell, grid, stride, [i, j]);
+            slot += 1;
+        }
+    }
+    taps
+}
+
+/// The plane weight's falloff for a receiver at `position`.
+pub(crate) fn gi_denoise_plane_sigma(position: [f32; 3]) -> f32 {
+    let length = (position[0] * position[0] + position[1] * position[1]
+        + position[2] * position[2])
+        .sqrt();
+    GI_DENOISE_PLANE_SIGMA_SCALE * length.max(1.0)
+}
+
+/// The unnormalised à-trous weight of one neighbour cell.
+///
+/// `w = w_spatial * w_plane * w_normal`, where `w_spatial` is the separable tent
+/// `(2-|i|)(2-|j|)/16` of the 3x3 kernel, `w_plane = exp(-|dot(dp, n)| / sigma)`
+/// with `sigma = gi_denoise_plane_sigma(p)`, and `w_normal = max(dot(n, n_q), 0)^16`.
+///
+/// Two hard gates multiply the whole weight to exactly zero — a neighbour further
+/// than [`GI_DENOISE_PLANE_METRES`] from the receiver's tangent plane, or with a
+/// normal agreement below [`GI_DENOISE_NORMAL_COS`] — so a silhouette or a crease
+/// is not merely down-weighted, it is closed.
+///
+/// Every gate test is a *positive* comparison, so a NaN in the published record
+/// closes the gate instead of slipping through it.
+pub(crate) fn gi_denoise_weight(
+    receiver_position: [f32; 3],
+    receiver_normal: [f32; 3],
+    tap: GiDenoiseTap,
+    spatial: f32,
+) -> f32 {
+    if !tap.covered || !(spatial > 0.0) {
+        return 0.0;
+    }
+    let Some(receiver_normal) = normalize3(receiver_normal) else {
+        return 0.0;
+    };
+    if !receiver_position.iter().all(|value| value.is_finite())
+        || !tap.position.iter().all(|value| value.is_finite())
+    {
+        return 0.0;
+    }
+    let Some(neighbour) = normalize3(tap.normal) else {
+        return 0.0;
+    };
+    let offset = [
+        tap.position[0] - receiver_position[0],
+        tap.position[1] - receiver_position[1],
+        tap.position[2] - receiver_position[2],
+    ];
+    let plane = (offset[0] * receiver_normal[0]
+        + offset[1] * receiver_normal[1]
+        + offset[2] * receiver_normal[2])
+        .abs();
+    if !(plane <= GI_DENOISE_PLANE_METRES) {
+        return 0.0;
+    }
+    let cosine = receiver_normal[0] * neighbour[0]
+        + receiver_normal[1] * neighbour[1]
+        + receiver_normal[2] * neighbour[2];
+    if !(cosine >= GI_DENOISE_NORMAL_COS) {
+        return 0.0;
+    }
+    let sigma = gi_denoise_plane_sigma(receiver_position);
+    let weight = spatial * cosine.powf(GI_DENOISE_NORMAL_POWER) * (-plane / sigma).exp();
+    if weight.is_finite() { weight } else { 0.0 }
+}
+
+/// The nine normalised à-trous weights of one receiver, in row-major
+/// `(j, i) = (-1..=1, -1..=1)` order.
+///
+/// A sum of zero (every neighbour gated off, including the receiver itself)
+/// returns zeros, and [`gi_denoise_resolve`] then keeps the receiver's own value
+/// instead of darkening it toward zero — the same fallback the composite's
+/// bilateral resolve makes when no tap survives.
+pub(crate) fn gi_denoise_weights(
+    grid: GiCellGrid,
+    cell: u32,
+    stride: u32,
+    receiver: GiDenoiseTap,
+    taps: [GiDenoiseTap; 9],
+) -> [f32; 9] {
+    let mut weights = [0.0f32; 9];
+    if grid.cells_x == 0 || grid.cells_y == 0 || grid.cell_count == 0 {
+        return weights;
+    }
+    let mut slot = 0usize;
+    for j in -1i32..=1 {
+        for i in -1i32..=1 {
+            let spatial = (2.0 - (i as f32).abs()) * (2.0 - (j as f32).abs()) / 16.0;
+            weights[slot] = gi_denoise_weight(receiver.position, receiver.normal, taps[slot], spatial);
+            slot += 1;
+        }
+    }
+    let sum = weights.iter().sum::<f32>();
+    if !(sum > 0.0) || !sum.is_finite() {
+        return [0.0; 9];
+    }
+    for weight in &mut weights {
+        *weight /= sum;
+    }
+    weights
+}
+
+/// Blends nine cell radiances with [`gi_denoise_weights`].
+///
+/// `fallback` is the receiver's own radiance, returned when no neighbour
+/// survived: a cell that the gate isolates keeps exactly the value the trace
+/// wrote, so the filter can never invent energy where it refused every
+/// neighbour.
+pub(crate) fn gi_denoise_resolve(
+    weights: [f32; 9],
+    radiances: [[f32; 3]; 9],
+    fallback: [f32; 3],
+) -> [f32; 3] {
+    let sum = weights.iter().sum::<f32>();
+    if !(sum > 0.0) || !sum.is_finite() {
+        return fallback;
+    }
+    let mut resolved = [0.0f32; 3];
+    for axis in 0..3 {
+        let mut accumulated = 0.0f32;
+        for (weight, radiance) in weights.iter().zip(radiances.iter()) {
+            accumulated += weight * radiance[axis];
+        }
+        resolved[axis] = accumulated;
+    }
+    if resolved.iter().all(|value| value.is_finite()) {
+        resolved
+    } else {
+        fallback
+    }
+}
+
 /// One cell's surface, as the build pass recorded it.
 ///
 /// The fields are exactly the surface attributes a [`LightingSurfaceInput`]
@@ -1268,6 +1534,154 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     slot.valid = 1u;
     history[index] = slot;
     output[index] = vec4<f32>(blended, 1.0);
+}
+"#;
+
+/// The GI spatial filter: an à-trous edge-preserving blur of the cell radiance
+/// table, run between the temporal blend and the composite.
+///
+/// Why this pass exists at all, given §25.1 of
+/// `docs/prism_native_lighting_m1_implementation_status_zh.md` deliberately
+/// refused a new full-screen pass: the temporal blend is a per-cell exponential
+/// moving average with no neighbour read, so it cannot remove the *spatial* part
+/// of the GI noise. The composite's bilateral upsample (P3) then has exactly one
+/// radiance per cell to interpolate, and a cell whose single traced radiance is
+/// noisy shows that noise as a whole 12-texel square. Filtering the cell table
+/// instead of the pixels costs `cell_count` invocations at three levels
+/// (14 400 cells x 3 at 1080p), not a second full-resolution target, and it reuses
+/// the lane buffer the temporal blend already owns.
+///
+/// The kernel is the gate the composite applies, with the same numbers and the
+/// same *positive* comparisons, so the two stages cannot disagree about where a
+/// surface ends: `|dot(dp, n_p)| <= GI_DENOISE_PLANE_METRES` measured against the
+/// receiver's own tangent plane (never a world axis, see §25.3) and
+/// `dot(n_p, n_q) >= GI_DENOISE_NORMAL_COS`.
+///
+/// A cell the build pass did not cover is never read as a neighbour and is
+/// written back as the zero radiance the trace left there, so a background cell
+/// cannot acquire the geometry of the foreground cell beside it. A covered cell
+/// whose nine taps all close keeps its own value rather than darkening toward
+/// zero.
+const GI_DENOISE_WGSL: &str = r#"
+struct DenoiseParams {
+    // `cells_x`, `cells_y`, `cell_count`, `stride`.
+    counts: vec4<u32>,
+    // `plane_metres`, `normal_cos`, `normal_power`, `sigma_scale`.
+    gates: vec4<f32>,
+};
+
+// The published record is five `vec4`s (`position, normal, albedo, ambient,
+// candidate_range`), so the element is the record: addressing the table as
+// `array<vec4<u32>>` would stride sixteen bytes and read the normal out of the
+// position's `y`.
+struct SurfaceWords {
+    words: array<vec4<u32>, 5>,
+};
+
+@group(0) @binding(0) var<storage, read> source: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> destination: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> surfaces: array<SurfaceWords>;
+@group(0) @binding(3) var<uniform> params: DenoiseParams;
+
+fn normalize_or(value: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let length_squared = dot(value, value);
+    if (length_squared > 1.0e-12) {
+        return value * inverseSqrt(length_squared);
+    }
+    return fallback;
+}
+
+// `position.w` is the coverage marker the cell build pass writes into the
+// published table, which is the same verdict the composite reaches from the
+// G-buffer (`normal.a > 0 && surface_id != 0xffffffff`): one cell, one decision,
+// taken once.
+fn covered(index: u32) -> bool {
+    return surfaces[index].words[0].w != 0u;
+}
+
+fn position_of(index: u32) -> vec3<f32> {
+    return bitcast<vec4<f32>>(surfaces[index].words[0]).xyz;
+}
+
+fn normal_of(index: u32) -> vec3<f32> {
+    let normal = bitcast<vec4<f32>>(surfaces[index].words[1]).xyz;
+    return normalize_or(normal, vec3<f32>(0.0, 1.0, 0.0));
+}
+
+fn neighbour_weight(
+    centre_position: vec3<f32>,
+    centre_normal: vec3<f32>,
+    sigma: f32,
+    index: u32,
+    spatial: f32,
+) -> f32 {
+    let offset = position_of(index) - centre_position;
+    // Signed distance to the receiver's own tangent plane. Orientation-free: a
+    // slope sits at distance zero, a step does not.
+    let plane = abs(dot(offset, centre_normal));
+    if (!(plane <= params.gates.x)) {
+        return 0.0;
+    }
+    let cosine = dot(centre_normal, normal_of(index));
+    if (!(cosine >= params.gates.y)) {
+        return 0.0;
+    }
+    return spatial * pow(cosine, params.gates.z) * exp(-plane / sigma);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cell = id.x;
+    if (cell >= params.counts.z) {
+        return;
+    }
+    // An uncovered cell is not a receiver: it keeps the zero radiance the trace
+    // left there, so no neighbour's geometry can leak into it.
+    if (!covered(cell)) {
+        destination[cell] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    let centre_position = position_of(cell);
+    let centre_normal = normal_of(cell);
+    let sigma = params.gates.w * max(1.0, length(centre_position));
+    let cells_x = params.counts.x;
+    let cells_y = params.counts.y;
+    let stride = i32(params.counts.w);
+    let column = i32(cell % cells_x);
+    let row = i32(cell / cells_x);
+    var accumulated = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    for (var j = -1; j <= 1; j = j + 1) {
+        for (var i = -1; i <= 1; i = i + 1) {
+            // Clamped, so the border replicates instead of wrapping into the row
+            // above: the same rule the composite's bilinear tap follows.
+            let x = clamp(column + i * stride, 0, i32(cells_x) - 1);
+            let y = clamp(row + j * stride, 0, i32(cells_y) - 1);
+            let neighbour = u32(y) * cells_x + u32(x);
+            if (!covered(neighbour)) {
+                continue;
+            }
+            let spatial = (2.0 - abs(f32(i))) * (2.0 - abs(f32(j))) * 0.0625;
+            let weight = neighbour_weight(
+                centre_position,
+                centre_normal,
+                sigma,
+                neighbour,
+                spatial,
+            );
+            if (!(weight > 0.0)) {
+                continue;
+            }
+            accumulated = accumulated + source[neighbour].xyz * weight;
+            weight_sum = weight_sum + weight;
+        }
+    }
+    // No neighbour survived the gate: keep the receiver exactly as traced.
+    if (!(weight_sum > 0.0)) {
+        destination[cell] = source[cell];
+        return;
+    }
+    destination[cell] = vec4<f32>(accumulated / weight_sum, 1.0);
 }
 "#;
 
@@ -8502,6 +8916,21 @@ pub struct LightingGpuBundle {
     pub gi_temporal_layout: BindGroupLayoutId,
     /// Temporal blend pipeline shared by every view lane.
     pub gi_temporal_pipeline: prism_render_driver::ComputePipelineId,
+    /// Layout of the GI spatial filter group: one view's radiance table as the
+    /// read side and its scratch table as the write side, the published surface
+    /// table, and one level's parameters.
+    ///
+    /// The filter never enters the composite's group: it is a separate pass over
+    /// the cell table, so the composite's storage budget (`row = 8`,
+    /// `bindless = 9`) is untouched.
+    pub gi_denoise_layout: BindGroupLayoutId,
+    /// À-trous spatial filter pipeline shared by every view lane and level.
+    ///
+    /// One pipeline serves all three levels because the level only decides which
+    /// two buffers the bind group names and which stride the parameters carry;
+    /// compiling a pipeline per level would triple the bundle's shader cost for a
+    /// pass that is off by default.
+    pub gi_denoise_pipeline: prism_render_driver::ComputePipelineId,
     /// Composite pipeline and bind group.
     pub composite_pipeline: prism_render_driver::ComputePipelineId,
     /// Composite variant that also writes the AOV plane stack.
@@ -9510,6 +9939,38 @@ struct GiViewLane {
     epochs: prism_render_architecture::history::HistoryEpochs,
     /// The blend shader version the history was accumulated with.
     shader_version: u32,
+    /// The spatial filter's buffers and groups, allocated on the first frame that
+    /// asks for them.
+    ///
+    /// `None` is the default path: a lane that never filters owns no scratch
+    /// table and no extra parameters, so a frame with the filter off pays for the
+    /// bundle's pipeline (created once, shared) and nothing else.
+    denoise: Option<GiDenoiseLane>,
+}
+
+/// One view's spatial filter state: the scratch table it ping-pongs through and
+/// three groups, one per à-trous level.
+///
+/// The three levels must not run from one group, because the group names an input
+/// and an output and the ping-pong flips them; keeping one group per level means
+/// the frame graph can dispatch them as three separate passes without rebinding.
+struct GiDenoiseLane {
+    /// The read/write partner of [`GiViewLane::output`].
+    ///
+    /// Full [`OUTPUT_BYTES`], not `cell_count * 16`: the result has to be
+    /// publishable through the same `gi_layout` binding the composite reads, whose
+    /// `min_binding_size` is the whole table.
+    scratch: prism_render_driver::BufferId,
+    /// One parameter record per level (grid, stride and gates).
+    params: [prism_render_driver::BufferId; GI_DENOISE_LEVELS],
+    /// Level groups, in dispatch order.
+    groups: [prism_render_driver::BindGroupId; GI_DENOISE_LEVELS],
+    /// The grid and stride the parameters were written for.
+    ///
+    /// `None` until the first write; a frame that plans a different grid rewrites
+    /// all three records before dispatching, so a stale record can never outlive
+    /// the frame that made it.
+    grid: Option<GiCellGrid>,
 }
 
 /// Per-view GI output lanes, owned per device and per lighting bundle.
@@ -11800,6 +12261,7 @@ where
                     blend_bind_group,
                     epochs: prism_render_architecture::history::HistoryEpochs::ZERO,
                     shader_version: 0,
+                    denoise: None,
                 },
             );
         }
@@ -11810,6 +12272,15 @@ where
                 for lane in retired {
                     device.destroy_bind_group(lane.bind_group);
                     device.destroy_bind_group(lane.blend_bind_group);
+                    if let Some(denoise) = lane.denoise {
+                        for group in denoise.groups {
+                            device.destroy_bind_group(group);
+                        }
+                        for params in denoise.params {
+                            device.destroy_buffer(params);
+                        }
+                        device.destroy_buffer(denoise.scratch);
+                    }
                     device.destroy_buffer(lane.output);
                     device.destroy_buffer(lane.history);
                 }
@@ -11872,6 +12343,106 @@ where
             params: bundle.gi_temporal_params,
             surfaces,
         })
+    }
+
+    /// This view's raw GI radiance table, the buffer the trace and the temporal
+    /// blend write and the spatial filter reads.
+    ///
+    /// Exposed so a caller can snapshot the pre-filter frame (the pass's "off"
+    /// evidence is that this buffer is bit-for-bit what the frame without the pass
+    /// wrote) and so a test can seed it directly.
+    pub(crate) fn gi_view_output(&self, view: GiViewKey) -> Option<prism_render_driver::BufferId> {
+        let cache = self
+            .view_lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.lanes.get(&view).map(|lane| lane.output)
+    }
+
+    /// The buffer that holds this view's filtered radiance, or `None` while the
+    /// filter has not been prepared for the view.
+    ///
+    /// The returned table is only current on a frame that dispatched
+    /// [`Self::denoise_passes_for_view`]; a caller that composites
+    /// [`Self::gi_view_output`] instead must gate on the same switch that gated the
+    /// dispatch, because the scratch table is never written when the pass is off.
+    pub(crate) fn denoise_output(&self, view: GiViewKey) -> Option<prism_render_driver::BufferId> {
+        let cache = self
+            .view_lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .lanes
+            .get(&view)
+            .and_then(|lane| lane.denoise.as_ref())
+            .map(|denoise| denoise.scratch)
+    }
+
+    /// Prepares this view's three à-trous dispatches, in level order.
+    ///
+    /// Returns `None` when the frame has nothing to filter (a grid with no cells)
+    /// or the view owns no lane, so a caller cannot dispatch a filter over a table
+    /// that was never allocated. The resources are allocated on the first call for
+    /// a view and reused until the lane is retired, and the parameters are only
+    /// re-uploaded when the planned grid changes: a steady frame re-records three
+    /// compute passes and no uploads.
+    ///
+    /// The three dispatches must run as three separate passes, in order: each
+    /// level reads what the previous one wrote (the ping-pong flips the two
+    /// tables), and a barrier between passes is what makes the read observe the
+    /// write. After the last level the filtered result is in
+    /// [`Self::denoise_output`].
+    pub(crate) fn denoise_passes_for_view(
+        &self,
+        view: GiViewKey,
+        grid: GiCellGrid,
+        runtime: &RenderRuntime<I>,
+    ) -> Option<[GiDenoisePass; GI_DENOISE_LEVELS]>
+    where
+        I::Device: Send + Sync + 'static,
+        I::Queue: FrameSync,
+    {
+        let cell_count = grid.cell_count;
+        if grid.cells_x == 0
+            || grid.cells_y == 0
+            || grid.cell_size == 0
+            || cell_count == 0
+            || cell_count > MAX_GI_SURFACES as u32
+        {
+            return None;
+        }
+        let bundle = self.bundle.current();
+        let device: Arc<dyn RenderDevice + Send + Sync> = runtime.device_handle();
+        let mut cache = self
+            .view_lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lane = cache.lanes.get_mut(&view)?;
+        if lane.denoise.is_none() {
+            lane.denoise = Some(create_denoise_lane(
+                &*device,
+                runtime.queue(),
+                &bundle,
+                lane.output,
+            ));
+        }
+        let denoise = lane.denoise.as_mut()?;
+        if denoise.grid != Some(grid) {
+            for (level, params) in denoise.params.iter().enumerate() {
+                runtime.queue().write_buffer(
+                    *params,
+                    0,
+                    &gi_denoise_param_record(grid, gi_denoise_stride(level)),
+                );
+            }
+            denoise.grid = Some(grid);
+        }
+        let workgroups = cell_count.div_ceil(GI_DENOISE_WORKGROUP_X);
+        Some(core::array::from_fn(|level| GiDenoisePass {
+            pipeline: bundle.gi_denoise_pipeline,
+            bind_group: denoise.groups[level],
+            workgroups,
+        }))
     }
 
     /// Drops the accumulated GI of `views` so their next blend restarts from the
@@ -11950,6 +12521,94 @@ impl GiTemporalPass {
     /// Workgroups of [`WORKGROUP_SIZE`] invocations that cover `surfaces`.
     pub(crate) fn workgroups(&self) -> u32 {
         self.surfaces.div_ceil(WORKGROUP_SIZE)
+    }
+}
+
+/// One à-trous level of the GI spatial filter, for one view.
+pub(crate) struct GiDenoisePass {
+    /// Pipeline shared by every lane and level.
+    pub pipeline: prism_render_driver::ComputePipelineId,
+    /// Group bound to this level's read table, write table, the published surface
+    /// table and this level's parameters.
+    pub bind_group: prism_render_driver::BindGroupId,
+    /// Workgroups of [`GI_DENOISE_WORKGROUP_X`] invocations that cover `cell_count`.
+    pub workgroups: u32,
+}
+
+/// The parameter record of one à-trous level: `counts` and `gates`, both `vec4`.
+///
+/// Mirrors `DenoiseParams` in [`GI_DENOISE_WGSL`]. The gates are uploaded rather
+/// than compiled in so a frame can retune them without a shader permutation, and
+/// so the CPU mirror and the shader are fed the same numbers from one place.
+fn gi_denoise_param_record(grid: GiCellGrid, stride: u32) -> [u8; GI_DENOISE_PARAM_BYTES as usize] {
+    let counts = [grid.cells_x, grid.cells_y, grid.cell_count, stride];
+    let gates = [
+        GI_DENOISE_PLANE_METRES,
+        GI_DENOISE_NORMAL_COS,
+        GI_DENOISE_NORMAL_POWER,
+        GI_DENOISE_PLANE_SIGMA_SCALE,
+    ];
+    let mut record = [0u8; GI_DENOISE_PARAM_BYTES as usize];
+    record[..16].copy_from_slice(bytemuck::cast_slice(&counts));
+    record[16..].copy_from_slice(bytemuck::cast_slice(&gates));
+    record
+}
+
+/// Allocates one view's scratch table, its three parameter records and the three
+/// level groups.
+///
+/// Called once per lane, on the first frame that asks for the filter: a world that
+/// never opts in allocates none of it. The scratch table is zeroed here so an
+/// uncovered cell reads as the zero radiance the trace left, even before the first
+/// dispatch writes over it.
+fn create_denoise_lane(
+    device: &(dyn RenderDevice + Send + Sync),
+    queue: &dyn RenderQueue,
+    bundle: &LightingGpuBundle,
+    output: prism_render_driver::BufferId,
+) -> GiDenoiseLane {
+    let scratch = device.create_buffer(&BufferDescriptor::new(
+        OUTPUT_BYTES,
+        BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+    ));
+    zero_fill(queue, scratch, OUTPUT_BYTES);
+    // One record per level rather than one buffer with three offsets: a wgpu
+    // uniform binding's offset must be 256-byte aligned, and a 32-byte stride can
+    // never satisfy that.
+    let params = core::array::from_fn(|_| {
+        device.create_buffer(&BufferDescriptor {
+            label: Some("lighting-gi-denoise-params".into()),
+            size: GI_DENOISE_PARAM_BYTES,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+    let groups = core::array::from_fn(|level| {
+        // Level 0 and 2 read the traced table and write the scratch; level 1 reads
+        // the scratch back and writes the traced table. An odd number of levels
+        // therefore ends in the scratch, which is exactly the table
+        // `denoise_output` publishes.
+        let (source, destination) = if level % 2 == 0 {
+            (output, scratch)
+        } else {
+            (scratch, output)
+        };
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("lighting-gi-denoise-bind-group".into()),
+            layout: Some(bundle.gi_denoise_layout),
+            entries: vec![
+                buffer_binding(0, source, OUTPUT_BYTES),
+                buffer_binding(1, destination, OUTPUT_BYTES),
+                buffer_binding(2, bundle.surfaces, SURFACE_BYTES),
+                buffer_binding(3, params[level], GI_DENOISE_PARAM_BYTES),
+            ],
+        })
+    });
+    GiDenoiseLane {
+        scratch,
+        params,
+        groups,
+        grid: None,
     }
 }
 
@@ -13814,6 +14473,32 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         module: gi_temporal_shader,
         entry_point: "main".into(),
     });
+    // The spatial filter runs on the same two lane buffers the temporal blend
+    // owns, one as the read side and one as the write side, plus the published
+    // surface table and one level's parameters: four storage buffers and no
+    // sampled texture.
+    let gi_denoise_shader =
+        device.create_shader_module(&ShaderModuleDescriptor::wgsl(GI_DENOISE_WGSL));
+    let gi_denoise_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("lighting-gi-denoise-layout".into()),
+        entries: vec![
+            storage_layout(0, OUTPUT_BYTES, true),
+            storage_layout(1, OUTPUT_BYTES, false),
+            storage_layout(2, SURFACE_BYTES, true),
+            uniform_layout_of(3, GI_DENOISE_PARAM_BYTES),
+        ],
+    });
+    let gi_denoise_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("lighting-gi-denoise-pipeline-layout".into()),
+        bind_group_layouts: vec![gi_denoise_layout],
+        push_constant_ranges: Vec::new(),
+    });
+    let gi_denoise_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some("lighting-gi-denoise-compute".into()),
+        layout: Some(gi_denoise_pipeline_layout),
+        module: gi_denoise_shader,
+        entry_point: "main".into(),
+    });
 
     let capabilities = device.capabilities();
     let max_storage_buffers = capabilities
@@ -14093,6 +14778,8 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         gi_temporal_params,
         gi_temporal_layout,
         gi_temporal_pipeline,
+        gi_denoise_layout,
+        gi_denoise_pipeline,
         composite_pipeline,
         composite_pipeline_aov,
         composite_aov_placeholder,
@@ -14254,4 +14941,11 @@ mod gi_bilateral_tests {
 #[cfg(test)]
 mod gi_cell_perf_tests {
     include!("../text/unit/gi_cell_perf.rs");
+}
+
+// The spatial filter: the à-trous gate as a pure function (D1) and the real pass
+// over a physical GPU's cell table, including what an off frame costs it (D2).
+#[cfg(test)]
+mod gi_denoise_tests {
+    include!("../text/unit/gi_denoise.rs");
 }

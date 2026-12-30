@@ -89,6 +89,9 @@ pub struct PrismRenderPlugin<I> {
     aov_output: Option<PathBuf>,
     /// Publishes GI receivers as screen cells; off unless asked for.
     gi_cells: bool,
+    /// Runs the à-trous GI spatial filter over the cell table; off unless asked
+    /// for.
+    gi_denoise: bool,
 }
 
 impl<I: Instance> PrismRenderPlugin<I> {
@@ -107,6 +110,7 @@ impl<I: Instance> PrismRenderPlugin<I> {
             pso_cache_persistence: None,
             aov_output: None,
             gi_cells: false,
+            gi_denoise: false,
         }
     }
 
@@ -167,6 +171,29 @@ impl<I: Instance> PrismRenderPlugin<I> {
     #[must_use]
     pub fn with_gi_cells(mut self) -> Self {
         self.gi_cells = true;
+        self
+    }
+
+    /// Enables the à-trous GI spatial filter over the published cell table.
+    ///
+    /// The filter runs between the temporal blend and the composite and is the
+    /// only thing in the pipeline that removes the *spatial* part of the GI noise:
+    /// the blend is a per-cell exponential moving average with no neighbour read,
+    /// and the composite's bilateral upsample has one radiance per cell to work
+    /// with, so a noisy cell shows up as a whole `cell_size` square.
+    ///
+    /// It costs `cell_count` invocations per level (three levels at strides 1, 2
+    /// and 4 cells), which at 1920x1080 with the default 12-texel cell is 14 400
+    /// cells per level — cell-count work, not a second full-resolution target. The
+    /// result replaces the composite's GI read, so the composite pays nothing.
+    ///
+    /// The switch is off by default and lives on the plugin rather than in
+    /// [`RenderAppConfig`] for the same reason [`Self::with_gi_cells`] does: it is
+    /// an opt-in on the world, not a render setting, and a world that never sets it
+    /// records exactly the frame it recorded before this pass existed.
+    #[must_use]
+    pub fn with_gi_denoise(mut self) -> Self {
+        self.gi_denoise = true;
         self
     }
 
@@ -579,6 +606,14 @@ where
             render
                 .world
                 .insert_resource(crate::lighting_gpu::GiCellOptIn(true));
+        }
+        if self.gi_denoise {
+            // Same contract as the cell route: absence is off, and a world without
+            // the resource cannot dispatch the filter, so it cannot bind the
+            // filtered table either.
+            render
+                .world
+                .insert_resource(crate::lighting_gpu::GiDenoiseOptIn(true));
         }
         render
             .world
