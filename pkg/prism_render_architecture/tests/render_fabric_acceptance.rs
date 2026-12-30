@@ -10,7 +10,8 @@ use prism_render_architecture::backend::capability::CapabilitySet;
 use prism_render_architecture::render_fabric::{
     builtin_catalog, builtin_roots, builtin_service_ids, FeatureSelection, RenderQualityTier,
     CUSTOM_FEATURE_ID, DECAL_FEATURE_ID, HAIR_FEATURE_ID, LIT_FEATURE_ID, NPR_FEATURE_ID,
-    PARTICLE_FEATURE_ID, VOLUME_FEATURE_ID, VOLUME_SERVICE_IDS, WATER_FEATURE_ID,
+    PARTICLE_FEATURE_ID, SURFACE_FEATURE_ID, VOLUME_FEATURE_ID, VOLUME_SERVICE_IDS,
+    WATER_FEATURE_ID,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -121,7 +122,8 @@ fn builtin_fanout_resolves_every_domain_response_root_and_package_identity() {
             VOLUME_FEATURE_ID,
             PARTICLE_FEATURE_ID,
             HAIR_FEATURE_ID,
-            DECAL_FEATURE_ID
+            DECAL_FEATURE_ID,
+            SURFACE_FEATURE_ID
         ]
     );
     assert_eq!(
@@ -143,6 +145,7 @@ fn builtin_fanout_resolves_every_domain_response_root_and_package_identity() {
         PARTICLE_FEATURE_ID,
         HAIR_FEATURE_ID,
         DECAL_FEATURE_ID,
+        SURFACE_FEATURE_ID,
         LIT_FEATURE_ID,
         NPR_FEATURE_ID,
         CUSTOM_FEATURE_ID,
