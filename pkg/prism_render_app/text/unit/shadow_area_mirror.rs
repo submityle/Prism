@@ -487,6 +487,27 @@ mod tests {
         assert!(wgsl.contains("const SHADOW_AREA_PCF_TAPS: u32 = 16u;"));
         assert!(wgsl.contains("const SHADOW_AREA_BLOCKER_TAPS: u32 = 8u;"));
         assert!(wgsl.contains("return sum / f32(SHADOW_AREA_PCF_TAPS);"));
+        // The budget has to be readable off a live frame, not just off the
+        // constant: the per-pixel tap count is the only number that says what
+        // the softness cost, and a frame that cannot report it cannot be tuned.
+        let defaults = crate::stats::RenderFrameStats::default();
+        assert_eq!(
+            defaults.area_shadow_tap_budget_per_pixel,
+            SHADOW_AREA_TAP_BUDGET
+        );
+        assert_eq!(
+            defaults.area_shadow_penumbra_clamp_texels.to_bits(),
+            super::super::composite::SHADOW_AREA_MAX_PCF_TEXELS.to_bits()
+        );
+        let diagnostics = super::super::composite::ShadowDiagnostics::default();
+        assert_eq!(diagnostics.area_taps_per_pixel, SHADOW_AREA_TAP_BUDGET);
+        // One blocker search plus one penumbra kernel per shadowed light, so the
+        // per-frame cost is the slot cap times that pair and never grows with
+        // the lights a scene contains.
+        assert_eq!(
+            SHADOW_AREA_TAP_BUDGET,
+            super::super::composite::SHADOW_AREA_PIXEL_BUDGET * 24
+        );
     }
 
     /// A receiver on the emitter plane has no finite projection (the fit puts
