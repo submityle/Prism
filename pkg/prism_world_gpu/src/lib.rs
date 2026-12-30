@@ -124,6 +124,21 @@ pub use heightfield_placement::{
 #[cfg(feature = "terrain_scatter")]
 mod heightfield_placement_deletion;
 
+#[cfg(feature = "gpu")]
+mod scatter_wind_placement;
+
+#[cfg(feature = "gpu")]
+pub use scatter_wind_placement::{
+    GpuScatterWindPlacement, ScatterWindPlacementBudget, ScatterWindPlacementError,
+    ScatterWindPoseScratch, ScatterWindPoseWord, SCATTER_WIND_AXIS_Q15,
+    SCATTER_WIND_MAX_TILT_MILLI_DEG, SCATTER_WIND_PLACEMENT_ABI_VERSION,
+    SCATTER_WIND_PLACEMENT_ENTRY, SCATTER_WIND_PLACEMENT_NORMAL_WORD,
+    SCATTER_WIND_PLACEMENT_RECORD_BYTES, SCATTER_WIND_PLACEMENT_RECORD_WORDS,
+    SCATTER_WIND_PLACEMENT_TILT_WORD, SCATTER_WIND_PLACEMENT_WGSL,
+    SCATTER_WIND_PLACEMENT_WORKGROUP, SCATTER_WIND_POSE_BYTES, SCATTER_WIND_POSE_FLAG_BEND,
+    SCATTER_WIND_POSE_FLAG_STILL, SCATTER_WIND_POSE_WORDS,
+};
+
 #[cfg(feature = "terrain_scatter")]
 mod planet_placement;
 

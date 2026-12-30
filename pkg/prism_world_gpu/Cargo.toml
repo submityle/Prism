@@ -43,6 +43,11 @@ name = "planet_terrain_render_graph_gpu"
 path = "text/integration/planet_terrain_render_graph_gpu.rs"
 required-features = ["planet_terrain_rhi"]
 
+[[test]]
+name = "scatter_wind_placement_gpu"
+path = "text/integration/scatter_wind_placement_gpu.rs"
+required-features = ["gpu"]
+
 [[bench]]
 name = "resident_visibility"
 harness = false
