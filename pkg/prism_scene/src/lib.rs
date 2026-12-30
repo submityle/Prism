@@ -96,6 +96,7 @@ pub mod residency;
 #[cfg(feature = "materialize")]
 pub mod runtime;
 pub mod schema;
+pub mod spatial_index;
 pub mod streaming;
 pub mod template;
 pub mod template_codec;
@@ -179,6 +180,12 @@ pub use residency::{ResidencyPlan, ResidencyTier};
 #[cfg(feature = "materialize")]
 pub use runtime::{spawn_scene, spawn_scene_with_registry, SceneSpawnError};
 pub use schema::{SchemaMigration, SchemaMigrationError, SchemaMigrationRegistry};
+#[cfg(feature = "materialize")]
+pub use spatial_index::{build_instance_index, build_tree_index, WorldBounds};
+pub use spatial_index::{
+    Aabb3, BuildReport, InstanceEntry, InstanceRef, QueryStats, Ray3, RayHit, RayParam,
+    RefreshMode, RefreshReport, SlotPath, SpatialIndex, SpatialIndexError, SpatialIndexLimits,
+};
 pub use streaming::{
     ResidencyAction, ResidencyBudget, ResidencyCommitError, ResidencyRequest, ResidencyScheduler,
 };
@@ -379,3 +386,7 @@ mod template_tests;
 #[cfg(test)]
 #[path = "../text/unit/template_codec.rs"]
 mod template_codec_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/spatial_index.rs"]
+mod spatial_index_tests;

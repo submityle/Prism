@@ -48,6 +48,8 @@
 24. AAA 高级功能增补
 25. 基准即规格：量化目标与验收门槛
 26. 测试与验证策略
+27. 实现进度（Implementation Progress）
+28. 场景实例空间索引（scene-scoped instance spatial index）
 
 ---
 
@@ -1203,3 +1205,97 @@ OFPA 每对象文件化（§15、world §11.1）让多人并行编辑同一世�
 新增 `.github/workflows/prism-scene-portable.yml` 在 Ubuntu 与 Windows runner 上分别原生运行 `prism_scene` 全测试和 `prism_world` scene-host 测试；这是持续集成门禁定义，实际 runner 成功记录需等该 workflow 在托管 CI 执行后确认。专用 job 不启用全局 `-D warnings`，因为目标依赖 `prism_ecs` 当前存在与该功能无关的 feature-gated dead-code warning；编译错误和测试失败仍会使 job 失败。
 
 **Scene host 必需 persistence inventory**：`SceneEcsProvider::persistence_objects` 不提供空列表默认值，provider 必须枚举 cell 的全部 world persistence object；host 在 durable load/reload 中合并既存 ownership inventory 与 provider inventory，并验证 `ScenePersistenceRestoreLayout` 的 companion object 确实在其中。测试覆盖遗漏 companion 时、scene spawn 之前 fail closed。
+
+---
+
+## 28. 场景实例空间索引（scene-scoped instance spatial index）
+
+### 28.1 定位：对 §27 边界的一次正面回应
+
+§27 明确写过「空间索引、proxy⇄ECS 执行和 GPU 上传仍由上层 crate 实现并消费这些数据，不在 `prism_scene` 内复制一份平行真相源」。本节新增的模块不是对这条边界的推翻，而是对它的一次细化：
+
+- 索引的**键是场景身份**，不是实体身份：`InstanceRef { path, local, entity }`，`path` 是场景树里的嵌套槽路径（父路径 + `child.slot_root`），`local` 是模板局部实体 id。查询回答的是「**这棵树的这些实例**里哪些落在范围内」，与「世界里哪些实体互相重叠」是两个不同的问题。
+- 索引**不持有变换真相**：世界 AABB 通过 `WorldBounds` trait 由调用方注入（接世界入口在 `materialize` feature 下），`prism_scene` 不解析 `Transform`/`GlobalTransform`，不与世界侧 per-entity broadphase 竞争，也不缓存任何可被原地更新悄悄写脏的派生量——刷新必须由调用方显式发起（见 28.5）。
+- 因此世界侧 broadphase 依然是唯一的世界真相源；本模块只是让**同一批场景实例**在可见性剔除、交互选取、风场/物理影响集采集这三条高频路径上共享一份确定性的层级加速结构，而不必各自退化成对实例列表的线性扫描。
+
+### 28.2 结构选型：扁平数组 BVH，而不是均匀网格
+
+选**扁平数组 BVH**：`nodes: Vec<BvhNode>`，节点为 `{ bounds: Aabb3, kind: Leaf { start, len } | Branch { left, right } }`，`LEAF_CAPACITY = 4`，中位切分，切分轴取**质心跨度最大**的轴（并列取最低轴），排序键 `(centroid[axis], InstanceRef)` 全序。四条理由按重要性排序：
+
+1. **分布未知且极不均匀**。预制体实例天然成簇（同一棵树的所有子物体可能挤在几米内），而一棵完整场景树横跨公里级。均匀网格必须先选 cell size：选小了成簇区退化成链表，选大了稀疏区扫整格；BVH 没有这个超参数，自适应生成层级。
+2. **大包围盒不被复制**。网格会把跨多个 cell 的实例复制进每个 cell（内存与去重成本随跨度增长），BVH 每个实例只属于一个叶子，内存 O(n)。
+3. **射线查询天然**。`raycast` 需要按参数顺序剪枝，BVH 节点的包围盒给出单调的 entry 参数；网格必须走 3D DDA 并逐 cell 排序，代码量与平局语义都更难保证确定。
+4. **确定性更容易证明**。BVH 结构由「实例集合 + 全序排序键」唯一决定；网格结构还取决于 cell size 与实例→cell 的分配顺序。
+
+代价如实记录：`refresh_incremental` 只做 refit 不重构树，实例大幅移动后叶子的空间划分会退化，恢复查询性能必须走 `refresh`（重建）；不排序实例、不并行构建、不提供动态插入/删除。
+
+### 28.3 数据模型与确定性
+
+- **整数毫米**：`Aabb3 { min: [i64; 3], max: [i64; 3] }`，构造即校验 `min <= max` 与坐标范围 `±MAX_COORD_MM = 2^40`（约 ±1.1e9 米）。`f64` 只在三个入口出现一次——`Aabb3::from_f64_bounds`、`Ray3::from_f64`、`quantize_metres_to_mm`（round-half-away-from-zero）——量化之后不再有任何浮点比较参与裁决。
+- **构建与插入序无关**：`build` 先按 `(path, local)` 全序排序 → 查重（同一 `(path, local)` 出现两次即 `DuplicateInstance`，失败不产索引）→ 由排序后的路径生成**规范路径表**（`InstanceRef::path` 是表下标，因此与输入顺序无关）→ 递归中位切分。结构只依赖集合，`same_index` 逐位比较路径表、条目数组、键数组、键→槽映射与节点数组。
+- **精确的距离与射线参数**：球/点距离用 `i128` 平方距离（无开方、无 epsilon）；射线用精确有理数 `t = num/den`（`den > 0`），比较靠 `i128` 交叉相乘。范围上界保证 `num <= 2^41`、`den <= 2^31`，交叉积 `< 2^72`，永不溢出 `i128`。
+- **全序 tie-break**：所有裁决在整数上完成，同值一律由 `InstanceRef`（路径下标 → local → entity）全序决定，因此不存在「浮点相等之外的重排」这类不确定缝隙。
+
+### 28.4 查询语义
+
+| 入口 | 语义 |
+|---|---|
+| `query_aabb(&Aabb3)` | 包围盒相交（闭区间，接触即命中）；结果按 `InstanceRef` 升序 |
+| `query_sphere(centre, radius_mm)` | 中心到盒子平方距离 `<= radius²`（闭区间；`radius = 0` 表示「盒子含该点」）；负半径 `InvalidSphere` |
+| `interaction_range(centre, radius_mm)` | 与 `query_sphere` 逐位相同的答案，单独命名是因为它是风场/物理影响集的采集入口，语义必须固定 |
+| `raycast(&Ray3)` | 最近命中；`t = 0` 从 origin 起算，origin 在盒内即命中 `RayParam::zero()`；`enter > exit` 或 `exit < 0` 为未命中；同 `t` 由 `InstanceRef` 全序裁决；返回 `Option<RayHit { instance, t }>` |
+
+查询结果写入索引内部缓冲后按 `InstanceRef` 全序排序，再以 `&[InstanceRef]` 借出（借用 `&mut self`，下一次查询覆盖）。因此「同一实例集合 → 同一返回顺序」与遍历顺序、插入顺序、节点访问顺序全都无关，可以逐位断言。空索引对四类查询都返回空且 `node_tests == 0`。
+
+### 28.5 与实体更新的协作：两种刷新，成本写明
+
+原地更新（§27 的 `update_instance_in_place` / `apply_prepared_scene_tree`）只改组件列，不会通知索引——派生结构必须显式刷新。两个入口的语义与成本：
+
+| 入口 | 条件 | 结构变化 | 成本 |
+|---|---|---|---|
+| `refresh` / `refresh_instance` | 无条件 | 规范重建，结果与从零 `build` **逐位相同**（`same_index` 断言） | 收集 O(n) + 排序 O(n log n) + 构建 work；复用 spare 缓冲，热路径不新分配 |
+| `refresh_incremental` | `(path, local, entity)` 序列与索引完全一致 | 只改写叶子 bounds 并自底向上 refit（节点逆序，子下标恒大于父下标，不需要栈） | O(nodes)，无分配，`report.work == nodes`；`RefreshMode::Refit` |
+| `refresh_incremental` | 集合有任何增删/替换 | 回落 `refresh` | 同重建，`RefreshMode::Rebuild` |
+
+`RefreshReport` 用 `added / removed / replaced / moved / unchanged / skipped` 区分「集合变了」与「只是动了」，调用方可据此选择「先 refit 观察、退化后再重建」的廉价策略。refit 不重构结构：正确性不受影响（父盒始终是子盒并集），但实例大幅移动后节点盒会互相重叠、剪枝变差。**不提供单点插入/删除**——那会破坏「结构只依赖集合」这一确定性前提，增删一律走重建。
+
+### 28.6 预算与 fail-closed
+
+四项预算全部在产生副作用之前或之中检查，超限返回结构化错误：
+
+| 预算（`SpatialIndexLimits`） | 默认 | 检查点 | 超限错误 | 失败后果 |
+|---|---|---|---|---|
+| `max_instances` | 65 536 | 收集条目时（生效值 `min(limits.max_instances, MAX_INDEXED_INSTANCES = 2^22)`） | `InstanceBudget { limit, count }` | 不建索引 |
+| `max_nodes` | 131 072 | 每次 `push` 节点前 | `NodeBudget { limit, count }` | 构建中途失败，候选数据丢弃，**不产部分索引** |
+| `max_build_work` | 4 194 304 | 每个节点（`entries.len() + 1` 累加） | `BuildWorkBudget { limit, work }` | 同上 |
+| `max_query_results` | 4 096 | 每次写入结果前 | `QueryBudget { limit, count }` | 清空本次结果并返回错误（**不返回截断集**，避免调用方把不完整影响集当完整） |
+
+`build` 返回 `Result`，失败即无索引可用；`refresh*` 先构建到 spare 工作区，成功才 `swap` 进正式数据，失败归还 spare、旧索引逐位不变（`a_failed_refresh_leaves_the_previous_index_intact` 直接断言这一点）。
+
+### 28.7 可执行证据与真实数字
+
+`pkg/prism_scene/text/unit/spatial_index.rs` 新增 15 项测试（全套 **220 passed / 0 failed / 1 ignored + 1 doctest**，基线 205 + 15）：
+
+- **正确性**：400 实例 × 500 次随机 AABB 查询、300 实例 × 400 次随机球查询、400 实例 × 400 条射线（3/4 瞄准随机实例）全部与**独立实现的暴力遍历**（自己写的 slab 与平方距离，不复用索引代码）结果集合逐个相同；另以 `f64` slab 作 oracle 验证整数参数在 `1e-9` 相对误差内一致。
+- **确定性**：同一实例集两种插入序 → `same_index` 为真（逐位相同）且查询结果逐位相同；同距射线命中由 `InstanceRef` 全序裁决。
+- **增量**：原地改 1/3 实例 bounds 后 `refresh` 与从零 build 逐位相同；集合不变时 `refresh_incremental` 为 `Refit` 且 `work == nodes`；移走一个实例即回落 `Rebuild` 且与从零构建逐位相同。
+- **预算**：四项各减 1 都被拒绝，错误变体与 `limit/count` 精确匹配；收紧预算后的刷新失败而旧索引仍逐位可用。
+- **性能**（50 次 800mm³ 探测盒，`touched = node_tests + instance_tests`，对比暴力 `queries × instances`）：
+
+| 实例数 | 索引 touched | 暴力 touched | 加速比 |
+|---|---|---|---|
+| 64 | 78 | 3 200 | 41× |
+| 256 | 272 | 12 800 | 47× |
+| 1 024 | 1 018 | 51 200 | 50× |
+| 4 096 | 1 218 | 204 800 | 168× |
+
+每查询约 1.6 / 5.4 / 20.4 / 24.4 次包围盒测试（暴力恒为 n），即 touched 随规模亚线性增长、加速比随规模上升。**收益规模**：几百个实例起就明显（64 实例已有 41×），因为 BVH 每次查询只走 O(log n) 级节点；反之当查询盒覆盖几乎整个场景（全选、整树遍历）时索引不会比线性遍历更快，这类调用应直接遍历实例列表。
+
+### 28.8 边界
+
+- 接世界入口在 `materialize` feature 下（需要 `prism_ecs::World`）；纯索引与四类查询无 feature 依赖。
+- 查询结果借用索引内部缓冲（`&mut self`），不能同时持有两次结果；需要并存时调用方自行复制。
+- `refresh_incremental` 只 refit；大幅运动后必须 `refresh` 才能恢复剪枝质量。索引不序列化、不持久化、不跨进程共享，重建是唯一恢复方式。
+- `RayParam::distance_millimetres` 是截断后的报告值，精确比较必须用 `RayParam::compare`。
+- 坐标为 `i64` 毫米且限制在 `±2^40`、方向分量限制在 `±2^31`；超界输入被拒绝而不是饱和。
+- 同一几何放在不同场景树里可能得到不同平局赢家——这是刻意的确定性选择（按 `InstanceRef` 全序），不是几何近似。
