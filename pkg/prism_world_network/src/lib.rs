@@ -12,6 +12,8 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod aoi;
+mod bandwidth;
 #[cfg(feature = "crypto")]
 mod crypto_transport;
 mod delta_common;
@@ -29,6 +31,16 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+pub use aoi::{
+    classify_scene_instance, classify_tree, restrict_residency_state, restrict_scene_state,
+    AoiChangeSet, AoiClass, AoiCone, AoiError, AoiFilter, AoiInterest, AoiObserver, AoiPreview,
+    AoiRatio, AoiSubject, AoiTarget,
+};
+pub use bandwidth::{
+    AoiPlan, AoiReplicationHub, AoiResyncDirective, AoiRetraction, AoiTick, AoiTickStats,
+    ConnectionReplication, ReplicationBudget, ReplicationBudgetKind, ReplicationError,
+    ReplicationStream, TrafficPriority, DELTA_BODY_HEADER, FRAME_OVERHEAD, MIN_TICK_BYTES,
+};
 #[cfg(feature = "crypto")]
 pub use crypto_transport::{
     Aes256GcmTransport, CryptoTransportError, CryptoTransportErrorSource, ReplayWindow,
