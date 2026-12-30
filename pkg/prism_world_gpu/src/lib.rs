@@ -140,6 +140,32 @@ pub use scatter_wind_placement::{
 };
 
 #[cfg(feature = "gpu")]
+mod scatter_wind_deform;
+
+#[cfg(feature = "gpu")]
+pub use scatter_wind_deform::{
+    bend_lod, blend_component, reference_record, GpuScatterWindDeform, ScatterWindDeformBatch,
+    ScatterWindDeformBend, ScatterWindDeformBudget, ScatterWindDeformChange,
+    ScatterWindDeformError, ScatterWindDeformInstanceWord, ScatterWindDeformKey,
+    ScatterWindDeformLedger, ScatterWindDeformParamsWord, ScatterWindDeformPlan,
+    ScatterWindDeformRebuildReason, ScatterWindDeformRecordWord, ScatterWindDeformReleased,
+    ScatterWindDeformResident, ScatterWindDeformVertexWord, SCATTER_WIND_DEFORM_ABI_VERSION,
+    SCATTER_WIND_DEFORM_BLEND_MIDPOINT_BOUND, SCATTER_WIND_DEFORM_CPU_GPU_DISPLACEMENT_BOUND_MM,
+    SCATTER_WIND_DEFORM_DIRECTION_TOLERANCE_Q15, SCATTER_WIND_DEFORM_ENTRY,
+    SCATTER_WIND_DEFORM_INSTANCE_BYTES, SCATTER_WIND_DEFORM_INSTANCE_FLAG_STILL,
+    SCATTER_WIND_DEFORM_INSTANCE_WORDS, SCATTER_WIND_DEFORM_MAX_BEND_MM,
+    SCATTER_WIND_DEFORM_MAX_HEIGHT_MM, SCATTER_WIND_DEFORM_MAX_VERTEX_RADIUS_MM,
+    SCATTER_WIND_DEFORM_MAX_VERTICES_PER_INSTANCE, SCATTER_WIND_DEFORM_PARAMS_BYTES,
+    SCATTER_WIND_DEFORM_PARAM_FLAG_LOD_B_PRESENT, SCATTER_WIND_DEFORM_Q15_MAX,
+    SCATTER_WIND_DEFORM_Q15_ONE, SCATTER_WIND_DEFORM_RECORD_BYTES,
+    SCATTER_WIND_DEFORM_RECORD_FLAG_BENDED, SCATTER_WIND_DEFORM_RECORD_FLAG_LOD_B_USED,
+    SCATTER_WIND_DEFORM_RECORD_FLAG_PROCESSED, SCATTER_WIND_DEFORM_RECORD_FLAG_STILL_INSTANCE,
+    SCATTER_WIND_DEFORM_RECORD_WORDS, SCATTER_WIND_DEFORM_VERTEX_BYTES,
+    SCATTER_WIND_DEFORM_VERTEX_WORDS, SCATTER_WIND_DEFORM_WEIGHT_ONE, SCATTER_WIND_DEFORM_WGSL,
+    SCATTER_WIND_DEFORM_WORKGROUP,
+};
+
+#[cfg(feature = "gpu")]
 mod terrain_lod_morph;
 
 #[cfg(feature = "gpu")]
