@@ -2,8 +2,8 @@
 
 - 版本：Prism 0.1.0
 - 适用引擎：Prism `pkg/prism_world_terrain`（engine-neutral，`no_std + alloc`，CPU）
-- 状态：SHIPPED（24 条有向 face 棱的配对 + 精确整数参数变换 + 面棱顶点焊接/索引共享 + 跨缝法线合并规则，全部为 CPU 拓扑层）；PLANNED（GPU/RHI 与 renderer graph 接线、跨 face 的真实 dual-contouring 边界桥接策略调参、法线跨缝平滑带、跨 face 接缝的实际渲染帧验收）
-- 代码：`src/face_seam.rs`（1194 行）；测试：`text/unit/face_seam_tests.rs`（20 项）
+- 状态：SHIPPED（24 条有向 face 棱的配对 + 精确整数参数变换 + 面棱顶点焊接/索引共享 + 跨缝法线合并规则 + 法线跨缝平滑带，全部为 CPU 拓扑层）；PLANNED（GPU/RHI 与 renderer graph 接线、跨 face 的真实 dual-contouring 边界桥接策略调参、跨 face 接缝的实际渲染帧验收）
+- 代码：`src/face_seam.rs`（1194 行）+ `src/face_seam_normal_band.rs`（§10 平滑带）；测试：`text/unit/face_seam_tests.rs`（20 项）+ `text/unit/face_seam_normal_band_tests.rs`（20 项）
 - 依赖：只读复用 `src/tile.rs` 的 `TileEdge`、`src/cube_sphere.rs` 的 `CubeFace`、`src/dc_lod_transition.rs` 的 `DcFaceParam` / `DcTransitionRail` / `DcTransitionRailVertex`、`src/dc_lod_multilevel.rs` 的分层阶梯；**不修改其公开签名与语义**
 - §12 八维评估见 §8
 
@@ -22,9 +22,10 @@
 - 两种拓扑入口 `weld_face_seam`（焊接、共享索引、不发三角形）与 `bridge_face_seam`（两侧不重合时复用已发货分层阶梯补带）；
 - 跨缝法线规则：共享顶点法线 = 两侧法线的单位角平分线；绕序由阶梯按同一法线判定，不翻转；
 - fail-closed 预算 `FaceSeamLimits` / 统计 `FaceSeamStats` / 错误 `FaceSeamError`（7 个新变体 + 24 个 `DcMultiLevelError` 变体 `From` 映射，不扩既有枚举）；
+- 法线跨缝平滑带 `smooth_face_seam_normals`（§10）：接缝仍走 `weld_face_seam` 的角平分线，接缝两侧各 `band_width` 圈内按格距离整数加权向池法线收拢，圈外原样；
 - 可执行证明：20 项单元测试（24 条棱 × 7 个 LOD/格点组合 × 全部相邻面组合）。
 
-**不含**（有意留给后续切片）：GPU 侧接线与 vertex morph、跨 face 的 dual contouring cell 分解（焊缝两侧本就是一个 cell 的边界，不是两个 cell）、法线的平滑带宽度、跨 face 接缝的渲染帧时/画质验收。
+**不含**（有意留给后续切片）：GPU 侧接线与 vertex morph、跨 face 的 dual contouring cell 分解（焊缝两侧本就是一个 cell 的边界，不是两个 cell）、跨 face 接缝的渲染帧时/画质验收。
 
 ## 2. 与既有模块的分工
 
@@ -243,7 +244,9 @@ LOD 不同时**不重新发明规则**：`weld` 把粗侧采样顶到细格（co
 
 **关键取舍 3：法线用两侧角平分线而不是重算。** 模块不拥有半径场，法线是输入属性；平分线是唯一对称、缩放无关、可逐位复现的规则，并且天然给出「两侧读到同一组 bit」。
 
-**已知未覆盖项（PLANNED）**：GPU/RHI 与 renderer graph 接线、GPU vertex morph、跨 face 的 dual-contouring cell 分解（焊缝两侧 cell 是否合并）、法线跨缝平滑带宽度、真实 dual-contouring 边界顶点的桥接策略调参、跨 face 接缝的渲染帧时与画质验收、非 2 幂 LOD 比、非 cube-sphere 拓扑。
+**关键取舍 4：平滑带只改法线，不改拓扑，也不重写角平分线。** §10 的带子把接缝圈**整段交给已发货的 `weld_face_seam`**，只在其结果之上做一圈整数加权：接缝顶点逐位是焊接池法线（证据 ①：24 棱 × 9 采样两侧全 `==`），带内顶点是「自己的法线」与「池法线」的定点权重混合，带外原样。这样做保住了「接缝规则只有一个真值」——若另写一份角平分线，两条路径迟早漂移；代价是平滑带继承 weld 的全部前置校验（缝宽、法线翻转、坐标），错误经 `FaceSeamNormalBandError::Seam` 原样透出。
+
+**已知未覆盖项（PLANNED）**：GPU/RHI 与 renderer graph 接线、GPU vertex morph、跨 face 的 dual-contouring cell 分解（焊缝两侧 cell 是否合并）、真实 dual-contouring 边界顶点的桥接策略调参、跨 face 接缝的渲染帧时与画质验收、非 2 幂 LOD 比、非 cube-sphere 拓扑。法线平滑带的**宽度选择与画质验收**（§10 只交付可复现的加权与预算，`band_width` 取多少由下游按渲染结果定）。
 
 ## 9. 验证记录
 
@@ -268,3 +271,83 @@ src/planet_publication.rs:759:13    this `if` statement can be collapsed
 src/planet_publication.rs:863:13    this `if` statement can be collapsed
 src/planet_publication.rs:864:17    this `if` statement can be collapsed
 ```
+
+## 10. 法线跨缝平滑带（`src/face_seam_normal_band.rs`）
+
+### 10.1 要解决的问题
+
+§6 的规则只作用在**接缝顶点**上：棱上两侧的采样被焊成同一个顶点、法线取单位角平分线。离开棱的第一圈顶点仍各按自己 face 的参数域求法线，两侧仍是各自的单侧差分，于是接缝处形成一个二面角——几何上已经无缝（索引共享），光照上仍有一条硬边。§10 补的就是这条边的**法线收拢带**，不动拓扑、不动索引、不发三角形。
+
+### 10.2 定义
+
+- **格距离** `d`：顶点到所属 face 的接缝棱的距离，整数，单位是格点。一条 face 棱在 `segments` 段格下有一条常量轴，`d = |constant − edge.constant_index(segments)|`。接缝圈 `d = 0`，向内依次 `1, 2, …`。用格距离而不是浮点距离，是为了让「第几圈」在整数上确定、与顶点顺序无关。
+- **带**：`1 ≤ d ≤ band_width` 的顶点。`band_width ∈ 0..=8`（`FACE_SEAM_NORMAL_BAND_MAX_WIDTH`），`band_width = 0` 时整条规则退化为 §6，逐位等于 `weld_face_seam`。
+- **权重**（写死顺序，整数先算再转浮点，两侧对称）：
+
+  ```
+  denominator = band_width + 1
+  numerator   = denominator − d
+  keep        = (denominator − numerator) as f32   // = d
+  take        = numerator as f32                   // = band_width + 1 − d
+  mixed       = own * keep + seam * take           // seam 为 weld 池法线
+  normal      = unit(mixed / denominator)
+  ```
+
+  接缝份额 `(band_width + 1 − d) / (band_width + 1)`：`d = 1` 时接缝占 `band_width/(band_width+1)`，`d = band_width` 时只占 `1/(band_width+1)`。权重是**整数比**，所以同一输入重跑、顶点换顺序、两侧互换都逐位可复现。
+- **三层规则**：`d == 0` → 焊接池法线逐位复制；`1 ≤ d ≤ band_width` → 上式；`d > band_width` → 输入位原样返回（连归一化都不做，`1.0005` 倍长度就还它 `1.0005` 倍）。
+- **顺序无关**：每个采样自带 `lattice: [u32; 2]`，`FaceSeamBandSide::new` 按 `ring * (segments + 1) + along` 的规范序重排，因此输入顺序、镜像顺序、任何置换都不影响输出位；输出流也总是规范序。
+- **夹角闭式**（对称镜像模型，两侧法线与角平分线各夹 θ，`d = 1`）：`2 · atan2(sin θ, cos θ + band_width)`。
+
+### 10.3 复用与 fail-closed
+
+- 接缝圈不重写：内部把两侧 `d = 0` 采样装成 `FaceSeamRow`，调 `weld_face_seam`（`max_triangles = 0`、`min_normal_cos = FACE_SEAM_NORMAL_BAND_MIN_SEAM_COS = 0.0`），用 `source_to_welded` / `neighbor_to_welded` 把池法线映射回两侧。缝宽、法线翻转、坐标这些既有校验因此**原样继承**，错误经 `FaceSeamNormalBandError::Seam(FaceSeamError)` 透出。
+- 分配前拒绝：`band_width > 8`（`BandWidthOutOfRange`）、`band_width > limits.max_band_width`（`BandWidthExceedsLimit`）、`band_width > min(rings)`（`BandWidthNotCovered`）、`d > 8`（`BandTooDeep`）、格点非 2 幂（`LatticeNotPowerOfTwo`）、格点越界（`LatticeOutOfRange`）、两侧格距不等（`LatticeMismatch`）、棱不配对（`FaceEdgeMismatch`）、环不稠密/缺格/重复（`BandIncomplete`）、非有限（`NonFiniteVertex`）、坐标越界（`CoordinateRange`）、法线长度偏差超 `max_normal_length_error`（`NormalNotUnit`，容差内先归一化）、混合后零长度（`BandNormalDegenerate`）、预算 `VertexLimit/EdgeLimit/WorkLimit/ByteLimit`、`SizeOverflow`、`AllocationFailed`、预算形状不含法（`LimitsInvalid`）。
+- **首次写入前**：admission 阶段把带内每个顶点**先试算一遍混合并丢弃**，确认没有 `BandNormalDegenerate`，再 `try_reserve` 并写入。因此任何拒绝都发生在输出缓冲被改动之前——调用方拿到的缓冲逐位保持原样（证据 ④ 直接断言这一点）。
+- 闭式预算：`band_edges = 2·segments·(band_width+1)`；`work_units = (source_len + neighbor_len)·8`；`peak_bytes = stride·(56 + 48) + (source_len + neighbor_len)·24`（weld 池点 56 B + 两条接缝行 48 B + 输出 24 B）。
+- `smooth_face_seam_normals_into` 追加写：`stats.source_base` / `neighbor_base` 给出两块在调用方缓冲里的起点，前缀逐位不动。
+
+### 10.4 证据（20 项，`text/unit/face_seam_normal_band_tests.rs`）
+
+外部 ABI 断言；测试内的 `frame` / `sphere_point` / `weighted` 全部独立实现，`weighted` 按 §10.2 的算子顺序逐字重写，因此「带内结果等于文档里的权重」是**逐位**断言而不是容差断言。
+
+合成接缝：两侧接缝圈位置与球面点逐位相同，法线各自向自己 face 内倾固定角（`sin θ = 0.5`，即交角 60°），且**每一圈都保持这个倾角**——这是该缺陷最悲观的形态（单环规则压不住），也让每点局部标架严格正交，夹角闭式成立。
+
+| 测试 | 断言的事实（证据编号见 §10.1 之外的括号） |
+|---|---|
+| `band_width_zero_reproduces_the_weld_bitwise` | **证据 ①**：24 条有向棱 × `segments = 8` × 全部 9 个采样 × 两侧，`band_width = 0` 的输出与 `weld_face_seam` 池法线**逐位相同**（`f32::to_bits`）；`pinned = 2(S+1)`、`smoothed = untouched = 0` |
+| `blended_rings_match_the_documented_weight_bitwise` | 带内每个 `(band_width, ring, along)` 的输出与测试按其文档重算的 `mixed/denominator` 再归一化**逐位相同**（共 `Σ_{b=1..8} b·9 = 324` 个 `(band_width, ring, along)` 组合，两侧共 648 次逐位比较） |
+| `band_narrows_the_seam_angle_monotonically` | **证据 ②**：`band_width` 从 0 加到 8，`d = 1` 处两侧夹角**严格单调递减**，且与闭式 `2·atan2(sinθ, cosθ+b)` 相差 ≤ `1e-4` rad；`seam_angle_before` 恒为未平滑的 60°（≤ `1e-6`）；最宽带把夹角压到原始的 1/9 以下 |
+| `vertex_permutation_is_bitwise_neutral` | **证据 ③**：顶点整体逆序、奇偶交错换序、邻居侧逆序三种输入，输出流与 `stats` **逐位相同** |
+| `budget_minus_one_is_rejected_and_leaves_the_buffers_alone` | **证据 ④**：顶点/边/work/字节/带宽五项各取准入值减一 ⇒ 对应 `VertexLimit`/`EdgeLimit`/`WorkLimit`/`ByteLimit`/`BandWidthExceedsLimit`，且预填的源/邻居缓冲**逐位未被改动** |
+| `outside_the_band_is_returned_verbatim` | `d > band_width` 的顶点逐位等于输入（含两侧、共 10 个槽位），`untouched = 2·(rings−b)·(S+1)` |
+| `non_unit_normals_are_normalised_inside_the_tolerance` | 长度 1.0005 倍的输入被接受，输出的每个法线都是单位长度（≤ `1e-6`） |
+| `normals_outside_the_tolerance_are_refused` | 长度 1.5 倍 ⇒ `NormalNotUnit`，且拒绝发生在首次写入前（缓冲逐位不变） |
+| `non_finite_and_out_of_range_inputs_are_refused` | NaN 法线/越界格点在 `FaceSeamBandSide::new` 即被拒；坐标超 `max_abs_coordinate` ⇒ `CoordinateRange` |
+| `mismatched_lattices_and_edges_are_refused` | 两侧格距不等 ⇒ `LatticeMismatch`；非配对棱 ⇒ `FaceEdgeMismatch` |
+| `band_width_caps_are_refused` | 带宽 9 ⇒ `BandWidthOutOfRange`；带宽超调用方上限 ⇒ `BandWidthExceedsLimit` |
+| `a_band_deeper_than_the_side_is_refused` | 侧只声明 1 圈却要 2 圈 ⇒ `BandWidthNotCovered` |
+| `an_incomplete_or_too_deep_side_is_refused` | 缺一个采样 / 重复一个采样 ⇒ 拒绝；第 9 圈 ⇒ `BandTooDeep`；非 2 幂格点 ⇒ 拒绝 |
+| `a_collapsed_blend_is_refused_before_the_write` | 法线取 `+Z`、带内取 `−Z`（混合后精确为零向量）⇒ `BandNormalDegenerate`，且缓冲逐位不变 |
+| `an_unusable_budget_shape_is_refused` | `max_abs_coordinate = NaN`、`max_seam_gap < 0`、`max_normal_length_error ≥ 1` ⇒ `LimitsInvalid` |
+| `a_seam_gap_past_the_budget_is_refused_by_the_reused_weld` | 邻居接缝圈整体平移 0.5 ⇒ `Seam(FaceSeamError::SeamGapExceedsLimit)`，证明确实走了既有 weld 的校验 |
+| `stats_match_the_closed_forms` | 七个计数、`band_edges`、`work_units`、`peak_bytes` 全部等于 §10.3 的闭式，且三组计数恰好划分全部采样 |
+| `appending_keeps_the_existing_normals_in_front` | `source_base`/`neighbor_base` 等于原长度；前缀逐位不变；追加块与独立拥有的结果逐位相同 |
+| `a_rerun_is_bitwise_identical` | 同一输入连跑两次，两侧输出流与 `stats` 逐位相同 |
+| `a_single_ring_side_has_no_angle_to_measure` | 只有接缝圈的侧：`smoothed = untouched = 0`，两个夹角都报 0（没有 `d = 1` 采样可测） |
+
+**证据 ②的角度数字**（`sin θ = 0.5`，闭式 `2·atan2(sinθ, cosθ + b)`，测试断言实测值与它相差 ≤ `1e-4` rad）：
+
+| `band_width` | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|---|
+| `d = 1` 处两侧夹角（rad） | 1.047198 | 0.523599 | 0.345439 | 0.257236 | 0.204788 | 0.170062 | 0.145388 | 0.126958 | 0.112671 |
+| 同上（度） | 60.0000 | 30.0000 | 19.7922 | 14.7385 | 11.7335 | 9.7438 | 8.3301 | 7.2742 | 6.4556 |
+| 相对未平滑的比例 | 1.000 | 0.500 | 0.330 | 0.246 | 0.196 | 0.162 | 0.139 | 0.121 | 0.108 |
+
+### 10.5 本切片的验证记录
+
+隔离 target `CARGO_TARGET_DIR=/private/tmp/prism-t-seamnormal`，`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2`，全部 `--offline`：
+
+- `cargo test -p prism_world_terrain --features mesh --offline` → lib **225 passed, 0 failed**（既有 205 + 本模块 20）；
+- `cargo test -p prism_world_terrain --no-default-features --offline` → lib **221 passed, 0 failed**（既有 201 + 本模块 20），即平滑带不被任何 feature 门控；
+- `cargo fmt -p prism_world_terrain -- --check` → 干净；
+- `cargo clippy -p prism_world_terrain --features mesh --all-targets --no-deps --offline -- -D warnings` → `src/face_seam_normal_band.rs` 与 `text/unit/face_seam_normal_band_tests.rs` **0 条**诊断（`measure_first_ring` 的 8 参数在实现期已收成一个 `Written` 结构体）；crate 级仍被 §9 列出的既有 10 条告警阻断，那些文件不在本切片写集内。

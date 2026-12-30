@@ -22,6 +22,10 @@ mod dc_lod_transition;
 mod dc_lod_transition_tests;
 mod dual_contouring;
 mod face_seam;
+mod face_seam_normal_band;
+#[cfg(test)]
+#[path = "../text/unit/face_seam_normal_band_tests.rs"]
+mod face_seam_normal_band_tests;
 #[cfg(test)]
 #[path = "../text/unit/face_seam_tests.rs"]
 mod face_seam_tests;
@@ -84,6 +88,11 @@ pub use face_seam::{
     FaceSeamLimits, FaceSeamNeighbor, FaceSeamRow, FaceSeamStats, FaceSeamVertex, FaceSeamWeld,
     SeamOrientation, SeamParam, FACE_SEAM_MAX_DELTA, FACE_SEAM_MAX_LOD, FACE_SEAM_PARAM_BITS,
     FACE_SEAM_PARAM_ONE,
+};
+pub use face_seam_normal_band::{
+    smooth_face_seam_normals, smooth_face_seam_normals_into, FaceSeamBandSide, FaceSeamBandVertex,
+    FaceSeamNormalBand, FaceSeamNormalBandError, FaceSeamNormalBandLimits, FaceSeamNormalBandStats,
+    FACE_SEAM_NORMAL_BAND_MAX_WIDTH, FACE_SEAM_NORMAL_BAND_MIN_SEAM_COS,
 };
 pub use height::{DeterministicHeightSampler, HeightSample, HeightSampleValue, HeightSampler};
 pub use heightfield_surface::{
