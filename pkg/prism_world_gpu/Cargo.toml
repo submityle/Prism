@@ -44,6 +44,21 @@ path = "text/integration/planet_terrain_render_graph_gpu.rs"
 required-features = ["planet_terrain_rhi"]
 
 [[test]]
+name = "planet_terrain_plan_graph"
+path = "text/unit/planet_terrain_plan_graph.rs"
+required-features = ["planet_terrain_rhi"]
+
+[[test]]
+name = "planet_terrain_plan_graph_stream"
+path = "text/integration/planet_terrain_plan_graph.rs"
+required-features = ["planet_terrain_rhi"]
+
+[[test]]
+name = "planet_terrain_plan_frame_gpu"
+path = "text/integration/planet_terrain_plan_frame_gpu.rs"
+required-features = ["planet_terrain_rhi"]
+
+[[test]]
 name = "planet_terrain_frame_gpu"
 path = "text/integration/planet_terrain_frame_gpu.rs"
 required-features = ["planet_terrain_rhi"]

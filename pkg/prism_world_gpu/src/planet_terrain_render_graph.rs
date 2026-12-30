@@ -1041,7 +1041,7 @@ pub fn planet_outside_frustum(
         .any(|plane| plane.signed_distance(bounds.center) < -bounds.radius)
 }
 
-fn validate_extent(extent: Extent3d) -> Result<(), PlanetTerrainRenderGraphError> {
+pub(crate) fn validate_extent(extent: Extent3d) -> Result<(), PlanetTerrainRenderGraphError> {
     if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers != 1 {
         return Err(PlanetTerrainRenderGraphError::InvalidExtent {
             width: extent.width,
@@ -1052,7 +1052,7 @@ fn validate_extent(extent: Extent3d) -> Result<(), PlanetTerrainRenderGraphError
     Ok(())
 }
 
-fn validate_target(
+pub(crate) fn validate_target(
     target: &PlanetTerrainTarget,
     resource: &'static str,
 ) -> Result<(), PlanetTerrainRenderGraphError> {
@@ -1068,7 +1068,7 @@ fn validate_target(
     Ok(())
 }
 
-fn validate_bounds(
+pub(crate) fn validate_bounds(
     bounds: &PlanetTerrainPlanetBounds,
 ) -> Result<(), PlanetTerrainRenderGraphError> {
     let finite = bounds.center.iter().all(|axis| axis.is_finite());
@@ -1308,14 +1308,14 @@ fn validate_draws(
     Ok(ValidatedFrame { groups })
 }
 
-fn nonzero(
+pub(crate) fn nonzero(
     bytes: u64,
     resource: &'static str,
 ) -> Result<NonZeroU64, PlanetTerrainRenderGraphError> {
     NonZeroU64::new(bytes).ok_or(PlanetTerrainRenderGraphError::EmptyBuffer { resource })
 }
 
-fn import_buffer(
+pub(crate) fn import_buffer(
     graph: &mut RenderGraph,
     imported: &mut BTreeMap<BufferId, BufferHandle>,
     name: &'static str,

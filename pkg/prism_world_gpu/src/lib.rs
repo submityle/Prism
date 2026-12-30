@@ -223,6 +223,19 @@ pub mod planet_terrain_rhi;
 pub mod planet_terrain_render_graph;
 
 #[cfg(feature = "planet_terrain_rhi")]
+pub mod planet_terrain_plan_graph;
+
+#[cfg(feature = "planet_terrain_rhi")]
+pub use planet_terrain_plan_graph::{
+    build_planet_terrain_frame_graph, planet_terrain_plan_command_count,
+    PlanetTerrainPlanAdmission, PlanetTerrainPlanBudget, PlanetTerrainPlanBuffers,
+    PlanetTerrainPlanCaps, PlanetTerrainPlanFrame, PlanetTerrainPlanGraphError,
+    PlanetTerrainPlanRecords, PLANET_TERRAIN_PLAN_CLEAR_PASS_NAME,
+    PLANET_TERRAIN_PLAN_COMMANDS_PER_DRAW, PLANET_TERRAIN_PLAN_PASS_NAME,
+    PLANET_TERRAIN_PLAN_RECORD_STRIDE,
+};
+
+#[cfg(feature = "planet_terrain_rhi")]
 pub mod planet_terrain_frame;
 
 #[cfg(feature = "planet_terrain_rhi")]
