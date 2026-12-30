@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use prism_asset::StableGuid;
 use prism_ecs::component::Component;
@@ -19,9 +20,10 @@ use prism_scene::{
     TypedSpawnPlan,
 };
 use prism_world::{
-    CellPersistenceState, ObserverPose, SceneEcsHost, SceneEcsProvider, SceneHost,
+    ByteRange, CellPersistenceState, ObserverPose, SceneEcsHost, SceneEcsProvider, SceneHost,
     ScenePersistenceBatch, ScenePersistenceCapture, ScenePersistenceRestoreLayout,
-    ScenePersistenceSchema, SceneTreeKey, SceneTreeLedger, StreamingCellIo, StreamingCellPayload,
+    ScenePersistenceSchema, SceneTreeKey, SceneTreeLedger, StreamingCellCompletion,
+    StreamingCellHandle, StreamingCellIo, StreamingCellPayload, StreamingCellRequest,
     StreamingDemandRules, StreamingLane, StreamingPhysicsHook, StreamingSectorState,
     StreamingTickBudget, StreamingTickConfig, StreamingTickDriver, StreamingTickPhase,
     StreamingTickStats,
@@ -396,7 +398,15 @@ fn persistence_log(object: WorldPersistentId) -> Option<AppendOnlyLog> {
 /// One in-flight read of the in-memory [`StreamingCellIo`] stub.
 struct MemoryRequest {
     sector: SectorId,
+    /// Bytes this read is expected to produce, already reduced by its range.
+    len: usize,
     remaining: u8,
+}
+
+/// Bytes of one completed read, kept until the driver releases the handle.
+struct MemoryPayload {
+    sector: SectorId,
+    bytes: Vec<u8>,
 }
 
 /// Error surface of the IO stub, so tests can drive both provider failure
@@ -405,6 +415,7 @@ struct MemoryRequest {
 enum MemoryIoError {
     SubmitRejected(SectorId),
     PollRejected(SectorId),
+    UnknownHandle,
 }
 
 /// Deterministic in-memory cell IO.
@@ -417,9 +428,14 @@ struct MemoryIo {
     latency: u8,
     payload_len: usize,
     submit_attempts: Vec<SectorId>,
+    requests: Vec<StreamingCellRequest>,
     cancels: Vec<u64>,
     inflight: BTreeMap<u64, MemoryRequest>,
+    completed: BTreeMap<StreamingCellHandle, MemoryPayload>,
+    released: Vec<StreamingCellHandle>,
+    served_bytes: usize,
     next_token: u64,
+    next_handle: u64,
     reject_submit_for: Option<SectorId>,
     reject_poll_for: Option<SectorId>,
     wrong_sector_for: Option<SectorId>,
@@ -431,9 +447,14 @@ impl MemoryIo {
             latency,
             payload_len,
             submit_attempts: Vec::new(),
+            requests: Vec::new(),
             cancels: Vec::new(),
             inflight: BTreeMap::new(),
+            completed: BTreeMap::new(),
+            released: Vec::new(),
+            served_bytes: 0,
             next_token: 0,
+            next_handle: 0,
             reject_submit_for: None,
             reject_poll_for: None,
             wrong_sector_for: None,
@@ -442,18 +463,43 @@ impl MemoryIo {
 
     /// Payload bytes are a pure function of the sector, so a checksum is a
     /// verifiable fingerprint of *which* cells committed.
-    fn payload(&self, sector: SectorId) -> Vec<u8> {
-        (0..self.payload_len)
+    ///
+    /// `len` is what the read actually asked for, so a ranged read produces a
+    /// shorter payload and the fixtures can prove that the interval travelled
+    /// all the way into the provider.
+    fn payload(&self, sector: SectorId, len: usize) -> Vec<u8> {
+        (0..len)
             .map(|index| (index as u8).wrapping_add(sector.morton_hint() as u8))
             .collect()
+    }
+
+    /// Bytes this request expects, honouring an explicit range length.
+    fn request_len(&self, request: StreamingCellRequest) -> usize {
+        match request.range() {
+            Some(range) => match range.len() {
+                Some(len) => usize::try_from(len).unwrap_or(self.payload_len),
+                None => {
+                    let offset = usize::try_from(range.offset()).unwrap_or(self.payload_len);
+                    self.payload_len.saturating_sub(offset)
+                }
+            },
+            None => self.payload_len,
+        }
+    }
+
+    /// Completions the driver has not released yet.
+    fn retained(&self) -> usize {
+        self.completed.len()
     }
 }
 
 impl StreamingCellIo for MemoryIo {
     type Error = MemoryIoError;
 
-    fn submit(&mut self, sector: SectorId) -> Result<u64, Self::Error> {
+    fn submit(&mut self, request: StreamingCellRequest) -> Result<u64, Self::Error> {
+        let sector = request.sector();
         self.submit_attempts.push(sector);
+        self.requests.push(request);
         if self.reject_submit_for == Some(sector) {
             return Err(MemoryIoError::SubmitRejected(sector));
         }
@@ -463,30 +509,56 @@ impl StreamingCellIo for MemoryIo {
             token,
             MemoryRequest {
                 sector,
+                len: self.request_len(request),
                 remaining: self.latency,
             },
         );
         Ok(token)
     }
 
-    fn poll(&mut self, request: u64) -> Option<Result<StreamingCellPayload, Self::Error>> {
-        let sector = {
+    fn poll(&mut self, request: u64) -> Option<Result<StreamingCellCompletion, Self::Error>> {
+        let (sector, len) = {
             let entry = self.inflight.get_mut(&request)?;
             if entry.remaining > 0 {
                 entry.remaining -= 1;
                 return None;
             }
-            entry.sector
+            (entry.sector, entry.len)
         };
         self.inflight.remove(&request);
         if self.reject_poll_for == Some(sector) {
             return Some(Err(MemoryIoError::PollRejected(sector)));
         }
         let reported = self.wrong_sector_for.unwrap_or(sector);
-        Some(Ok(StreamingCellPayload::new(
-            reported,
-            self.payload(sector),
-        )))
+        let handle = StreamingCellHandle::new(self.next_handle);
+        self.next_handle = self.next_handle.saturating_add(1);
+        let bytes = self.payload(sector, len);
+        self.served_bytes = self.served_bytes.saturating_add(bytes.len());
+        self.completed
+            .insert(handle, MemoryPayload { sector, bytes });
+        Some(Ok(StreamingCellCompletion::new(reported, handle)))
+    }
+
+    fn payload(
+        &self,
+        handle: StreamingCellHandle,
+    ) -> Result<StreamingCellPayload<'_>, Self::Error> {
+        let entry = self
+            .completed
+            .get(&handle)
+            .ok_or(MemoryIoError::UnknownHandle)?;
+        Ok(StreamingCellPayload::new(
+            entry.sector,
+            Cow::Borrowed(entry.bytes.as_slice()),
+        ))
+    }
+
+    fn release(&mut self, handle: StreamingCellHandle) -> bool {
+        let Some(_) = self.completed.remove(&handle) else {
+            return false;
+        };
+        self.released.push(handle);
+        true
     }
 
     fn cancel(&mut self, request: u64) -> bool {
@@ -1380,4 +1452,140 @@ fn tick_sequence_is_deterministic() {
             .filter_map(|tick| tick.payload_checksum)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn a_ranged_read_reaches_the_provider_and_reads_only_the_interval() {
+    let target = sector(80);
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[target]);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 16),
+        config(sector(0), rules(1, 4), default_budget()),
+    );
+    let range = ByteRange::new(8, Some(8));
+    driver.set_read_range(target, range);
+    assert_eq!(driver.read_range(target), Some(range));
+    let mut hook = CountingHook::default();
+
+    let result = driver.tick(&[target], &[], NestedSpawnLimits::default(), &mut hook);
+    assert!(result.is_ok(), "a ranged tick must succeed: {result:?}");
+    let Ok(report) = result else {
+        return;
+    };
+
+    // The interval is caller intent, so the provider sees it verbatim.
+    let request = driver.io().requests.first().copied();
+    assert_eq!(request.map(StreamingCellRequest::sector), Some(target));
+    assert_eq!(
+        request.and_then(StreamingCellRequest::range),
+        Some(range),
+        "the read interval must travel to the provider"
+    );
+    // Evidence of a partial read, on both sides of the transaction: the
+    // provider produced 8 bytes of a 16-byte cell, and the commit accounted the
+    // same 8 bytes of payload.
+    assert_eq!(driver.io().served_bytes, 8);
+    assert_eq!(report.stats.payload_bytes, 8);
+    assert_eq!(report.stats.committed, vec![target]);
+    assert_eq!(marker(&driver, target), Some(70));
+    // Committed bytes are handed back, so no provider slot survives the tick.
+    assert_eq!(driver.io().retained(), 0);
+    assert_eq!(driver.io().released.len(), 1);
+
+    // Clearing the restriction restores the whole-cell read.
+    assert_eq!(driver.clear_read_range(target), Some(range));
+    assert!(driver
+        .tick(&[target], &[], NestedSpawnLimits::default(), &mut hook)
+        .is_ok());
+    assert_eq!(
+        driver
+            .io()
+            .requests
+            .last()
+            .copied()
+            .and_then(StreamingCellRequest::range),
+        None
+    );
+    assert_eq!(driver.io().served_bytes, 24);
+}
+
+#[test]
+fn lane_and_score_are_rederived_per_tick_at_the_provider() {
+    let target = sector(81);
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[target]);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), default_budget()),
+    );
+    let mut hook = CountingHook::default();
+
+    assert!(driver
+        .tick(&[target], &[], NestedSpawnLimits::default(), &mut hook)
+        .is_ok());
+    let far = driver.io().requests[0];
+    assert_eq!(far.lane(), StreamingLane::Speculative);
+    let far_score = far.priority_score();
+
+    // The observer moves onto the demanded sector: the *same* demand is now
+    // Critical, and the provider sees the re-derived lane on the next tick.
+    driver.set_observer(ObserverPose::new(target));
+    assert!(driver
+        .tick(&[target], &[], NestedSpawnLimits::default(), &mut hook)
+        .is_ok());
+    let near = driver.io().requests[1];
+    assert_eq!(near.lane(), StreamingLane::Critical);
+    assert!(
+        near.priority_score() > far_score,
+        "a Critical demand must score above a Speculative one: {} vs {}",
+        near.priority_score(),
+        far_score
+    );
+}
+
+#[test]
+fn a_ready_payload_is_released_when_its_sector_is_evicted() {
+    let target = sector(82);
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[target]);
+    // No cell commits this tick, so the completed read stays ready and keeps
+    // its provider slot.
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), StreamingTickBudget::new(4, 0, 0)),
+    );
+    let mut hook = CountingHook::default();
+
+    assert!(driver
+        .tick(&[target], &[], NestedSpawnLimits::default(), &mut hook)
+        .is_ok());
+    assert_eq!(driver.io().retained(), 1);
+    assert!(driver.io().released.is_empty());
+
+    let evicted = driver.tick(&[], &[], NestedSpawnLimits::default(), &mut hook);
+    assert!(
+        evicted.is_ok(),
+        "eviction must not fail the tick: {evicted:?}"
+    );
+    let Ok(evicted) = evicted else {
+        return;
+    };
+    assert_eq!(evicted.stats.evicted, vec![target]);
+    assert_eq!(driver.demand_count(), 0);
+    // Eviction gives the provider its slot back instead of only forgetting it.
+    assert_eq!(driver.io().retained(), 0);
+    assert_eq!(driver.io().released.len(), 1);
 }

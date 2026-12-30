@@ -1,9 +1,9 @@
 # prism_world 确定性世界流式 tick 驱动设计
 
-- 版本：v0.1
+- 版本：v0.2（v0.1 的三处接口缺口已补齐：借用载荷、区间读、逐 tick lane 优先级）
 - 适用引擎：Prism（脱离 Bevy 后的独立引擎，`edition 2024`，`no_std + alloc`，纯 CPU、无 GPU、无 runtime 依赖）
-- 状态：**SHIPPED**（实现 + 13 项专项测试 + 既有回归通过；见 §7 验证）。
-  `prism_world_runtime::io_preempt::PreemptiveCellIo` 作为 `StreamingCellIo` 的适配为 **PLANNED**（见 §8.1）。
+- 状态：**SHIPPED**（实现 + 16 项专项测试 + 既有回归通过；见 §7 验证）。
+  `prism_world_runtime` 侧的 `StreamingCellIoAdapter` / `AssetContainerStreamingIo` 适配**已落地**（见 §8.1）。
 - 关联：`pkg/prism_world/docs/scene_unified_reload_transaction_zh.md`、`docs/prism_world_system_implementation_zh.md` M1–M3
 - 回链模块：`pkg/prism_world/src/streaming_tick.rs`、`pkg/prism_world/text/unit/streaming_tick.rs`
 
@@ -35,8 +35,12 @@ scene 状态，只决定**这一 tick 提交哪些 sector**。
 
 | 项 | 语义 |
 |---|---|
-| `StreamingCellIo` | 驱动唯一依赖的 IO 抽象：`submit(&mut self, SectorId) -> Result<u64, Self::Error>`（返回请求令牌）、`poll(&mut self, token) -> Option<Result<StreamingCellPayload, Self::Error>>`（`None` = 未就绪）、`cancel(&mut self, token) -> bool` |
-| `StreamingCellPayload { sector, bytes }` | 一次读取的完成结果，自带 sector 身份，用于识别错配 |
+| `StreamingCellIo` | 驱动唯一依赖的 IO 抽象，五方法：`submit(&mut self, StreamingCellRequest) -> Result<u64, Self::Error>`（返回请求令牌）、`poll(&mut self, token) -> Option<Result<StreamingCellCompletion, Self::Error>>`（`None` = 未就绪）、`payload(&self, handle) -> Result<StreamingCellPayload<'_>, Self::Error>`（借用字节）、`release(&mut self, handle) -> bool`、`cancel(&mut self, token) -> bool` |
+| `StreamingCellPayload<'a> { sector, bytes: Cow<'a, [u8]> }` | 一次读取的**字节视图**：`Borrowed` 时直接指向 provider 的 mmap/缓冲，`Owned` 时接管后端移交的 `Vec`；自带 sector 身份，用于识别错配 |
+| `StreamingCellCompletion { sector, handle }` | 一次读取的**完成事件**（`Copy` + 整数句柄），与字节解耦：完成时后端仍持有字节，句柄只是借条 |
+| `StreamingCellHandle` | provider 侧字节槽位的不透明句柄（`u64`），`release` 前有效；跨 tick 保存不会与 `&mut self` 冲突 |
+| `StreamingCellRequest { sector, range, lane, priority_score }` | 一次提交的全部输入：sector + 可选区间 + **本 tick** 的 lane 与分数（逐 tick 重新派生，不是提交时快照） |
+| `ByteRange { offset, len: Option<u64> }` | 区间读描述：`len = None` 表示「到 cell 末尾」，`ByteRange::whole()` 表示整 cell；越界由 provider 拒绝 |
 | `StreamingLane` | 三档 lane：`Critical`（距离 0）/ `Near`（≤ `near_radius`）/ `Speculative`（其余），`rank()` = 3/2/1 |
 | `StreamingDemandRules` | `near_radius` + `starvation_deadline`（`DEFAULT` = 1 / 4）；`lane_for(distance)`、`priority_score(lane, age)` |
 | `ObserverPose` | 观察者所在 sector，需求距离由 `SectorId::distance`（Chebyshev）算出 |
@@ -77,6 +81,50 @@ where
 `with_log(Option<&AppendOnlyLog>)`，以及 `host()`/`ledger()`/`trees()`/`io()`/`config()`/`set_config`/`set_observer`/
 `tick_index`/`demand_count`/`demands()`。
 
+### 2.1 拥有权与生命周期：为什么 `poll` 只交句柄
+
+这是本次接口演进的核心决策，也是唯一能把「借用字节」与 `&mut self` 同时留在类型系统里的做法。
+
+**问题**。若沿用 v0.1 的 `poll(&mut self) -> Option<Result<StreamingCellPayload<'_>, E>>`，
+返回值的生命周期来自 `&mut self`：只要驱动还想保留这份载荷（推迟重试、下一 tick 提交都要保留），
+那个 `&mut self` 借用就一直活着，于是**无法再调用 `submit`/`poll`/`cancel`**。
+而驱动把 `io` 与载荷放在同一个结构里，保留载荷 = 保留对 `io` 的可变借用 —— 直接自相矛盾。
+这正是「返回借用值的 `&mut self` 方法」的经典死结，`no_std` + `#![forbid(unsafe_code)]` 下更不能用自引用结构绕过。
+
+**候选与取舍**：
+
+| 方案 | 结论 | 理由 |
+|---|---|---|
+| ① `poll` 返回借用载荷 | 否决 | 载荷被保留则 `&mut self` 借用不释放，后续任何调用都编译不过（见上） |
+| ② `poll` 接受输出参数（`&mut Vec<u8>`） | 否决 | 必须把字节拷进驱动缓冲区，正好毁掉零拷贝与 mmap 借用这两个目标 |
+| ③ 返回 `Arc` 视图 | 否决 | 每 tick 热路径加一层堆间接与原子计数，且仍无法表达「借用 mmap」而无拷贝或 `unsafe` 自引用 |
+| ④ **完成事件 + 句柄 + 借用访问器**（采纳） | 采纳 | `poll` 只交出 `Copy` 的 `{ sector, handle }`；字节通过 `payload(&self, handle)` 按需借用；`release(&mut self, handle)` 交还槽位 |
+
+采纳方案的关键点：
+
+- **借用被限制在一次测量内**。`fn payload(&self, handle) -> Result<StreamingCellPayload<'_>, E>` 的
+  `'_` 只与这一次 `&self` 绑定；驱动在 ④ 的测量循环里取长度与指纹，循环结束即释放借用，
+  从不把借用与 provider 一起存进结构体。因此不需要 `unsafe`、不需要自引用、`forbid(unsafe_code)` 依旧成立。
+- **句柄是纯整数**，可跨 tick 保存（推迟重试要保留、驱逐要 release），与 `&mut self` 无生命周期关系。
+- **不变量**：句柄从 `poll` 返回起有效，直到 `release` 或 `cancel`；对未知/已释放句柄取载荷必须返回 `Err`，
+  不允许静默给空切片。`release` 返回 `false` 表示句柄已不归该 provider 所有。
+- **身份校验有两处**：`StreamingCellCompletion.sector`（完成事件自称的 sector，错配在这里发现并 `release` 后推迟）
+  与 `StreamingCellPayload.sector`（字节来自哪个 sector，提交前再校验一次）。
+- `Cow<'a, [u8]>` 让同一 trait 同时服务两类后端：能借的（mmap / 常驻缓冲）给 `Borrowed`，
+  只能移交所有权的（`Vec` 出队）给 `Owned`；驱动侧统一按 `payload.bytes.as_ref()` 计数与折叠指纹。
+
+### 2.2 区间读与逐 tick 优先级
+
+- **区间读**：`StreamingCellRequest.range: Option<ByteRange>` 由驱动从 `set_read_range(sector, range)` 读取
+  （`clear_read_range` 撤销，`read_range` 查询；`ByteRange::whole()` 等价于撤销并直接删除表项，
+  因此「整 cell」不产生额外分配与分支）。这是 **sector 粒度** 的读窗口，而不是每次 submit 的临时参数：
+  抢占重启时「只补缺失区间」是对同一 sector 的持续策略，放在驱动级才有意义。
+  语义：`offset` 相对 cell 流起点；`len = None` 表示读到末尾；`len = Some(0)` 与越界区间是非法的，
+  provider 必须显式报错而不是静默整 cell（runtime 侧见 `prism_world_io_preemption_zh.md`）。
+- **逐 tick 优先级**：`lane` 与 `priority_score` 每 tick 在 ① 阶段由 `StreamingDemandRules` 重新派生，
+  然后**随每 tick 的 `submit` 一起下发**。因此「lane 提升」不需要（也不能）在提交后修改：
+  本次提交带的就是本次 tick 的结论；未提交的 sector 下一 tick 自然带上新结论。
+
 ## 3. 五阶段固定顺序
 
 `tick` 内部严格按 `StreamingTickPhase::ORDER` 顺序推进，`stats.phases` 就是该数组的副本，测试直接断言
@@ -98,7 +146,9 @@ score 规则：`rank * (deadline + 1) + min(age, deadline)`。`span = deadline +
 ### ② IO admission——IO 准入
 
 取所有 `state == Pending` 且 `retry_at <= tick` 的 sector，按调度键升序排序，取前
-`max_io_submissions` 个，逐个 `io.submit(sector)`。成功则记 `token`、状态转 `InFlight`、记入 `stats.submitted`；
+`max_io_submissions` 个，逐个 `io.submit(request)`，其中 `request` 由 `cell_request(sector)` 组装：
+本 tick 的 `lane`/`priority_score`（取自 `DemandEntry`）+ `read_ranges[sector]`（若设置了区间）。
+成功则记 `token`、状态转 `InFlight`、记入 `stats.submitted`；
 失败则 `defer_pending(IoAdmission)`（失败次数 +1，`retry_at = tick + backoff`，状态回 `Pending`），
 原因字符串进 `deferrals`。**超预算的 sector 不丢**：它们保持 `Pending`，下一 tick 参与同一排序。
 
@@ -117,9 +167,13 @@ primary = if promoted { age_ticks } else { priority_score }
 对本 tick 所有 `InFlight` 条目各 poll 一次：
 
 - `None` → 保持 `InFlight`；
-- `Ok(payload)` 且 `payload.sector == sector` → 存入 `payload`，状态转 `Ready`，记入 `stats.completed`；
-- `Ok(payload)` 但 sector 错配 → 视为失败（`defer_pending(Completion)`，令牌清空、`payload` 丢弃）；
+- `Ok(completion)` 且 `completion.sector == sector` → 存 `handle`，状态转 `Ready`，记入 `stats.completed`；
+- `Ok(completion)` 但 sector 错配 → 先 `io.release(completion.handle)`（不泄漏槽位），再
+  `defer_pending(Completion)`（令牌清空）；推迟原因保留 v0.1 文案
+  `"payload sector {:?} does not match request {:?}"`；
 - `Err(e)` → `defer_pending(Completion)`，原因 `format!("{e:?}")`。
+
+③ 只搬句柄、不搬字节，所以完成回填是 `Copy` 成本，且完成事件不会把 provider 的借用带进驱动的账本。
 
 ③ 结束后快照三队列长度（`queued_pending` / `queued_in_flight` / `queued_ready`），因此这三个数字是
 「本 tick 结束时」的真实排队量，而不是阶段 ① 之前的残值。
@@ -139,10 +193,21 @@ self.host.reload_cells_and_trees_atomic(
 **树先 cell 后**的顺序由该事务内部保证（它先 stage 树、再 `StagedTreeBatch::commit`，最后
 `publish_staged_cell_batch`），驱动不重复实现、也不改变这个顺序。
 
-成功：`committed = Some(outcome)`，逐个把已提交 sector 移出队列，并把其 `payload` 折叠进
-`payload_bytes`（累加）与 `payload_checksum`（FNV-1a），`persistence_snapshot` 取自 outcome。
-失败：对**每个** `Ready` sector 调 `defer_ready(Commit)`（保持 `Ready`、保留 `payload`、`retry_at` 退避），
+字节在**事务之前**测量（`measure_ready_payloads`）：对每个待提交 sector 调
+`io.payload(handle)`，累加 `payload.bytes.len()`、以 `fnv1a64` 折叠 `payload.bytes.as_ref()`；
+`payload_bytes` / `payload_checksum` 的口径与 v0.1 逐字节等价（同一条 seed 链）。
+取不到载荷（无句柄 / `Err` / `payload.sector` 与 Ready sector 不符）时该 sector 改为
+`defer_ready(Commit)`（原因 `"ready sector has no payload handle"` / `"payload sector does not match the ready sector"` /
+`format!("{error:?}")`），并从本 tick 的提交候选里剔除 —— 不拿空载荷冒充成功。
+
+成功：`committed = Some(outcome)`，逐个把已提交 sector 移出队列，并 `io.release(handle)` 交还槽位
+（此时字节已折叠进统计，槽位可以安全复用），`persistence_snapshot` 取自 outcome。
+失败：对**每个** `Ready` sector 调 `defer_ready(Commit)`（保持 `Ready`、**保留句柄**、`retry_at` 退避），
 `commit_error = Some(e)`，`committed = None`，`commit_attempted = true`。
+
+驱逐路径（① 或 ③ 里删条目）与 `defer_pending` 同样成对处理：先 `take` 出句柄，出了借用作用域再
+`io.release(handle)`，因此任何一条失败/驱逐路径都不会留下无人引用的字节槽位
+（测试 `a_ready_payload_is_released_when_its_sector_is_evicted` 断言 `retained == 0`）。
 
 ### ⑤ Physics——可选物理钩子
 
@@ -234,38 +299,55 @@ self.host.reload_cells_and_trees_atomic(
 ## 7. 验证（真实执行）
 
 ```
-CARGO_TARGET_DIR=/private/tmp/prism-t-tick CARGO_PROFILE_DEV_DEBUG=0 \
+CARGO_TARGET_DIR=/private/tmp/prism-t-cow CARGO_PROFILE_DEV_DEBUG=0 \
 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
 cargo test -p prism_world --features scene_host --offline
 ```
 - `--lib` 既有回归：**52 passed / 0 failed**；
 - `--test scene_transaction`：**10 passed / 0 failed**；
-- 新增 `--test streaming_tick`：**13 passed / 0 failed**（合计 75 passed / 0 failed）。
+- `--test streaming_tick`：**16 passed / 0 failed**（v0.1 的 13 项 + 本次 3 项，合计 78 passed / 0 failed）。
 
-13 项测试：`tick_runs_the_five_phases_in_order`、`commit_waits_for_the_completion_phase`、
+16 项测试：`tick_runs_the_five_phases_in_order`、`commit_waits_for_the_completion_phase`、
 `demand_lanes_and_scores_follow_the_observer`、`io_admission_is_budgeted_and_keeps_a_stable_order`、
 `commit_failure_defers_the_ready_cells_and_retries_next_tick`、`tree_failure_keeps_cells_and_old_trees_intact`、
 `physics_failure_keeps_the_committed_cells`、`persistence_snapshot_is_committed_with_the_cells`、
 `eviction_cancels_the_in_flight_read`、`mismatched_payload_is_deferred_then_retried`、
 `submit_and_poll_failures_back_off_and_retry`、`sustained_pressure_serves_every_sector`、
-`tick_sequence_is_deterministic`。
+`tick_sequence_is_deterministic`，以及本次新增：
+`a_ranged_read_reaches_the_provider_and_reads_only_the_interval`（区间只读 8 字节：
+`served_bytes == 8`、`payload_bytes == 8`、`retained() == 0`、`released.len() == 1`；撤销区间后累计 24 字节）、
+`lane_and_score_are_rederived_per_tick_at_the_provider`（Speculative → Critical，分数随 lane 上升）、
+`a_ready_payload_is_released_when_its_sector_is_evicted`（`StreamingTickBudget::new(4, 0, 0)` 让 Ready 不被提交，
+下一 tick 空需求驱逐后 `retained() == 0`）。
 
-- `cargo fmt -p prism_world -- --check`：通过（本切片两个文件已 `rustfmt --edition 2024`）。
+- `cargo fmt -p prism_world -p prism_world_runtime -- --check`：通过。
 - `cargo clippy -p prism_world --features scene_host --all-targets --no-deps --offline -- -D warnings`：
-  新增/改动文件**零告警**；仍失败的是**写集之外的既有告警**（如实列出、未修）：
+  本切片改动文件（`src/streaming_tick.rs`、`text/unit/streaming_tick.rs`、`src/lib.rs` 的导出行）
+  **零告警**；仍失败的是**写集之外的既有告警**（如实列出、未修）：
   `src/scene_host.rs:1227` `collapsible_if`、`src/scene_host/regression_tests.rs:238-239`
   `field_reassign_with_default`、`src/scene_host/persistence_bridge.rs:543` `items_after_test_module`、
-  `src/lib.rs:649` `unnecessary_qualification`、`src/lib.rs:715` `unnecessary_qualification`（后两项在 `lib.rs` 既有的
-  内联 `mod tests` 里，非本切片新增）、`benches/world_tick.rs:35` `undocumented_unsafe_blocks`，
-  以及依赖 `prism_ecs/src/reflect_bridge.rs:124` 的 `unnecessary_qualification`。
+  `src/lib.rs:650` 与 `src/lib.rs:716` `unnecessary_qualification`（既有的内联 `mod tests` 内，非本切片新增）、
+  `benches/world_tick.rs:35` `undocumented_unsafe_blocks`，以及依赖 `prism_ecs/src/reflect_bridge.rs:124` 的 `dead_code`。
 
 ## 8. 已知边界与取舍
 
-1. **`PreemptiveCellIo` 适配为 PLANNED**。本切片只定义 trait 并用确定性内存 provider 实现；
-   在 `prism_world_runtime` 里写 `impl StreamingCellIo for PreemptiveCellIoAdapter`（方向 runtime → world）
-   是下一步，本次写集不允许改 runtime，故未实施，也不宣称 runtime 链路已接。
-2. **不解析载荷**。`StreamingCellPayload` 只有 `sector` + 字节；驱动不做 schema 解码、不做资源驻留判定，
+1. **runtime 适配已落地（v0.2）**。`prism_world_runtime::StreamingCellIoAdapter`（任意 `CellIo` 后端）
+   与 `AssetContainerStreamingIo`（`open_cell` + mmap 借用）都实现了本 trait，方向仍是 runtime → world。
+   细节、错误对齐与实测数字见 `pkg/prism_world_runtime/docs/prism_world_io_preemption_zh.md`。
+   真实抢占式 IO 的吞吐/延迟仍属 runtime 侧 的度量，不在本 crate 的测试范围内。
+2. **不解析载荷**。`StreamingCellPayload` 只有 `sector` + 字节视图；驱动不做 schema 解码、不做资源驻留判定，
    只做字节计数与 FNV-1a 指纹。解码/驻留属 provider 与 `prism_scene` 的职责。
+2.1 **区间读的语义由 provider 兑现**。驱动只保证「本 tick 把区间原样下发、不静默忽略」；
+   真实后端若没有区间能力，必须显式报错或明确回退整 cell 并记账（runtime 侧的 `RangePolicy` 就是这两种策略），
+   而不是由驱动猜。驱动侧没有「区间不可用」的降级路径，因为这属于 provider 能力查询，不属于 tick 策略。
+2.2 **句柄的有效期是契约而非 RAII**。`release` 是显式的：驱动在提交成功、驱逐、取消、`payload` 取用失败
+   这四条路径上都成对 release，但没有 `Drop` 兜底（`no_std` + 不持有 provider 借用）。
+   若调用方自己实现 `StreamingCellIo`，必须保证「`poll` 交出的句柄最终被 `release` 或 `cancel`」，
+   否则字节槽位会滞留。
+2.3 **mmap 借用的可执行证据是几何证明**。断言 `payload.as_bytes().as_ptr() - range.start` 对两个不同 cell
+   得到**同一个页对齐基址**，且该窗口长度为整段流；能证明「指向同一块页对齐映射」，但无法直接断言
+   「落在 `mapped_bytes()` 区间内」——那个访问器是 `prism_asset_container` 的 `pub(crate)`，不在本次写集内。
+   补一个 `pub fn mapped_bytes()` 即可把证据升级为区间包含，属后续一行改动。
 3. **③ 每 tick 每令牌只 poll 一次**。这让「一 tick 的进度」有严格上界（提交上限 × 1 次完成），
    代价是完成粒度粗：真实 IO 一 tick 内完成多个请求时，剩余完成要等下一 tick 才回填。
    若要更细，可在 ③ 内部加「每 tick 每令牌轮询次数」预算，那是纯新增字段。
@@ -282,26 +364,37 @@ cargo test -p prism_world --features scene_host --offline
 
 ## 9. 与既有 API 的关系
 
-**无破坏性变更，纯新增**。`reload_cells_and_trees_atomic` / `reload_pending_cells_and_trees_atomic` /
-`SceneEcsHost` 的 staging 原语均未改动，驱动只调用。`lib.rs` 只加 `pub mod streaming_tick;` 与 16 项
-`pub use streaming_tick::{…}`；`Cargo.toml` 只加一条 `[[test]] name = "streaming_tick"`。不新增外部依赖，
-`Cargo.lock` 未变。驱动刻意**不**提供 `impl Drop`、不持有 `&mut World` 之外的别名，因此不影响既有借用结构。
+引擎尚未发布，本次是**允许的破坏性变更**（v0.2）：
+
+| 旧（v0.1） | 新（v0.2） | 破坏性 |
+|---|---|---|
+| `submit(&mut self, SectorId) -> Result<u64, E>` | `submit(&mut self, StreamingCellRequest) -> Result<u64, E>` | 是（参数类型） |
+| `poll(&mut self, u64) -> Option<Result<StreamingCellPayload, E>>` | `poll(&mut self, u64) -> Option<Result<StreamingCellCompletion, E>>` | 是（返回值不再带字节） |
+| `StreamingCellPayload { sector, bytes: Vec<u8> }` | `StreamingCellPayload<'a> { sector, bytes: Cow<'a, [u8]> }` | 是（新增生命周期参数） |
+| —（无） | `payload(&self, handle) -> Result<StreamingCellPayload<'_>, E>` | 新增必需方法 |
+| —（无） | `release(&mut self, handle) -> bool` | 新增必需方法 |
+
+`reload_cells_and_trees_atomic` / `reload_pending_cells_and_trees_atomic` / `SceneEcsHost` 的 staging 原语
+均未改动，驱动只调用。`lib.rs` 导出扩展到 `streaming_tick::{ByteRange, StreamingCellCompletion,
+StreamingCellHandle, StreamingCellPayload, StreamingCellRequest, …}`；`Cargo.toml` 只加一条
+`[[test]] name = "streaming_tick"`。不新增外部依赖，`Cargo.lock` 未变。驱动刻意**不**提供 `impl Drop`、
+不持有 `&mut World` 之外的别名，因此不影响既有借用结构。
 
 ## 10. 多维质量评估（§12）
 
 | 维度 | 结论 | 依据 |
 |---|---|---|
-| 性能 | 满足 | 每 tick 一次 `BTreeMap` 遍历 + 三次排序 O(n log n)，n = 单 tick 需求数；无哈希、无锁、无 panic 路径、无 `unsafe`；热路径只有一次 `submit`/`poll` 调用与一次事务提交 |
+| 性能 | 满足 | 每 tick 一次 `BTreeMap` 遍历 + 三次排序 O(n log n)，n = 单 tick 需求数；无哈希、无锁、无 panic 路径、无 `unsafe`；完成回填只搬 `Copy` 句柄，字节经 `Cow::Borrowed` 零拷贝测量（mmap 后端不复制） |
 | 效果 | 满足 | 五阶段顺序、四种失败点（IO 提交、完成、原子提交、物理钩子）各有用例；`entity_count` 强断言排除半提交；无饥饿有证明 + 实测最坏 6 tick |
 | 易用性 | 部分 | `tick` 一个入口就够用，配置/统计都是纯数据；代价是调用方要提供 `StreamingCellIo` 实现并自己维护 tree 候选（§8.5） |
 | 易维护性 | 满足 | 五阶段各一私有函数，阶段边界即失败边界；模块头把失败原子性、无饥饿、确定性三段论证写成注释；`no_std`、无 `unsafe` |
-| 易拓展性 | 部分 | 加 lane、加预算维度、加轮询预算都是加字段；接 `PreemptiveCellIo` 只需一个适配器（§8.1）；真接物理世界也只需实现 `StreamingPhysicsHook` |
+| 易拓展性 | 满足 | 加 lane、加预算维度、加轮询预算都是加字段；runtime 适配已落地（§8.1），优先级映射策略可按后端替换（`StreamingPriorityMap`）；真接物理世界也只需实现 `StreamingPhysicsHook` |
 | 易迭代性 | 满足 | 纯新增 API + 独立 design 文档；trait 面只有三方法，runtime 侧适配可独立演进而不动本 crate |
 | 健壮性 | 满足 | 所有失败都 `Result` + 记录 + 有界退避；不手工回滚（避免补偿逻辑自身出错）；`MaxRetryBackoff` 限住失败 sector 的配额占用 |
-| 安全 | 满足 | `#![forbid(unsafe_code)]` 全域；无 FFI、无外部字节解析；`payload.sector` 错配被当作失败而不是信任，防止错配数据进入 cell staging |
+| 安全 | 满足 | `#![forbid(unsafe_code)]` 全域；无 FFI、无外部字节解析；`completion.sector` 与 `payload.sector` 两处校验，错配被当作失败（并 release 句柄）而不是信任；借用由 `payload(&self, handle) -> …<'_>` 的签名约束，不靠 `unsafe` 自引用 |
 
 取舍记录：本设计明确偏向**健壮性/确定性**（宁可每 tick 重排一次、宁可完成粒度粗一点，也要保证
-「顺序可断言、失败零半提交、无饥饿可证明」），牺牲的是：完成回填的粒度（§8.3）、
-驱逐语义的细腻度（§8.4）、以及 runtime 侧适配尚未落地（§8.1）。这三项都有明确后续路径，
-均仍属 `PLANNED`；此外真实抢占式 IO 的吞吐/延迟、GPU 直传、cell schema 零拷贝解析、
-物理世界的完整重同步也都不在本切片范围内。
+「顺序可断言、失败零半提交、无饥饿可证明」），牺牲的是：完成回填的粒度（§8.3）、驱逐语义的细腻度（§8.4）、
+以及句柄需要显式 release 的调用负担（§8.2.2）。借用的引入没有牺牲零拷贝：`Cow::Borrowed` 路径端到端
+不复制字节（mmap 窗口直接可读），代价是接口从「返回值」变成「访问器 + 显式交还」——这是
+`&mut self` + 借用 + `forbid(unsafe)` 三者同时成立时唯一自洽的形态。

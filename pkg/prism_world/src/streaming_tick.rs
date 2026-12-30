@@ -65,6 +65,7 @@
 //! the same input sequence produce field-for-field identical
 //! [`StreamingTickStats`] values. No hash iteration order is ever observed.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
@@ -97,40 +98,287 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Number of demand lanes.
 const LANE_COUNT: usize = 3;
 
-/// One completed cell read handed back by a [`StreamingCellIo`] provider.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StreamingCellPayload {
-    /// Sector this payload was read for.
-    pub sector: SectorId,
-    /// Raw cell bytes.
-    pub bytes: Vec<u8>,
+/// One read interval inside a cell.
+///
+/// `len == None` means "from `offset` to the end of the cell": that covers a
+/// whole-cell read (`ByteRange::whole()`) and a tail restart. An explicit `len`
+/// is what a preempted or partially satisfied read needs, so a restart re-reads
+/// only the bytes it is still missing instead of the whole cell.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ByteRange {
+    offset: u64,
+    len: Option<u64>,
 }
 
-impl StreamingCellPayload {
-    /// Builds a payload for `sector`.
-    pub fn new(sector: SectorId, bytes: Vec<u8>) -> Self {
+impl ByteRange {
+    /// The whole cell, no offset and no explicit length.
+    #[must_use]
+    pub const fn whole() -> Self {
+        Self {
+            offset: 0,
+            len: None,
+        }
+    }
+
+    /// `len` bytes starting at `offset`; `None` means "to the end of the cell".
+    #[must_use]
+    pub const fn new(offset: u64, len: Option<u64>) -> Self {
+        Self { offset, len }
+    }
+
+    /// Everything from `offset` to the end of the cell.
+    #[must_use]
+    pub const fn from_offset(offset: u64) -> Self {
+        Self { offset, len: None }
+    }
+
+    /// First byte of the interval, relative to the start of the cell.
+    #[must_use]
+    pub const fn offset(self) -> u64 {
+        self.offset
+    }
+
+    /// Number of bytes read, or `None` for "to the end of the cell".
+    #[must_use]
+    pub const fn len(self) -> Option<u64> {
+        self.len
+    }
+
+    /// Exclusive end offset, or `None` when the interval is open-ended.
+    #[must_use]
+    pub const fn end_offset(self) -> Option<u64> {
+        match self.len {
+            Some(len) => self.offset.checked_add(len),
+            None => None,
+        }
+    }
+
+    /// Returns `true` for the default whole-cell interval.
+    #[must_use]
+    pub const fn is_whole(self) -> bool {
+        self.offset == 0 && self.len.is_none()
+    }
+
+    /// Returns `true` for an explicitly empty interval.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        matches!(self.len, Some(0))
+    }
+}
+
+/// Provider-side slot that holds the bytes of one completed read.
+///
+/// The handle is the whole reason a payload can be borrowed without putting a
+/// lifetime on the trait: `poll` returns a handle, the provider keeps the bytes,
+/// and [`StreamingCellIo::payload`] borrows them for exactly as long as the
+/// caller keeps the borrow. It is opaque on purpose — a caller can compare,
+/// store and hand back a handle, but cannot fabricate a valid one by accident.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct StreamingCellHandle(u64);
+
+impl StreamingCellHandle {
+    /// Wraps the raw slot number a provider allocated.
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw slot number.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Identity plus access handle of one completed read.
+///
+/// `sector` keeps the identity check that a whole-payload type used to carry:
+/// the driver compares it with the sector it asked for before it accepts the
+/// completion, so a provider that mixes up reads is caught even when the bytes
+/// never leave the provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingCellCompletion {
+    /// Sector this completion was read for.
+    pub sector: SectorId,
+    /// Provider slot holding the bytes.
+    pub handle: StreamingCellHandle,
+}
+
+impl StreamingCellCompletion {
+    /// Builds a completion for `sector` whose bytes live in `handle`.
+    #[must_use]
+    pub const fn new(sector: SectorId, handle: StreamingCellHandle) -> Self {
+        Self { sector, handle }
+    }
+
+    /// Sector this completion was read for.
+    #[must_use]
+    pub const fn sector(self) -> SectorId {
+        self.sector
+    }
+
+    /// Provider slot holding the bytes.
+    #[must_use]
+    pub const fn handle(self) -> StreamingCellHandle {
+        self.handle
+    }
+}
+
+/// Borrowed-or-owned cell bytes of one completed read.
+///
+/// The payload borrows for as long as the caller holds it, which is what lets a
+/// provider hand back an `mmap`ed view with no copy and no allocation. A
+/// provider that only ever has owned bytes stores them in its own slot and
+/// hands back `Cow::Borrowed` of that slot, which is still copy-free: the bytes
+/// are moved into the slot when the read completes, never duplicated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamingCellPayload<'a> {
+    /// Sector this payload was read for.
+    pub sector: SectorId,
+    /// Raw cell bytes, borrowed from the provider or owned by it.
+    pub bytes: Cow<'a, [u8]>,
+}
+
+impl<'a> StreamingCellPayload<'a> {
+    /// Builds a payload for `sector` out of borrowed or owned bytes.
+    #[must_use]
+    pub fn new(sector: SectorId, bytes: Cow<'a, [u8]>) -> Self {
         Self { sector, bytes }
+    }
+
+    /// Length of the payload in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns `true` when the payload carries no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Returns the payload bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+/// One cell read as the driver submits it.
+///
+/// This carries exactly the three things the driver knows per tick and a
+/// provider needs per submission: which cell, which interval of it, and how
+/// urgent the demand is this tick. `lane` and `priority_score` are re-derived
+/// every tick from the observer pose, so a demand that gets closer or ages is
+/// re-prioritised at the backend instead of being frozen at registration time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingCellRequest {
+    sector: SectorId,
+    range: Option<ByteRange>,
+    lane: StreamingLane,
+    priority_score: u64,
+}
+
+impl StreamingCellRequest {
+    /// A whole-cell read of `sector`, with no urgency attached yet.
+    #[must_use]
+    pub const fn new(sector: SectorId) -> Self {
+        Self {
+            sector,
+            range: None,
+            lane: StreamingLane::Speculative,
+            priority_score: 0,
+        }
+    }
+
+    /// Restricts the read to `range`.
+    #[must_use]
+    pub const fn with_range(mut self, range: ByteRange) -> Self {
+        self.range = Some(range);
+        self
+    }
+
+    /// Sets the lane this tick derived for the demand.
+    #[must_use]
+    pub const fn with_lane(mut self, lane: StreamingLane) -> Self {
+        self.lane = lane;
+        self
+    }
+
+    /// Sets the scheduler score this tick derived for the demand.
+    #[must_use]
+    pub const fn with_priority_score(mut self, score: u64) -> Self {
+        self.priority_score = score;
+        self
+    }
+
+    /// Sector to read.
+    #[must_use]
+    pub const fn sector(self) -> SectorId {
+        self.sector
+    }
+
+    /// Interval to read, or `None` for the whole cell.
+    #[must_use]
+    pub const fn range(self) -> Option<ByteRange> {
+        self.range
+    }
+
+    /// Lane this tick derived for the demand.
+    #[must_use]
+    pub const fn lane(self) -> StreamingLane {
+        self.lane
+    }
+
+    /// Scheduler score this tick derived for the demand.
+    #[must_use]
+    pub const fn priority_score(self) -> u64 {
+        self.priority_score
     }
 }
 
 /// Minimal asynchronous cell-read contract the tick driver needs.
 ///
-/// The three methods are deliberately the whole contract: submit one sector
-/// read, poll it once without blocking, and cancel it. A production host
-/// satisfies it with a thread pool or a preemptible scheduler; the unit tests
-/// satisfy it with a deterministic in-memory provider. `prism_world` cannot
-/// name `prism_world_runtime::io_preempt::PreemptiveCellIo` because that crate
-/// depends on this one, so the adaptation lives on the runtime side and is
-/// tracked as PLANNED in the design document.
+/// The contract is deliberately split into a completion and a payload access so
+/// that a provider can hand back *borrowed* bytes. `poll` only reports identity
+/// plus a handle; the bytes are fetched with [`StreamingCellIo::payload`], which
+/// borrows the provider for the length of the borrow instead of forcing the
+/// payload to own its bytes. See the module documentation of the runtime
+/// adapter for the alternatives that were rejected.
+///
+/// A production host satisfies it with a thread pool or a preemptible scheduler;
+/// the unit tests satisfy it with a deterministic in-memory provider.
+/// `prism_world` cannot name `prism_world_runtime::io_preempt::PreemptiveCellIo`
+/// because that crate depends on this one, so the adaptation lives on the
+/// runtime side.
 pub trait StreamingCellIo {
-    /// Error reported while submitting, polling or cancelling a read.
+    /// Error reported while submitting, polling, reading or cancelling a read.
     type Error: core::fmt::Debug;
 
-    /// Submits one read for `sector` and returns its request token.
-    fn submit(&mut self, sector: SectorId) -> Result<u64, Self::Error>;
+    /// Submits one read and returns its request token.
+    fn submit(&mut self, request: StreamingCellRequest) -> Result<u64, Self::Error>;
 
     /// Polls `request`; `None` means the read is still in flight.
-    fn poll(&mut self, request: u64) -> Option<Result<StreamingCellPayload, Self::Error>>;
+    ///
+    /// A returned completion keeps its bytes in the provider until the caller
+    /// releases the handle, so a read is not finished when it completes: it is
+    /// finished when its bytes are released.
+    fn poll(&mut self, request: u64) -> Option<Result<StreamingCellCompletion, Self::Error>>;
+
+    /// Borrows the bytes of a completed read.
+    ///
+    /// The returned payload borrows `self`, so the driver fetches bytes and
+    /// commits them without ever storing a borrow next to the provider.
+    fn payload(&self, handle: StreamingCellHandle)
+        -> Result<StreamingCellPayload<'_>, Self::Error>;
+
+    /// Releases a completion, returning whether the handle was still known.
+    ///
+    /// Releasing is what frees provider capacity, so a caller that drops a
+    /// completion without releasing it leaks a slot: the driver releases on
+    /// commit, on eviction and on a failed retry.
+    fn release(&mut self, handle: StreamingCellHandle) -> bool;
 
     /// Cancels `request`, returning whether it was still cancellable.
     fn cancel(&mut self, request: u64) -> bool;
@@ -507,6 +755,16 @@ impl StreamingPhysicsHook for NoopPhysicsHook {
     }
 }
 
+/// Byte accounting measured for the ready sectors of one commit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PayloadMeasure {
+    /// Total payload bytes of the sectors that were kept.
+    bytes: usize,
+    /// Checksum state after folding those payloads, `None` when nothing was
+    /// measured.
+    checksum: Option<u64>,
+}
+
 /// Driver-local queue entry of one demanded sector.
 #[derive(Debug)]
 struct DemandEntry {
@@ -517,7 +775,7 @@ struct DemandEntry {
     promoted: bool,
     state: StreamingSectorState,
     token: Option<u64>,
-    payload: Option<StreamingCellPayload>,
+    handle: Option<StreamingCellHandle>,
     failures: u32,
     retry_at: u64,
 }
@@ -532,7 +790,7 @@ impl DemandEntry {
             promoted: false,
             state: StreamingSectorState::Pending,
             token: None,
-            payload: None,
+            handle: None,
             failures: 0,
             retry_at: tick,
         }
@@ -585,6 +843,7 @@ where
     io: I,
     config: StreamingTickConfig,
     demands: BTreeMap<SectorId, DemandEntry>,
+    read_ranges: BTreeMap<SectorId, ByteRange>,
     tick: u64,
 }
 
@@ -617,6 +876,7 @@ where
             io,
             config,
             demands: BTreeMap::new(),
+            read_ranges: BTreeMap::new(),
             tick: 0,
         }
     }
@@ -680,6 +940,32 @@ where
     /// Moves the observer, which re-derives the lanes of the next tick.
     pub fn set_observer(&mut self, observer: ObserverPose) {
         self.config.observer = observer;
+    }
+
+    /// Restricts every read of `sector` to `range` from now on.
+    ///
+    /// The range is caller intent, not per-tick input: a demand that is
+    /// deferred, retried after a failure or re-admitted after leaving the
+    /// demand set keeps the same interval, which is exactly what a
+    /// restart-after-preemption needs. `ByteRange::whole()` restores the
+    /// default whole-cell read.
+    pub fn set_read_range(&mut self, sector: SectorId, range: ByteRange) {
+        if range.is_whole() {
+            self.read_ranges.remove(&sector);
+        } else {
+            self.read_ranges.insert(sector, range);
+        }
+    }
+
+    /// Removes the read-range restriction of `sector`, if any.
+    pub fn clear_read_range(&mut self, sector: SectorId) -> Option<ByteRange> {
+        self.read_ranges.remove(&sector)
+    }
+
+    /// Returns the read-range restriction currently set for `sector`.
+    #[must_use]
+    pub fn read_range(&self, sector: SectorId) -> Option<ByteRange> {
+        self.read_ranges.get(&sector).copied()
     }
 
     /// Number of ticks run so far.
@@ -803,6 +1089,11 @@ where
                 if let Some(token) = entry.token {
                     self.io.cancel(token);
                 }
+                // A ready entry already holds provider capacity; evicting it
+                // has to give that capacity back, not just forget the sector.
+                if let Some(handle) = entry.handle {
+                    self.io.release(handle);
+                }
                 stats.evicted.push(sector);
             }
         }
@@ -835,7 +1126,8 @@ where
     /// Phase ②: submit at most one budget of reads in scheduler order.
     fn admit_io(&mut self, tick: u64, stats: &mut StreamingTickStats) {
         for sector in self.eligible(StreamingSectorState::Pending, tick) {
-            match self.io.submit(sector) {
+            let request = self.cell_request(sector);
+            match self.io.submit(request) {
                 Ok(token) => {
                     if let Some(entry) = self.demands.get_mut(&sector) {
                         entry.state = StreamingSectorState::InFlight;
@@ -858,6 +1150,24 @@ where
         }
     }
 
+    /// Builds the submission of `sector` from this tick's lane and score plus
+    /// the caller's read-range restriction.
+    ///
+    /// Lane and score are read from the demand entry, so they are re-derived
+    /// every tick rather than frozen when the demand was first admitted.
+    fn cell_request(&self, sector: SectorId) -> StreamingCellRequest {
+        let Some(entry) = self.demands.get(&sector) else {
+            return StreamingCellRequest::new(sector);
+        };
+        let request = StreamingCellRequest::new(sector)
+            .with_lane(entry.lane)
+            .with_priority_score(entry.priority_score);
+        match self.read_ranges.get(&sector) {
+            Some(range) => request.with_range(*range),
+            None => request,
+        }
+    }
+
     /// Phase ③: poll every in-flight read once and backfill finished payloads.
     fn backfill(&mut self, tick: u64, stats: &mut StreamingTickStats) {
         let requests: Vec<(SectorId, u64)> = self
@@ -874,20 +1184,22 @@ where
                 entry.state = StreamingSectorState::Pending;
             }
             match result {
-                Ok(payload) if payload.sector == sector => {
+                Ok(completion) if completion.sector == sector => {
                     if let Some(entry) = self.demands.get_mut(&sector) {
                         entry.state = StreamingSectorState::Ready;
-                        entry.payload = Some(payload);
+                        entry.handle = Some(completion.handle);
                         entry.retry_at = tick;
                         entry.failures = 0;
                     }
                     stats.completed.push(sector);
                 }
-                Ok(payload) => {
+                Ok(completion) => {
                     let reason = format!(
                         "payload sector {:?} does not match request {:?}",
-                        payload.sector, sector
+                        completion.sector, sector
                     );
+                    // Bytes of a mismatched completion are never published.
+                    self.io.release(completion.handle);
                     self.defer_pending(sector, tick, StreamingTickPhase::Completion, reason, stats);
                 }
                 Err(error) => {
@@ -906,10 +1218,17 @@ where
         limits: NestedSpawnLimits,
         stats: &mut StreamingTickStats,
     ) -> Result<Option<SceneReloadOutcome>, SceneReloadError<P::Error>> {
-        let sectors = self.eligible(StreamingSectorState::Ready, tick);
+        let mut sectors = self.eligible(StreamingSectorState::Ready, tick);
         let mut trees = candidates.to_vec();
         trees.sort_unstable();
         trees.truncate(self.config.budget.max_tree_commits);
+        if sectors.is_empty() && trees.is_empty() {
+            return Ok(None);
+        }
+        // Bytes are read out of the provider before the transaction: a payload
+        // the provider can no longer resolve defers its sector here, so a
+        // published cell is never left without its byte accounting.
+        let measured = self.measure_ready_payloads(&mut sectors, tick, stats);
         if sectors.is_empty() && trees.is_empty() {
             return Ok(None);
         }
@@ -928,12 +1247,15 @@ where
                     let Some(entry) = self.demands.remove(sector) else {
                         continue;
                     };
-                    let Some(payload) = entry.payload else {
-                        continue;
-                    };
-                    stats.payload_bytes = stats.payload_bytes.saturating_add(payload.bytes.len());
-                    let seed = stats.payload_checksum.unwrap_or(FNV_OFFSET_BASIS);
-                    stats.payload_checksum = Some(fnv1a64(seed, &payload.bytes));
+                    // Committed bytes are released, so provider capacity
+                    // follows publication instead of the tick lifetime.
+                    if let Some(handle) = entry.handle {
+                        self.io.release(handle);
+                    }
+                }
+                stats.payload_bytes = stats.payload_bytes.saturating_add(measured.bytes);
+                if let Some(checksum) = measured.checksum {
+                    stats.payload_checksum = Some(checksum);
                 }
                 stats.committed = outcome.cells.clone();
                 stats.committed_trees = outcome.trees.clone();
@@ -955,6 +1277,61 @@ where
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Resolves and measures the payload of every ready sector, deferring the
+    /// sectors whose bytes the provider can no longer serve.
+    ///
+    /// Runs before the commit transaction, so a payload that disappeared cannot
+    /// leave a published cell without byte accounting. The fold reproduces the
+    /// historical checksum exactly: one FNV-1a continuation per payload, in
+    /// commit order, seeded by whatever the previous commits left in the stats.
+    fn measure_ready_payloads(
+        &mut self,
+        sectors: &mut Vec<SectorId>,
+        tick: u64,
+        stats: &mut StreamingTickStats,
+    ) -> PayloadMeasure {
+        let mut seed = stats.payload_checksum;
+        let mut bytes = 0usize;
+        let mut kept = Vec::with_capacity(sectors.len());
+        for sector in sectors.iter().copied() {
+            let measured = match self.demands.get(&sector).and_then(|entry| entry.handle) {
+                Some(handle) => match self.io.payload(handle) {
+                    Ok(payload) if payload.sector == sector => {
+                        let len = payload.bytes.len();
+                        let folded =
+                            fnv1a64(seed.unwrap_or(FNV_OFFSET_BASIS), payload.bytes.as_ref());
+                        Ok((len, folded))
+                    }
+                    Ok(_) => Err(String::from(
+                        "payload sector does not match the ready sector",
+                    )),
+                    Err(error) => Err(format!("{error:?}")),
+                },
+                None => Err(String::from("ready sector has no payload handle")),
+            };
+            match measured {
+                Ok((len, folded)) => {
+                    bytes = bytes.saturating_add(len);
+                    seed = Some(folded);
+                    kept.push(sector);
+                }
+                Err(reason) => {
+                    // Release before the entry is dropped: a deferred sector must
+                    // not leave a payload slot behind.
+                    if let Some(handle) = self.demands.get(&sector).and_then(|entry| entry.handle) {
+                        self.io.release(handle);
+                    }
+                    self.defer_ready(sector, tick, StreamingTickPhase::Commit, reason, stats);
+                }
+            }
+        }
+        *sectors = kept;
+        PayloadMeasure {
+            bytes,
+            checksum: seed,
         }
     }
 
@@ -990,19 +1367,25 @@ where
         reason: String,
         stats: &mut StreamingTickStats,
     ) {
-        let Some(entry) = self.demands.get_mut(&sector) else {
-            return;
+        let (retry_at, released) = {
+            let Some(entry) = self.demands.get_mut(&sector) else {
+                return;
+            };
+            entry.failures = entry.failures.saturating_add(1);
+            entry.retry_at = tick.saturating_add(retry_backoff(entry.failures));
+            entry.state = StreamingSectorState::Pending;
+            entry.token = None;
+            (entry.retry_at, entry.handle.take())
         };
-        entry.failures = entry.failures.saturating_add(1);
-        entry.retry_at = tick.saturating_add(retry_backoff(entry.failures));
-        entry.state = StreamingSectorState::Pending;
-        entry.token = None;
-        entry.payload = None;
+        // A deferred read never keeps bytes around: the retry re-reads them.
+        if let Some(handle) = released {
+            self.io.release(handle);
+        }
         stats.deferrals.push(StreamingSectorDeferral {
             sector,
             phase,
             reason,
-            retry_at: entry.retry_at,
+            retry_at,
         });
     }
 

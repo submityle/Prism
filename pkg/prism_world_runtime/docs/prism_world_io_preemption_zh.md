@@ -123,63 +123,170 @@ cargo fmt -p prism_world_runtime -- --check
 
 ## streaming tick 适配层（`StreamingCellIo` ↔ `CellIo`）
 
-`prism_world::streaming_tick` 的 IO 抽象是它自定的最小 `StreamingCellIo`（`submit(SectorId) -> u64` / `poll(u64)` / `cancel(u64)`），与本 crate 的 `CellIo`（`CellReadRequest` / `RequestId` / `IoCompletion` / `Context` 驱动）不同；该 trait 文档把「runtime 侧适配」标为 PLANNED。本层交付这条适配：`src/streaming_io_adapter.rs`，feature `streaming_tick = ["std", "prism_world/scene_host"]`（`scene_host` 是 `StreamingCellIo` 本身的门控），**不新增外部依赖**；`prism_asset`/`prism_ecs`/`prism_scene` 只进 `[dev-dependencies]`，供端到端 fixture 使用，因此默认 `no_std + alloc` 构建与 205/224/223 三个基线不变。
+`prism_world::streaming_tick` 的 IO 抽象是它自定的最小 `StreamingCellIo`，与本 crate 的 `CellIo`
+（`CellReadRequest` / `RequestId` / `IoCompletion` / `Context` 驱动）不同。v0.1 时该 trait 只有
+`submit(SectorId)` / `poll(u64)` / `cancel(u64)` 三方法，本层只能整 cell 读、只能交出后端已有缓冲的 `Vec`、
+无法逐 tick 透传 lane；**v0.2 起这三处缺口在 `prism_world` 的接口层被补齐**（引擎未发布，允许破坏性变更），
+本层同步接上：`src/streaming_io_adapter.rs`，feature `streaming_tick = ["std", "prism_world/scene_host"]`
+（`scene_host` 是 `StreamingCellIo` 本身的门控），**不新增外部依赖**；`prism_asset`/`prism_ecs`/`prism_scene`
+只进 `[dev-dependencies]`，供端到端 fixture 使用，因此默认 `no_std + alloc` 构建与 205/224/218+5 三个基线不变。
 
 ### 公开 API
 
 | 项 | 作用 |
 |---|---|
-| `StreamingCellIoAdapter<I: CellIo, S: CellRequestSource = CellRequestTable>` | 把任意 `CellIo`（含 `PreemptiveCellIo<I>`）暴露成 `StreamingCellIo` |
-| `CellRequestSource` / `CellRequestTable` / `MissingCellRequest` | sector → `CellReadRequest` 的注册表：`StreamingCellIo::submit` 只有 sector，而 `CellIo::submit` 需要完整 manifest/priority/offset |
-| `StreamingCellIoStats` | 单调计数 + 两个 gauge，泄漏判据 `submitted == completed + cancelled + failed + pending`，`is_balanced()` 再要求 `buffered == 0` |
-| `StreamingCellIoAdapterError<E, S>` | `Request` / `SectorMismatch` / `Submit` / `Backend` / `TokenExhausted` / `UnknownToken` / `UnexpectedCancellation` |
+| `StreamingCellIoAdapter<I: CellIo, S: CellRequestSource = CellRequestTable>` | 把任意 `CellIo`（含 `PreemptiveCellIo<I>`）暴露成 `StreamingCellIo`，新增 `with_range_policy` / `with_priority_map` / `with_priority_cell`（`tasks`） |
+| `CellRequestSource` / `CellRequestTable` / `MissingCellRequest` | sector → `CellReadRequest` 的注册表；新增可选方法 `request_for_range(sector, ByteRange)`，默认实现 = 收窄 `request_for` 的 `with_byte_len` |
+| `RangePolicy::{Strict, WholeCellFallback}` | 后端不支持区间时的两种**显式**策略：`Strict`（默认）把区间原样下发，完成后校验长度，不符即 `BackendIgnoredRange`；`WholeCellFallback` 明确回退整 cell 并记 `range_fallbacks` |
+| `StreamingPriorityMap` | 把「lane + tick 分数」映射成后端静态优先级：`score_for(lane, score) = base(lane) + min(score, span-1)`，默认 `Critical=64 / Near=32 / Speculative=0 / span=32` |
+| `AssetContainerStreamingIo<S: CellRequestSource = CellRequestTable>` | `feature = asset_container`：直接用 `AssetContainerCellProvider::open_cell` 取 `CellPayload`，可把 `Mapped` 窗口以 `Cow::Borrowed` 交给 tick 驱动（mmap 零拷贝） |
+| `StreamingCellIoStats` | 单调计数 + 三个 gauge，泄漏判据 `submitted == retired()`，`is_balanced()` 再要求 `pending == 0 && buffered == 0 && retained == 0`；新增 `range_reads` / `range_fallbacks` / `payloads_released` / `retained` |
+| `StreamingCellIoAdapterError<E, S>` | 原有 `Request` / `SectorMismatch` / `Submit` / `Backend` / `TokenExhausted` / `UnknownToken` / `UnexpectedCancellation`，新增 `RangeOutOfBounds{sector,offset,len,io_bytes}` / `BackendIgnoredRange{token,expected,actual}` / `HandleExhausted` / `UnknownHandle` |
 | `MAX_TERMINALS_PER_POLL = 64` | 单次 `pump` 吸收终态的上限，`with_max_terminals_per_poll` 可调 |
-| `backend()/backend_mut()/source()/into_backend()/stats()/pending_tokens()/buffered_tokens()/drain_terminals()/sector_of(u64)` | 诊断与收尾 |
+| `backend()/backend_mut()/source()/into_backend()/stats()/pending_tokens()/buffered_tokens()/retained_handles()/drain_terminals()/sector_of(u64)` | 诊断与收尾；`AssetContainerStreamingIo` 另有 `retained_payload(handle) -> Option<&CellPayload>` |
+
+### 借用字节：句柄 + 访问器（与 `prism_world` 同一条决策）
+
+`StreamingCellPayload<'a>` 的字节是 `Cow<'a, [u8]>`，而 `poll(&mut self)` 不能返回借用值（载荷一旦被驱动保留，
+对 provider 的可变借用就不释放）。因此本层把「完成」与「字节」拆开，与 `prism_world` 的接口一一对应：
+
+- `poll(token)` 只返回 `StreamingCellCompletion { sector, handle }`（`Copy`）；
+- `payload(handle) -> Result<StreamingCellPayload<'_>, E>` 借用一次，`Cow::Borrowed` 直接指向后端缓冲
+  （`CellIo` 路径指向 `IoCompletion::Completed{bytes}` 移交进来的 `Vec`；`AssetContainerStreamingIo` 路径指向
+  `CellPayload::Mapped` 的 mmap 窗口）；
+- `release(handle)` 删槽并计数，之后再用该句柄取字节返回 `UnknownHandle`。
+
+所有权设计（为何否决「返回借用值」「输出参数」「`Arc` 视图」三种方案）写在
+`pkg/prism_world/docs/streaming_tick_design_zh.md` §2.1，本层不自立一套。
+
+### 区间读
+
+1. `StreamingCellRequest.range: Option<ByteRange>` → 适配器先校验
+   `len == 0 || offset + len > manifest.io_bytes` → `RangeOutOfBounds`（**提交前**拒绝，后端零调用）。
+2. `RangePolicy::Strict`（默认）：`source.request_for_range(sector, range)` 生成带 `with_byte_len` 的
+   `CellReadRequest`，`CellReadRequest::io_request()` 把它翻成 `ReadRequest::new(offset, requested_len)`；
+   完成后校验 `bytes.len() == expected_len`，不符 → `BackendIgnoredRange{expected, actual}`（**不存字节**、
+   `failed += 1`）——这就是「后端忽略区间必须显式报错」的落地。
+3. `RangePolicy::WholeCellFallback`：明确整 cell 读，`range_reads` 与 `range_fallbacks` 同时 +1，
+   即「明确回退并记账」，不存在静默忽略。`AssetContainerStreamingIo` 默认走这条，因为
+   `AssetContainerCellProvider::open_cell` 只接受 `offset == 0` 且长度等于 `io_bytes` 的请求
+   （`validate_request` 的 `InvalidByteOffset` / `LengthOverflow`），它没有子区间能力。
+
+`CellReadRequest` 因此新增（本 crate，非破坏性新增）：私有字段 `byte_len: Option<u64>`、`with_byte_len(len)`、
+`byte_len()`、`requested_len()`（`byte_len.unwrap_or(manifest.io_bytes)`）、`byte_range()`、
+`with_priority(priority)`；`io_request()` 改为 `ReadRequest::new(self.byte_offset, self.requested_len())`。
+既有 `with_byte_offset` / `with_expected_checksum` 语义不变。
+
+### lane / 优先级逐 tick 透传
+
+驱动每 tick 用 `StreamingDemandRules` 重新派生 lane 与分数，随当次 `submit` 下发；适配器把它映射到
+`PreemptiveCellIo` 的优先级轴（即 `CellReadRequest.priority`，`io_preempt.rs` 用
+`policy.lane_thresholds.lane_of(request.priority())` 决定 `IoLane`、并作为桶序键）。
+
+**为什么需要 `StreamingPriorityMap` 而不是直接透传分数**：`priority_score = rank * (deadline + 1) + min(age, deadline)`
+最大只有 `3 * 5 + 4 = 19`，而 `LaneThresholds::default() = new(32, 64)`，直接把 19 透传会把三档 lane **全部压成
+`Normal`**（比改造前更差）。默认映射 `Critical=64 / Near=32 / Speculative=0 / span=32` 让默认阈值恰好还原三档，
+lane 内仍按 age 排序（`base + min(score, 31)` 单调于分数，且不越过上一档 base）。lane 与后端 lane 的对应：
+
+| tick lane | `score_for` 区间 | 默认 `IoLane` |
+|---|---|---|
+| `Critical` | 64..=95 | `Critical` |
+| `Near` | 32..=63 | `Urgent` |
+| `Speculative` | 0..=31 | `Normal` |
+
+`feature = tasks` 时另有共享通道：`with_priority_cell(Arc<PriorityCell>)` 会把映射后的分数再
+`boost_to(Priority)`（`Critical ≥ 64`、`32..=63` → `High`、`16..=31` → `Normal`、`1..=15` → `Low`、否则
+`Background`）。`PriorityCell` 单调只升，所以它是**附加**通道（让已经在飞的请求被看见），精度仍由静态分数负责。
 
 ### 令牌映射与取消/泄漏防护
 
-- 令牌是自有的单调 `u64`（`next_token: Option<u64>`，内部只与 `RequestId::new(NonZeroU64)` 互转），**永不复用**；耗尽返回 `TokenExhausted` 而不是回绕。
-- 双向表：`tokens: BTreeMap<u64, PendingRead{request, sector}>` 与 `requests: BTreeMap<u64 /* RequestId */, u64 /* token */>`，终态归因 `O(log n)`；`sector_of` 可反查，`pending_tokens`/`buffered_tokens` 供测试断言。
-- `cancel` 的顺序是「先删两张表 → 再 `io.cancel(id)` → 再 `pump`」：后端已把 `IoCompletion::Cancelled` 排在队列里时，映射已经不在，适配器把它计进 `orphan_terminals`（不是静默丢弃，也不是误记到别的 token）。`PreemptiveCellIo` 的 queued/active 取消语义（取消终态只能由后续 poll 交付）因此被完整吸收：`cancel` 后 `buffered_tokens()` 为空、后端 `in_flight()` 归零。
+- 令牌是自有的单调 `u64`（`next_token: Option<u64>`，内部只与 `RequestId::new(NonZeroU64)` 互转），**永不复用**；耗尽返回 `TokenExhausted` 而不是回绕。句柄同理（`next_handle` 从 1 起，`checked_add` 溢出返回 `HandleExhausted`）。
+- 双向表：`tokens: BTreeMap<u64, PendingRead{request, sector, expected_len}>` 与 `requests: BTreeMap<u64 /* RequestId */, u64 /* token */>`，终态归因 `O(log n)`；`sector_of` 可反查，`pending_tokens`/`buffered_tokens` 供测试断言。
+- 字节槽位单独一张表 `payloads: BTreeMap<StreamingCellHandle, StoredPayload{sector, bytes}>`，`retained_handles()` 暴露键集合。
+- `cancel` 的顺序是「先删两张表 → 再 `io.cancel(id)` → 再 `pump`」：后端已把 `IoCompletion::Cancelled` 排在队列里时，映射已经不在，适配器把它计进 `orphan_terminals`（不是静默丢弃，也不是误记到别的 token）。若该令牌已完成但驱动尚未取字节，`cancel` 会**同时删掉对应 `payloads` 项**，否则那次取消就泄漏一个槽位。
 - 进度只发生在 `submit`/`poll`/`cancel` 内的 `pump()`，不建线程、不自唤醒、不 sleep：同一 tick 序列两次运行逐字段相同。
-- payload **移动**而非复制：`IoCompletion::Completed{bytes}` 直接 move 进 `StreamingCellPayload`，测试用 `bytes.as_ptr()` 对齐后端缓冲指针来钉住这一点。
 
 ### 错误对齐（不吞错）
 
-`CellIo::Error` 没有 `Debug` 约束，而 `StreamingCellIo::Error: Debug`（`pkg/prism_world/src/streaming_tick.rs:127`），所以 `impl StreamingCellIo` 带 `where I::Error: core::fmt::Debug`，由实现处补上约束而不是放宽语义。三条错误路径都可观测：`Failed{error}` → `Backend(error)`；后端级 `Poll::Ready(Err(e))` 被 **latch** 到 `backend_error`（`backend_errors` 计数），下一次 live `poll` 返回 `Backend(e)`，driver 按退避重试该 sector；非本适配器发起的 `Cancelled` 终态 → `UnexpectedCancellation{token}`。`poll` 绝不把错误折成 `None`。
+`CellIo::Error` 没有 `Debug` 约束，而 `StreamingCellIo::Error: Debug`，所以 `impl StreamingCellIo` 带
+`where I::Error: core::fmt::Debug`，由实现处补上约束而不是放宽语义。错误路径全部可观测：
+`Failed{error}` → `Backend(error)`；后端级 `Poll::Ready(Err(e))` 被 **latch** 到 `backend_error`
+（`backend_errors` 计数），下一次 live `poll` 返回 `Backend(e)`，driver 按退避重试该 sector；
+非本适配器发起的 `Cancelled` 终态 → `UnexpectedCancellation{token}`；
+完成事件自称的 sector 与登记不符 → `SectorMismatch`；未知令牌/句柄 → `UnknownToken` / `UnknownHandle`。
+`poll` 绝不把错误折成 `None`。
 
 ### 端到端测试与实测
 
-`text/unit/streaming_io_adapter.rs` 11 项（10 项常开 + 1 项 `tasks` 门控）：`payload_is_moved_out_of_the_backend_without_a_copy`、`tokens_are_never_reused_after_a_cancel`、`a_missing_request_never_reaches_the_backend`、`a_request_for_another_sector_is_rejected`、`a_failed_read_is_returned_by_its_token`、`a_backend_error_is_latched_and_delivered`、`cancelling_an_in_flight_read_drains_its_terminal`、`a_cancelled_read_terminal_is_counted_as_an_orphan`、`identical_runs_produce_identical_results`、`preemptive_streaming_tick_is_bounded_and_leak_free`、`the_tasks_shared_priority_facade_is_drivable`。
+`text/unit/streaming_io_adapter.rs` 16 项（14 常开 + 1 `tasks` + 1 `asset_container_mmap`）。原有 11 项的断言
+全部保留（只是 `submit` 换成带 `StreamingCellRequest` 的形式、零拷贝断言改为 `adapter.payload(handle).as_ptr()`），
+新增 5 项：
 
-端到端场景：8 个 cell，`PreemptiveCellIo<MockCellIo>`（`PreemptLimits::new(16, 2)`，即 window 2 < 需求集），`StreamingTickBudget::new(8, 4, 4)`，`StreamingDemandRules::new(1, 4)`，后端每条 leg 需 8 次 poll（`CHUNKS = 8`），共 60 tick；前 2 tick 只需求两个最不紧急的 cell，让更紧急的洪流在其 leg 仍在飞时到达（否则优先级在提交序上单调，抢占永远不会触发）。2026-12-30 实测（Apple M2 / macOS，`CARGO_BUILD_JOBS=2`）：
+- `a_ranged_read_reaches_the_backend_and_reads_only_the_interval`：`ByteRange::new(8, Some(8))` →
+  断言后端收到 `byte_range() == 8..16`、`requested_len() == 8`，**后端计数 `bytes_read() == 8`**（只读所需字节），
+  `payload.len() == 8`、`range_reads == 1`、`range_fallbacks == 0`、`release` 后 `is_balanced()`。
+- `a_backend_that_ignores_the_interval_is_reported`：后端按整 cell（24 字节）交回 4 字节区间 →
+  `Err(BackendIgnoredRange{expected: 4, actual: 24})`、`failed == 1`、`retained == 0`（宽出来的载荷没被存下）、`is_balanced()`。
+- `a_range_outside_the_cell_is_rejected_before_submission`：`ByteRange::new(20, Some(8))` 对 24 字节 cell →
+  `RangeOutOfBounds{sector, offset: 20, len: 8, io_bytes: 24}`，后端 `started_requests()` 为空、`submitted == 0`、`range_reads == 0`。
+- `a_tick_lane_becomes_the_backend_priority`：`Near` + 分数 5 → `priority() == 37`（= 32 + 5）；
+  三档在 `LaneThresholds::default()` 下分别落 `Critical`/`Urgent`/`Normal`；同时断言裸分数 19 会落 `Normal`，作为映射必要性的证据。
+- `a_mapped_cell_payload_is_borrowed_from_the_mapping`（`asset_container_mmap`）：真实 v2 容器文件 + mmap
+  → 断言 `retained.is_mapped()`、`payload.as_bytes()` 与「header ++ body」逐字节相等、`payload.len() == io_bytes`，
+  且两个不同 cell 的 `as_ptr() - range.start` **相等且 `% 4096 == 0`**。
 
-- 抢占真的发生：`PreemptStats { admissions: 120, reservations: 8, preemptions: 37, restarts: 37, rejected_legs: 0 }`；断言 `preemptions > 0 && restarts > 0`（被抢占的 leg 确实被重新排队）。
-- 完成顺序受 lane 影响但结果集确定：存在「晚提交的 cell 早完成」的反转（断言逐项检查 first-occurrence 位置），8 个 sector 全部提交过至少一次。
-- 无饥饿实测界：最不紧急 sector 在 tick 5 首次提交，之后 20/33/45/57，最坏间隔 **15 tick**；同参数下 `PreemptPolicy::default().completion_bound(queued_ahead = 7, chunks = 8) = (2+1)×(8×8)+8 = 200` tick，断言 `15 ≤ 200` 且该 sector 至少被提交 2 次（界不是靠一次侥幸完成满足的）。
-- 令牌无泄漏：`submitted == completed + cancelled + failed`、`pending == 0`、`buffered == 0`、`is_balanced()`、后端 `in_flight() == 0`（先 `tick(&[])` 驱逐全部 sector，再 `drain_terminals()` 收尾）。
-- 确定性：同一场景跑两次，`Vec<StreamingTickStats>`（含 60 个 tick 的 `submitted/completed/committed/eviction/payload_checksum`）、`StreamingCellIoStats`、`PreemptStats`、后端 `started_tags`、最低优先级完成 tick 表全部逐字段相等。
+**零拷贝证据（mmap 借用）**：两个 sector 的载荷分别来自同一容器文件的两个 raw entry，`is_mapped() == true`，
+两者 `as_ptr() - range.start` 得到**同一个页对齐基址**（`% 4096 == 0`）。也就是说两块字节相差的距离正好等于
+它们在容器里的窗口距离 —— 只有「都指向同一块页对齐映射」才可能成立；若是复制出来的两份 `Vec`，两个
+`as_ptr() - range.start` 会是无关联的堆地址。`stats` 侧同时满足 `submitted == 2`、`delivered == 2`、
+`payloads_released == 2`、`is_balanced()`。
+
+> 边界：`MmapRangeSource::mapped_bytes()` 是 `prism_asset_container` 的 `pub(crate)`（`src/range_source.rs:494`），
+> 且该 crate 与 `asset_container_provider.rs` 都不在写集内，所以无法直接断言「`as_ptr()` 落在
+> `mapped_bytes()` 区间内」。上面这条是**几何等价证明**，不是含入断言；在 `prism_asset_container` 补一行
+> `pub fn mapped_bytes()` 即可把证据升级为区间包含（属后续一行改动，不改语义）。
+
+端到端场景不变：8 个 cell，`PreemptiveCellIo<MockCellIo>`（`PreemptLimits::new(16, 2)`，window 2 < 需求集），
+`StreamingTickBudget::new(8, 4, 4)`，`StreamingDemandRules::new(1, 4)`，每条 leg 需 8 次 poll（`CHUNKS = 8`），
+共 60 tick。2026-12-30 实测（Apple M2 / macOS，`CARGO_BUILD_JOBS=2`，目标目录 `/private/tmp/prism-t-cow`）：
+
+- 抢占真的发生：`PreemptStats { admissions: 120, reservations: 8, preemptions: 37, restarts: 37, rejected_legs: 0 }`；断言 `preemptions > 0 && restarts > 0`。
+- 完成顺序受 lane 影响但结果集确定：存在「晚提交的 cell 早完成」的反转，8 个 sector 全部提交过至少一次。
+- 无饥饿实测界：最不紧急 sector 首次提交 tick 5，之后 20/33/45/57，最坏间隔 **15 tick**；同参数下
+  `completion_bound(queued_ahead = 7, chunks = 8) = 200` tick，断言 `15 ≤ 200`。
+- 令牌与句柄无泄漏：`submitted == completed + cancelled + failed`、`pending == 0`、`buffered == 0`、`retained == 0`、
+  `is_balanced()`、后端 `in_flight() == 0`。
+- 确定性：同一场景跑两次，`Vec<StreamingTickStats>`（60 个 tick）、`StreamingCellIoStats`、`PreemptStats`、
+  后端 `started_tags`、最低优先级完成 tick 表全部逐字段相等。
 
 ### 复现与回归（2026-12-30 实测）
 
 ```text
-CARGO_TARGET_DIR=/private/tmp/prism-t-adapter CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
-  CARGO_BUILD_JOBS=2 cargo test -p prism_world_runtime --offline                        # 205 passed
-CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features tasks --offline        # 224 passed
-CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features asset_container_mmap --offline  # 218 lib + 5 integration
-CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features streaming_tick --offline        # 215 passed
-CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features streaming_tick,tasks --offline  # 235 passed
-CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features streaming_tick,asset_container_mmap --offline # 228 lib + 5
-cargo fmt -p prism_world_runtime -- --check                                              # 干净
-cargo clippy -p prism_world_runtime --all-targets --no-deps --offline -- -D warnings
+CARGO_TARGET_DIR=/private/tmp/prism-t-cow CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
+  CARGO_BUILD_JOBS=2 cargo test -p prism_world_runtime --offline                                   # 205 passed
+CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features tasks --offline                   # 224 passed
+CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features asset_container_mmap --offline    # 218 lib + 5 integration
+CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features streaming_tick --offline          # 219 passed
+CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features streaming_tick,tasks --offline    # 239 passed
+CARGO_TARGET_DIR=... cargo test -p prism_world_runtime --features streaming_tick,asset_container_mmap --offline # 233 lib + 5
+cargo fmt -p prism_world -p prism_world_runtime -- --check                                          # 干净
+cargo clippy -p prism_world_runtime --features streaming_tick --all-targets --no-deps --offline -- -D warnings
 ```
 
-`clippy -D warnings` 在本条新增文件（`src/streaming_io_adapter.rs`、`text/unit/streaming_io_adapter.rs`、`src/lib.rs` 的三处挂载）上零告警；仓库既有两条仍在且与本条无关：`src/lib.rs:1346`（`submit_stream_request` 的 `too_many_arguments (8/7)`，`git show HEAD:` 已存在，当前行号 1356 是本条 +10 行挂载导致的位移）与 `src/decoded_scene_host_tests.rs:15`（`0xD3C0_DED` 十六进制分组）。因此严格 `-D warnings` 的 all-targets 命令会因这两条**既有**错误退出非零，需加 `-A clippy::too_many_arguments -A clippy::unusual_byte_groupings` 才返回 0；本层不动它们。
+`clippy -D warnings` 在本条新增/改动文件（`src/streaming_io_adapter.rs`、`text/unit/streaming_io_adapter.rs`、
+`src/lib.rs` 的导出行）上零告警；仓库既有两条仍在且与本条无关：`src/lib.rs:1402`（`submit_stream_request` 的
+`too_many_arguments (8/7)`，`git show HEAD:` 已存在，当前行号是本条新增行导致的位移）与
+`src/decoded_scene_host_tests.rs:15`（`0xD3C0_DED` 十六进制分组）。因此严格 `-D warnings` 的 all-targets 命令会因
+这两条**既有**错误退出非零，需加 `-A clippy::too_many_arguments -A clippy::unusual_byte_groupings` 才返回 0；本层不动它们。
 
-### `PLANNED`（`StreamingCellIo` 需要的扩展，跨 crate，本层不改 `prism_world`）
+### `PLANNED`（剩余两项，均不阻塞本层）
 
-1. **区间读无法表达**：`CellReadRequest` 的 `.with_byte_offset()` / `.with_expected_checksum()` 在 `submit(&mut self, sector: SectorId)` 里没有入参，适配层只能整 cell 读；配合抢权重启，代价仍是整请求而不是剩余区间。
-2. **borrowed payload 不可表达**：`StreamingCellPayload { bytes: Vec<u8> }` 强制自有。本层已经把后端完成缓冲 move 进去（零复制），但无法交出 mmap 借用视图（`prism_asset_container::CellPayload::Mapped`），要 `StreamingCellPayload<'a>` 或 `Cow<'a, [u8]>` 才能覆盖；具体所有权决策见 `docs/prism_world_system_implementation_zh.md` 的同日条目。
-3. **lane/优先级不可透传**：`submit(sector)` 不带分数，优先级只能由 `CellRequestSource` 注册时决定；driver 的三档 lane 无法在每个 tick 动态传给 backend。`PreemptiveCellIo::with_shared_priority` 的 `PriorityCell` boost 仍可用（`the_tasks_shared_priority_facade_is_drivable` 钉住 `retains_priority()` 与一次完整读）。
-4. **无背压/结构化错误通道**：`submit` 的 `Err` 被 driver 以 `Debug` 字符串记入 deferral，适配层无法区分 `SubmitError::Backpressure` 与 `RequestIdExhausted`，driver 只能统一退避；也没有「稍后再试」的显式信号。
-5. **`None` 语义不足**：`poll -> Option<...>` 无法区分「后端暂无进展」与「该令牌不存在」，本层用 `UnknownToken` 错误表达后者，但同一 tick 内每令牌只 poll 一次的限制仍在 `prism_world` 侧。
+1. **无背压/结构化错误通道**：`submit` 的 `Err` 被 driver 以 `Debug` 字符串记入 deferral，适配层无法区分
+   `SubmitError::Backpressure` 与 `RequestIdExhausted`，driver 只能统一退避；也没有「稍后再试」的显式信号。
+   需要 `prism_world` 侧把 `StreamingCellIo::Error` 换成结构化枚举。
+2. **`None` 语义不足**：`poll -> Option<...>` 无法区分「后端暂无进展」与「该令牌不存在」，本层用 `UnknownToken`
+   错误表达后者，但同一 tick 内每令牌只 poll 一次的限制仍在 `prism_world` 侧。
+
+已补齐（v0.2）：区间读（`ByteRange` + `RangePolicy`）、borrowed payload（`Cow` + 句柄 + `payload()`/`release()`）、
+lane/优先级逐 tick 透传（`StreamingCellRequest.lane/priority_score` + `StreamingPriorityMap` + `tasks` 的
+`PriorityCell` boost）。

@@ -1,41 +1,92 @@
 //! Adaptation of a [`CellIo`] backend to `prism_world`'s streaming tick contract.
 //!
 //! `prism_world::streaming_tick` drives cell streaming through
-//! `StreamingCellIo`, the narrowest read contract the engine needs: one sector
+//! `StreamingCellIo`, the narrowest read contract the engine needs: one demand
 //! in, one opaque `u64` token out. The runtime's own IO contract, [`CellIo`], is
 //! much richer: one [`CellReadRequest`] in, one [`RequestId`] out, with the
 //! backend free to run several legs per request and to report failures,
 //! cancellations and completions separately. This module bridges the two without
 //! weakening either side.
 //!
+//! # Ownership: readiness travels as a handle, bytes are borrowed on demand
+//!
+//! `StreamingCellIo::poll` cannot hand out a borrowed payload: its receiver is
+//! `&mut self`, so any slice returned from it would borrow the driver's own IO
+//! field for as long as the caller keeps the payload, and the driver would then
+//! be unable to submit or poll again. The contract therefore splits readiness
+//! from bytes:
+//!
+//! * `poll` returns a [`StreamingCellCompletion`], which is `Copy` and carries
+//!   only the sector identity plus a [`StreamingCellHandle`],
+//! * `payload(handle)` borrows the bytes for as long as the caller needs them,
+//!   from an immutable view of the adapter,
+//! * `release(handle)` gives the storage back once the caller is done.
+//!
+//! The adapter keeps the bytes it absorbed in `payloads`, so a `CellIo` backend
+//! still hands its `Vec<u8>` over without a copy: the buffer moves from the
+//! terminal into the slot, and `payload` borrows that slot. Nothing is
+//! reallocated and no `unsafe` is involved; the handle is what makes the
+//! lifetime explicit, and `StreamingCellIoStats::is_balanced` proves that what
+//! was stored was also released.
+//!
+//! # Byte ranges
+//!
+//! A [`StreamingCellRequest`] may carry a [`ByteRange`]. The adapter narrows the
+//! resolved [`CellReadRequest`] to that interval
+//! ([`CellReadRequest::with_byte_offset`] plus [`CellReadRequest::with_byte_len`])
+//! and then *verifies* the outcome, because a backend that ignores the interval
+//! would otherwise silently widen a preemption restart into a whole-cell read:
+//!
+//! * [`RangePolicy::Strict`] (default) submits the interval and reports
+//!   [`StreamingCellIoAdapterError::BackendIgnoredRange`] when the completed
+//!   payload is not exactly as long as the interval,
+//! * [`RangePolicy::WholeCellFallback`] submits the whole cell, counts the
+//!   widening in [`StreamingCellIoStats::range_fallbacks`] and does not pretend
+//!   that an interval travelled.
+//!
+//! A source whose backend cannot serve an interval overrides
+//! [`CellRequestSource::request_for_range`] to fail, which the adapter reports
+//! as [`StreamingCellIoAdapterError::Request`]; nothing is dropped silently. An
+//! interval that leaves the cell is rejected with
+//! [`StreamingCellIoAdapterError::RangeOutOfBounds`] before submission.
+//!
+//! # Per-tick lanes
+//!
+//! The tick driver re-derives a lane and a score for every demand on every tick,
+//! and hands them over in [`StreamingCellRequest::lane`] /
+//! [`StreamingCellRequest::priority_score`]. The adapter maps them onto the
+//! backend's static priority axis through a [`StreamingPriorityMap`], so the
+//! score that reaches [`CellReadRequest::priority`] is ordered by lane first and
+//! by the tick's own score second. The default map is chosen so that the default
+//! [`crate::LaneThresholds`] (`32`, `64`) classify the three lanes exactly as the
+//! tick driver named them; a host that configures other thresholds gets the
+//! boundaries from [`StreamingPriorityMap::lane_thresholds`].
+//!
+//! With the `tasks` feature the adapter can additionally own a shared
+//! [`prism_tasks::PriorityCell`], which is boosted to the same lane on every
+//! submission. That is the channel a `PreemptiveCellIo::with_shared_priority`
+//! backend observes, so a per-tick lane change is visible to preemption without
+//! re-creating the backend.
+//!
 //! # Token mapping
 //!
 //! A `StreamingCellIo` token is not a [`RequestId`]. The adapter therefore keeps
 //! its own monotonically increasing token space and two maps:
 //!
-//! * token to `(request id, requested sector)`,
+//! * token to `(request id, requested sector, expected length)`,
 //! * request id to token.
 //!
 //! Mapping both ways is what makes the adapter able to attribute a terminal to
 //! the token that asked for it: a backend terminal only carries the request id,
 //! while the caller polls with the token. Tokens start at `1` (zero is never
 //! issued), are never reused, and are only reclaimed together with their
-//! request mapping. When the token space would wrap, [`submit`] fails with
+//! request mapping. When the token space would wrap, `submit` fails with
 //! [`StreamingCellIoAdapterError::TokenExhausted`] instead of reissuing a token
 //! a caller may still poll.
 //!
-//! # Payload ownership
-//!
-//! `StreamingCellPayload { sector, bytes: Vec<u8> }` owns its bytes, and
-//! `IoCompletion::Completed` also owns a `Vec<u8>`. The adapter therefore *moves*
-//! the byte buffer out of the terminal into the payload: a completed read is
-//! handed over without copying a single byte. A borrowed, allocation-free
-//! payload (for example a slice into an `mmap`ed container) cannot be expressed
-//! by the current `StreamingCellIo` signature; see the PLANNED list below.
-//!
 //! # Errors are never swallowed
 //!
-//! [`StreamingCellIo::poll`] can only signal "not ready" with `None`, and the
+//! `StreamingCellIo::poll` can only signal "not ready" with `None`, and the
 //! streaming tick driver treats a non-`None` failure as a deferral of that
 //! sector rather than as a lost read. A backend error therefore has to travel
 //! through `Self::Error`, so that the driver can retry the sector with backoff.
@@ -53,42 +104,38 @@
 //! `cancel` retires the token immediately, asks the backend to cancel the
 //! request, and then drains whatever terminal the backend already has ready, so
 //! a cancelled read does not keep occupying backend admission capacity when no
-//! other read is in flight. Terminals that arrive after their token was
-//! retired are counted as orphan terminals; they are reported through
+//! other read is in flight. A buffered completion of a cancelled token is
+//! dropped *together with its bytes*, so a cancelled read never keeps a payload
+//! slot. Terminals that arrive after their token was retired are counted as
+//! orphan terminals; they are reported through
 //! [`StreamingCellIoStats::orphan_terminals`] rather than silently ignored.
 //!
-//! # PLANNED gaps in `StreamingCellIo`
+//! # Remaining gaps
 //!
-//! The adapter works with the signatures that exist. The following capabilities
-//! cannot be expressed through `StreamingCellIo` and would need a change on the
-//! `prism_world` side; they are recorded as PLANNED in
-//! `pkg/prism_world_runtime/docs/prism_world_io_preemption_zh.md`:
+//! Two capabilities still cannot be expressed through `StreamingCellIo`:
 //!
-//! 1. **Byte ranges.** A sector read is all-or-nothing; `CellReadRequest`
-//!    supports `with_byte_offset` but the tick trait has no way to ask for a
-//!    range, so only whole-cell requests are submitted.
-//! 2. **Borrowed payloads.** `bytes: Vec<u8>` forces ownership. A zero-copy
-//!    borrowed payload (mmap slice) would need a lifetime-parameterised payload
-//!    type or a completion callback.
-//! 3. **Readiness and wakers.** `poll` returns `Option`, so the adapter cannot
+//! 1. **Readiness and wakers.** `poll` returns `Option`, so the adapter cannot
 //!    distinguish "backend is idle" from "backend would block"; it polls with a
 //!    no-op waker. A wake-driven contract would need `Poll` plus `&mut Context`.
-//! 4. **Backpressure.** `submit` can only fail; there is no "retry later" signal
+//! 2. **Backpressure.** `submit` can only fail; there is no "retry later" signal
 //!    distinct from an error, so the driver sees admission rejections as
 //!    deferrals.
-//! 5. **Retirement without polling.** A host that evicts every in-flight sector
-//!    has no token left to poll, so orphan terminals can only be drained by a
-//!    later call on a live token or by [`StreamingCellIoAdapter::drain_terminals`].
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 use core::num::NonZeroU64;
 use core::task::{Context, Poll, Waker};
 
-use prism_world::{StreamingCellIo, StreamingCellPayload};
+use prism_world::{
+    ByteRange, StreamingCellCompletion, StreamingCellHandle, StreamingCellIo, StreamingCellPayload,
+    StreamingCellRequest, StreamingLane,
+};
 use prism_world_stream::SectorId;
 
+#[cfg(feature = "asset_container")]
+use crate::{AssetContainerCellProvider, AssetContainerProviderError};
 use crate::{CellIo, CellReadRequest, IoCompletion, RequestId, SubmitError};
 
 /// Default cap on terminals absorbed by one adapter call.
@@ -99,18 +146,39 @@ use crate::{CellIo, CellReadRequest, IoCompletion, RequestId, SubmitError};
 /// `poll` cheap even when a backend has a large ready queue.
 pub const MAX_TERMINALS_PER_POLL: usize = 64;
 
-/// Returns the [`CellReadRequest`] one sector read needs.
+/// Returns the [`CellReadRequest`] one sector demand needs.
 ///
-/// `StreamingCellIo::submit` only carries a [`SectorId`], while a [`CellIo`]
-/// submission also needs a manifest (bounds, versions, byte budget), a stream
-/// priority and an optional byte offset. The adapter resolves that request
-/// through this source rather than inventing metadata it cannot know.
+/// `StreamingCellIo::submit` carries a [`StreamingCellRequest`] (sector, optional
+/// interval, lane and score), while a [`CellIo`] submission also needs a
+/// manifest (bounds, versions, byte budget) and a stream priority. The adapter
+/// resolves that metadata through this source rather than inventing what it
+/// cannot know.
 pub trait CellRequestSource {
     /// Error reported for a sector without request metadata.
     type Error: fmt::Debug;
 
-    /// Returns the request to submit for `sector`.
+    /// Returns the request to submit for the whole cell of `sector`.
     fn request_for(&self, sector: SectorId) -> Result<CellReadRequest, Self::Error>;
+
+    /// Returns the request to submit for the `range` of `sector`.
+    ///
+    /// The default narrows [`Self::request_for`] to the interval, which is what a
+    /// byte-range-capable backend needs. A source whose backend cannot serve an
+    /// interval overrides this to return an error instead: the adapter then
+    /// reports that error rather than submitting a request the backend would
+    /// widen on its own.
+    fn request_for_range(
+        &self,
+        sector: SectorId,
+        range: ByteRange,
+    ) -> Result<CellReadRequest, Self::Error> {
+        let request = self.request_for(sector)?;
+        let io_bytes = request.manifest().io_bytes;
+        let len = range
+            .len()
+            .unwrap_or_else(|| io_bytes.saturating_sub(range.offset()));
+        Ok(request.with_byte_offset(range.offset()).with_byte_len(len))
+    }
 }
 
 /// Error returned by [`CellRequestTable`] for an unknown sector.
@@ -204,6 +272,105 @@ impl CellRequestSource for CellRequestTable {
     }
 }
 
+/// How the adapter treats a demand that asks for a byte interval.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RangePolicy {
+    /// Submit exactly the interval and verify that the backend honoured it.
+    ///
+    /// A payload of a different length is reported as
+    /// [`StreamingCellIoAdapterError::BackendIgnoredRange`] instead of being
+    /// accepted, so a backend that ignores the interval can never widen a
+    /// preemption restart behind the driver's back.
+    #[default]
+    Strict,
+    /// Submit the whole cell and count the widening.
+    ///
+    /// This is the honest option for a backend that has no interval support and
+    /// cannot be changed: every widened read is visible in
+    /// [`StreamingCellIoStats::range_fallbacks`], so the cost is measurable
+    /// instead of hidden.
+    WholeCellFallback,
+}
+
+/// Maps a per-tick lane and score onto the backend's static priority axis.
+///
+/// The tick driver scores a demand as `lane_rank * (deadline + 1) + age`, which
+/// is bounded by the demand rules and can easily sit below the default
+/// [`crate::LaneThresholds`]. Passing that score through unchanged would therefore
+/// collapse every lane into the lowest backend lane. The map instead places each
+/// lane in its own band and uses the tick score only as an offset inside the
+/// band, so the backend sees the same three lanes the driver named, ordered by
+/// age inside each band.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingPriorityMap {
+    critical_base: u32,
+    near_base: u32,
+    speculative_base: u32,
+    span: u32,
+}
+
+impl StreamingPriorityMap {
+    /// Bands that reproduce the default lane thresholds `(32, 64)`.
+    pub const DEFAULT: Self = Self {
+        critical_base: 64,
+        near_base: 32,
+        speculative_base: 0,
+        span: 32,
+    };
+
+    /// Builds a map from three band bases and the width of one band.
+    ///
+    /// `span` is clamped to at least one, so a band always has room for the
+    /// minimum score.
+    #[must_use]
+    pub const fn new(critical_base: u32, near_base: u32, speculative_base: u32, span: u32) -> Self {
+        Self {
+            critical_base,
+            near_base,
+            speculative_base,
+            span: if span == 0 { 1 } else { span },
+        }
+    }
+
+    /// Returns the backend score for `lane` at `priority_score`.
+    #[must_use]
+    pub const fn score_for(&self, lane: StreamingLane, priority_score: u64) -> u32 {
+        let base = match lane {
+            StreamingLane::Critical => self.critical_base,
+            StreamingLane::Near => self.near_base,
+            StreamingLane::Speculative => self.speculative_base,
+        };
+        let limit = self.span.saturating_sub(1) as u64;
+        let within = if priority_score > limit {
+            limit as u32
+        } else {
+            priority_score as u32
+        };
+        base.saturating_add(within)
+    }
+
+    /// Returns the `(near, critical)` score boundaries of this map.
+    ///
+    /// A host that configures [`crate::LaneThresholds`] should use these values,
+    /// so the backend classifies the three bands exactly as this map built them.
+    #[must_use]
+    pub const fn lane_boundaries(&self) -> (u32, u32) {
+        (self.near_base, self.critical_base)
+    }
+
+    /// Returns the width of one band.
+    #[must_use]
+    pub const fn span(&self) -> u32 {
+        self.span
+    }
+}
+
+impl Default for StreamingPriorityMap {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Read of one token as tracked by the adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PendingRead {
@@ -211,6 +378,14 @@ struct PendingRead {
     request: u64,
     /// Sector the token was accepted for.
     sector: SectorId,
+    /// Payload length the token is expected to produce.
+    expected_len: u64,
+}
+
+/// Bytes of one absorbed completion, kept until the caller releases them.
+struct StoredPayload {
+    sector: SectorId,
+    bytes: Vec<u8>,
 }
 
 /// Monotone counters of one adapter.
@@ -224,6 +399,9 @@ struct Counters {
     drained: u64,
     orphans: u64,
     backend_errors: u64,
+    range_reads: u64,
+    range_fallbacks: u64,
+    released: u64,
 }
 
 /// Saturating counter increment, so diagnostics never wrap or panic.
@@ -233,11 +411,12 @@ fn bump(counter: &mut u64) {
 
 /// Point-in-time diagnostics of a [`StreamingCellIoAdapter`].
 ///
-/// Every count is monotone except `pending` and `buffered`, which are gauges.
-/// The identity a leak check relies on is
+/// Every count is monotone except `pending`, `buffered` and `retained`, which are
+/// gauges. The identity a leak check relies on is
 /// `submitted == completed + cancelled + failed + pending`; `delivered` tracks
-/// how many payloads actually reached the caller, so a cancelled-but-completed
-/// read is visible as `completed > delivered`.
+/// how many completions actually reached the caller, so a cancelled-but-completed
+/// read is visible as `completed > delivered`, and `retained` is what the caller
+/// still has to release.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StreamingCellIoStats {
     /// Tokens handed out to the caller.
@@ -248,7 +427,7 @@ pub struct StreamingCellIoStats {
     pub cancelled: u64,
     /// Tokens retired by a read failure or an inconsistent terminal.
     pub failed: u64,
-    /// Payloads returned to the caller by `poll`.
+    /// Completions returned to the caller by `poll`.
     pub delivered: u64,
     /// Backend terminals absorbed by the adapter.
     pub terminals_drained: u64,
@@ -256,10 +435,19 @@ pub struct StreamingCellIoStats {
     pub orphan_terminals: u64,
     /// Backend-level errors latched from `CellIo::poll_completion`.
     pub backend_errors: u64,
+    /// Demands that asked for a byte interval.
+    pub range_reads: u64,
+    /// Intervals widened to a whole-cell read by
+    /// [`RangePolicy::WholeCellFallback`].
+    pub range_fallbacks: u64,
+    /// Payload slots handed back through `release`.
+    pub payloads_released: u64,
     /// Tokens still mapped to a live backend request.
     pub pending: usize,
     /// Terminals absorbed but not yet polled by their token.
     pub buffered: usize,
+    /// Payload slots the caller has not released yet.
+    pub retained: usize,
 }
 
 impl StreamingCellIoStats {
@@ -271,14 +459,17 @@ impl StreamingCellIoStats {
             .saturating_add(self.failed)
     }
 
-    /// Returns `true` when every submitted token retired exactly once and no
-    /// terminal is still buffered.
+    /// Returns `true` when every submitted token retired exactly once, no
+    /// terminal is still buffered and no payload slot is retained.
     ///
     /// A balanced adapter has no leaked token, no leaked payload and no
     /// undrained admission slot in the backend.
     #[must_use]
     pub const fn is_balanced(&self) -> bool {
-        self.pending == 0 && self.buffered == 0 && self.submitted == self.retired()
+        self.pending == 0
+            && self.buffered == 0
+            && self.retained == 0
+            && self.submitted == self.retired()
     }
 }
 
@@ -297,14 +488,39 @@ pub enum StreamingCellIoAdapterError<E, S> {
         /// Sector the submitted request belongs to.
         reported: SectorId,
     },
+    /// The demand asked for an interval that leaves the cell.
+    RangeOutOfBounds {
+        /// Sector whose interval was rejected.
+        sector: SectorId,
+        /// First byte of the rejected interval.
+        offset: u64,
+        /// Length of the rejected interval.
+        len: u64,
+        /// Whole cell length the interval was compared against.
+        io_bytes: u64,
+    },
+    /// The backend returned a payload that does not match the requested
+    /// interval.
+    BackendIgnoredRange {
+        /// Token whose payload was rejected.
+        token: u64,
+        /// Length the interval asked for.
+        expected: u64,
+        /// Length the backend actually produced.
+        actual: usize,
+    },
     /// The backend rejected the submission.
     Submit(SubmitError),
     /// The backend reported this read as failed.
     Backend(E),
     /// The adapter token space is exhausted; no token was reused.
     TokenExhausted,
+    /// The adapter handle space is exhausted; no handle was reused.
+    HandleExhausted,
     /// A token that is neither live nor buffered was polled or cancelled.
     UnknownToken(u64),
+    /// A handle that no live payload slot owns was read or released.
+    UnknownHandle(StreamingCellHandle),
     /// The backend retired a live read as cancelled without a caller cancel.
     UnexpectedCancellation {
         /// The token whose read the backend dropped.
@@ -328,10 +544,34 @@ where
                 .field("requested", requested)
                 .field("reported", reported)
                 .finish(),
+            Self::RangeOutOfBounds {
+                sector,
+                offset,
+                len,
+                io_bytes,
+            } => f
+                .debug_struct("RangeOutOfBounds")
+                .field("sector", sector)
+                .field("offset", offset)
+                .field("len", len)
+                .field("io_bytes", io_bytes)
+                .finish(),
+            Self::BackendIgnoredRange {
+                token,
+                expected,
+                actual,
+            } => f
+                .debug_struct("BackendIgnoredRange")
+                .field("token", token)
+                .field("expected", expected)
+                .field("actual", actual)
+                .finish(),
             Self::Submit(error) => f.debug_tuple("Submit").field(error).finish(),
             Self::Backend(error) => f.debug_tuple("Backend").field(error).finish(),
             Self::TokenExhausted => f.write_str("TokenExhausted"),
+            Self::HandleExhausted => f.write_str("HandleExhausted"),
             Self::UnknownToken(token) => f.debug_tuple("UnknownToken").field(token).finish(),
+            Self::UnknownHandle(handle) => f.debug_tuple("UnknownHandle").field(handle).finish(),
             Self::UnexpectedCancellation { token } => f
                 .debug_struct("UnexpectedCancellation")
                 .field("token", token)
@@ -363,10 +603,40 @@ where
                 requested.y,
                 requested.z
             ),
+            Self::RangeOutOfBounds {
+                sector,
+                offset,
+                len,
+                io_bytes,
+            } => write!(
+                f,
+                "cell read interval {}..{} of sector {}:{}:{}:{} exceeds {} bytes",
+                offset,
+                offset.saturating_add(*len),
+                sector.level,
+                sector.x,
+                sector.y,
+                sector.z,
+                io_bytes
+            ),
+            Self::BackendIgnoredRange {
+                token,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "cell backend returned {actual} bytes for the {expected}-byte interval of token {token}"
+            ),
             Self::Submit(error) => write!(f, "cell submission rejected: {error}"),
             Self::Backend(error) => write!(f, "cell backend failed: {error}"),
             Self::TokenExhausted => f.write_str("cell adapter token space exhausted"),
+            Self::HandleExhausted => f.write_str("cell adapter handle space exhausted"),
             Self::UnknownToken(token) => write!(f, "cell adapter token {token} is not live"),
+            Self::UnknownHandle(handle) => write!(
+                f,
+                "cell adapter payload handle {} is not live",
+                handle.get()
+            ),
             Self::UnexpectedCancellation { token } => {
                 write!(f, "cell backend cancelled token {token} without a request")
             }
@@ -382,17 +652,20 @@ where
 }
 
 /// Outcome of one read, reported under the token that asked for it.
-type ReadyTerminal<E, F> = Result<StreamingCellPayload, StreamingCellIoAdapterError<E, F>>;
+type ReadyTerminal<E, F> = Result<StreamingCellCompletion, StreamingCellIoAdapterError<E, F>>;
 
 /// Exposes a [`CellIo`] backend as a [`StreamingCellIo`].
 ///
 /// The adapter is a thin, deterministic state machine over the backend:
 ///
-/// * [`StreamingCellIo::submit`] resolves the request through `S`, submits it,
-///   and maps a fresh token to the returned [`RequestId`],
+/// * [`StreamingCellIo::submit`] resolves the request through `S`, narrows it to
+///   the demanded interval, maps the per-tick lane onto the request priority,
+///   submits it, and maps a fresh token to the returned [`RequestId`],
 /// * [`StreamingCellIo::poll`] drains ready backend terminals, then returns the
-///   payload of that token, `None` while the read is still in flight, or the
-///   recorded failure,
+///   completion handle of that token, `None` while the read is still in flight,
+///   or the recorded failure,
+/// * [`StreamingCellIo::payload`] borrows the bytes of a completion handle and
+///   [`StreamingCellIo::release`] gives them back,
 /// * [`StreamingCellIo::cancel`] retires the token, cancels the backend request
 ///   and drains the terminal the backend already has ready.
 ///
@@ -406,9 +679,15 @@ pub struct StreamingCellIoAdapter<I: CellIo, S: CellRequestSource = CellRequestT
     tokens: BTreeMap<u64, PendingRead>,
     requests: BTreeMap<u64, u64>,
     ready: BTreeMap<u64, ReadyTerminal<I::Error, S::Error>>,
+    payloads: BTreeMap<StreamingCellHandle, StoredPayload>,
     backend_error: Option<I::Error>,
     next_token: Option<u64>,
+    next_handle: Option<u64>,
     counters: Counters,
+    range_policy: RangePolicy,
+    priority_map: StreamingPriorityMap,
+    #[cfg(feature = "tasks")]
+    priority_cell: Option<alloc::sync::Arc<prism_tasks::PriorityCell>>,
     max_terminals_per_poll: usize,
 }
 
@@ -421,9 +700,15 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
             tokens: BTreeMap::new(),
             requests: BTreeMap::new(),
             ready: BTreeMap::new(),
+            payloads: BTreeMap::new(),
             backend_error: None,
             next_token: Some(1),
+            next_handle: Some(1),
             counters: Counters::default(),
+            range_policy: RangePolicy::Strict,
+            priority_map: StreamingPriorityMap::DEFAULT,
+            #[cfg(feature = "tasks")]
+            priority_cell: None,
             max_terminals_per_poll: MAX_TERMINALS_PER_POLL,
         }
     }
@@ -436,6 +721,41 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
     pub fn with_max_terminals_per_poll(mut self, limit: usize) -> Self {
         self.max_terminals_per_poll = limit.max(1);
         self
+    }
+
+    /// Selects how a demanded byte interval is treated.
+    #[must_use]
+    pub fn with_range_policy(mut self, policy: RangePolicy) -> Self {
+        self.range_policy = policy;
+        self
+    }
+
+    /// Replaces the lane-to-priority map.
+    #[must_use]
+    pub fn with_priority_map(mut self, map: StreamingPriorityMap) -> Self {
+        self.priority_map = map;
+        self
+    }
+
+    /// Attaches the shared priority cell a preemptive backend observes.
+    ///
+    /// The cell is a channel, not a stored value: the adapter only boosts it, so
+    /// a backend built with `PreemptiveCellIo::with_shared_priority` sees every
+    /// per-tick lane change. Boosting is monotone by construction of
+    /// [`prism_tasks::PriorityCell`], so this can raise the lane of a submission
+    /// but never lowers it.
+    #[cfg(feature = "tasks")]
+    #[must_use]
+    pub fn with_priority_cell(mut self, cell: alloc::sync::Arc<prism_tasks::PriorityCell>) -> Self {
+        self.priority_cell = Some(cell);
+        self
+    }
+
+    /// Returns the attached shared priority cell, if any.
+    #[cfg(feature = "tasks")]
+    #[must_use]
+    pub fn priority_cell(&self) -> Option<&alloc::sync::Arc<prism_tasks::PriorityCell>> {
+        self.priority_cell.as_ref()
     }
 
     /// Returns the wrapped backend.
@@ -454,6 +774,18 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
     #[must_use]
     pub fn source(&self) -> &S {
         &self.source
+    }
+
+    /// Returns the configured range policy.
+    #[must_use]
+    pub fn range_policy(&self) -> RangePolicy {
+        self.range_policy
+    }
+
+    /// Returns the configured lane-to-priority map.
+    #[must_use]
+    pub fn priority_map(&self) -> StreamingPriorityMap {
+        self.priority_map
     }
 
     /// Consumes the adapter and returns the wrapped backend.
@@ -475,8 +807,12 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
             terminals_drained: counters.drained,
             orphan_terminals: counters.orphans,
             backend_errors: counters.backend_errors,
+            range_reads: counters.range_reads,
+            range_fallbacks: counters.range_fallbacks,
+            payloads_released: counters.released,
             pending: self.tokens.len(),
             buffered: self.ready.len(),
+            retained: self.payloads.len(),
         }
     }
 
@@ -490,6 +826,12 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
     #[must_use]
     pub fn buffered_tokens(&self) -> Vec<u64> {
         self.ready.keys().copied().collect()
+    }
+
+    /// Returns the payload handles the caller has not released yet.
+    #[must_use]
+    pub fn retained_handles(&self) -> Vec<StreamingCellHandle> {
+        self.payloads.keys().copied().collect()
     }
 
     /// Drains ready backend terminals without polling a specific token.
@@ -507,6 +849,50 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
         let pending = self.tokens.remove(&token)?;
         self.requests.remove(&pending.request);
         Some(pending)
+    }
+
+    /// Resolves and validates the request of one demand.
+    fn resolve(
+        &mut self,
+        request: StreamingCellRequest,
+    ) -> Result<CellReadRequest, StreamingCellIoAdapterError<I::Error, S::Error>> {
+        let sector = request.sector();
+        let Some(range) = request.range().filter(|range| !range.is_whole()) else {
+            return self
+                .source
+                .request_for(sector)
+                .map_err(StreamingCellIoAdapterError::Request);
+        };
+        let base = self
+            .source
+            .request_for(sector)
+            .map_err(StreamingCellIoAdapterError::Request)?;
+        let io_bytes = base.manifest().io_bytes;
+        let offset = range.offset();
+        let len = range
+            .len()
+            .unwrap_or_else(|| io_bytes.saturating_sub(offset));
+        // Rejected before submission: a backend that received this interval
+        // would have to guess what was meant.
+        if len == 0 || offset.saturating_add(len) > io_bytes {
+            return Err(StreamingCellIoAdapterError::RangeOutOfBounds {
+                sector,
+                offset,
+                len,
+                io_bytes,
+            });
+        }
+        bump(&mut self.counters.range_reads);
+        match self.range_policy {
+            RangePolicy::Strict => self
+                .source
+                .request_for_range(sector, range)
+                .map_err(StreamingCellIoAdapterError::Request),
+            RangePolicy::WholeCellFallback => {
+                bump(&mut self.counters.range_fallbacks);
+                Ok(base)
+            }
+        }
     }
 
     /// Absorbs up to `max_terminals_per_poll` ready backend terminals.
@@ -532,6 +918,15 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
         }
     }
 
+    /// Stores the bytes of a completed read and returns its completion handle.
+    fn store(&mut self, sector: SectorId, bytes: Vec<u8>) -> Option<StreamingCellCompletion> {
+        let handle = StreamingCellHandle::new(self.next_handle?);
+        self.next_handle = handle.get().checked_add(1);
+        self.payloads
+            .insert(handle, StoredPayload { sector, bytes });
+        Some(StreamingCellCompletion::new(sector, handle))
+    }
+
     /// Attributes one backend terminal to the token that asked for it.
     fn absorb(&mut self, terminal: IoCompletion<I::Error>) {
         let request = terminal.request_id().get();
@@ -550,16 +945,35 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
                 bytes,
                 ..
             } => {
-                if echoed.sector() == pending.sector {
-                    bump(&mut self.counters.completed);
-                    // The byte buffer is moved, never copied.
-                    Ok(StreamingCellPayload::new(pending.sector, bytes))
-                } else {
+                if echoed.sector() != pending.sector {
                     bump(&mut self.counters.failed);
                     Err(StreamingCellIoAdapterError::SectorMismatch {
                         requested: pending.sector,
                         reported: echoed.sector(),
                     })
+                } else if self.range_policy == RangePolicy::Strict
+                    && bytes.len() as u64 != pending.expected_len
+                {
+                    // The interval was submitted, the backend widened or
+                    // truncated it: that is a backend contract violation, not a
+                    // payload the driver may account.
+                    bump(&mut self.counters.failed);
+                    Err(StreamingCellIoAdapterError::BackendIgnoredRange {
+                        token,
+                        expected: pending.expected_len,
+                        actual: bytes.len(),
+                    })
+                } else {
+                    match self.store(pending.sector, bytes) {
+                        Some(completion) => {
+                            bump(&mut self.counters.completed);
+                            Ok(completion)
+                        }
+                        None => {
+                            bump(&mut self.counters.failed);
+                            Err(StreamingCellIoAdapterError::HandleExhausted)
+                        }
+                    }
                 }
             }
             IoCompletion::Failed { error, .. } => {
@@ -571,6 +985,8 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
                 Err(StreamingCellIoAdapterError::UnexpectedCancellation { token })
             }
         };
+        // A failed terminal carries no bytes, so it must not leave a slot
+        // behind; only `Ok` outcomes own storage.
         self.ready.insert(token, outcome);
     }
 
@@ -587,17 +1003,26 @@ where
 {
     type Error = StreamingCellIoAdapterError<I::Error, S::Error>;
 
-    fn submit(&mut self, sector: SectorId) -> Result<u64, Self::Error> {
-        let request = self
-            .source
-            .request_for(sector)
-            .map_err(StreamingCellIoAdapterError::Request)?;
-        let reported = request.sector();
+    fn submit(&mut self, request: StreamingCellRequest) -> Result<u64, Self::Error> {
+        let sector = request.sector();
+        let mut resolved = self.resolve(request)?;
+        let reported = resolved.sector();
         if reported != sector {
             return Err(StreamingCellIoAdapterError::SectorMismatch {
                 requested: sector,
                 reported,
             });
+        }
+        // The per-tick lane becomes the backend's static priority, so precedence
+        // decisions inside the backend follow the lane the driver named for
+        // *this* tick, not the lane of the tick that first admitted the read.
+        let mapped = self
+            .priority_map
+            .score_for(request.lane(), request.priority_score());
+        resolved = resolved.with_priority(mapped);
+        #[cfg(feature = "tasks")]
+        if let Some(cell) = &self.priority_cell {
+            cell.boost_to(lane_priority(mapped));
         }
         // Drain first, so a backend that rejects on capacity has the best chance
         // of having retired a finished read.
@@ -605,9 +1030,10 @@ where
         let Some(token) = self.next_token else {
             return Err(StreamingCellIoAdapterError::TokenExhausted);
         };
+        let expected_len = resolved.requested_len();
         let id = self
             .io
-            .submit(request)
+            .submit(resolved)
             .map_err(StreamingCellIoAdapterError::Submit)?;
         self.next_token = token.checked_add(1);
         self.tokens.insert(
@@ -615,6 +1041,7 @@ where
             PendingRead {
                 request: id.get(),
                 sector,
+                expected_len,
             },
         );
         self.requests.insert(id.get(), token);
@@ -622,13 +1049,13 @@ where
         Ok(token)
     }
 
-    fn poll(&mut self, token: u64) -> Option<Result<StreamingCellPayload, Self::Error>> {
+    fn poll(&mut self, token: u64) -> Option<Result<StreamingCellCompletion, Self::Error>> {
         self.pump();
         if let Some(outcome) = self.ready.remove(&token) {
             return Some(match outcome {
-                Ok(payload) => {
+                Ok(completion) => {
                     bump(&mut self.counters.delivered);
-                    Ok(payload)
+                    Ok(completion)
                 }
                 Err(error) => Err(error),
             });
@@ -647,11 +1074,37 @@ where
         Some(Err(StreamingCellIoAdapterError::UnknownToken(token)))
     }
 
+    fn payload(
+        &self,
+        handle: StreamingCellHandle,
+    ) -> Result<StreamingCellPayload<'_>, Self::Error> {
+        let stored = self
+            .payloads
+            .get(&handle)
+            .ok_or(StreamingCellIoAdapterError::UnknownHandle(handle))?;
+        // Borrowed, not copied: the slot keeps ownership of the backend buffer.
+        Ok(StreamingCellPayload::new(
+            stored.sector,
+            Cow::Borrowed(stored.bytes.as_slice()),
+        ))
+    }
+
+    fn release(&mut self, handle: StreamingCellHandle) -> bool {
+        let Some(_) = self.payloads.remove(&handle) else {
+            return false;
+        };
+        bump(&mut self.counters.released);
+        true
+    }
+
     fn cancel(&mut self, token: u64) -> bool {
         let Some(pending) = self.tokens.remove(&token) else {
-            // A terminal that was absorbed but never polled is dropped with its
-            // token: bytes of a cancelled read must not be committed.
-            self.ready.remove(&token);
+            // A completion that was absorbed but never polled is dropped with
+            // its token, including its bytes: a cancelled read must not keep a
+            // payload slot alive.
+            if let Some(Ok(completion)) = self.ready.remove(&token) {
+                self.payloads.remove(&completion.handle());
+            }
             return false;
         };
         self.requests.remove(&pending.request);
@@ -663,5 +1116,385 @@ where
         // so an eviction does not leave an undrained admission slot behind.
         self.pump();
         cancelled
+    }
+}
+
+/// Maps a backend score onto the coarse [`prism_tasks::Priority`] channel.
+///
+/// The shared priority cell is monotone, so this is a lower bound for preemption
+/// admission; the exact ordering still travels in
+/// [`CellReadRequest::priority`].
+#[cfg(feature = "tasks")]
+fn lane_priority(score: u32) -> prism_tasks::Priority {
+    use prism_tasks::Priority;
+    match score {
+        64.. => Priority::Critical,
+        32..=63 => Priority::High,
+        16..=31 => Priority::Normal,
+        1..=15 => Priority::Low,
+        _ => Priority::Background,
+    }
+}
+
+/// One retained asset-container payload.
+#[cfg(feature = "asset_container")]
+struct AssetPayloadSlot {
+    sector: SectorId,
+    payload: crate::CellPayload,
+}
+
+/// Failure of the asset-container streaming adapter.
+#[cfg(feature = "asset_container")]
+pub enum AssetContainerStreamingError<S> {
+    /// The request source had no request for the sector.
+    Request(S),
+    /// The demand asked for an interval that leaves the cell.
+    RangeOutOfBounds {
+        /// Sector whose interval was rejected.
+        sector: SectorId,
+        /// First byte of the rejected interval.
+        offset: u64,
+        /// Length of the rejected interval.
+        len: u64,
+        /// Whole cell length the interval was compared against.
+        io_bytes: u64,
+    },
+    /// The container provider rejected or failed the read.
+    Provider(AssetContainerProviderError),
+    /// The adapter token space is exhausted; no token was reused.
+    TokenExhausted,
+    /// The adapter handle space is exhausted; no handle was reused.
+    HandleExhausted,
+    /// A token that is neither live nor buffered was polled.
+    UnknownToken(u64),
+    /// A handle that no live payload slot owns was read or released.
+    UnknownHandle(StreamingCellHandle),
+}
+
+#[cfg(feature = "asset_container")]
+impl<S: fmt::Debug> fmt::Debug for AssetContainerStreamingError<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(error) => f.debug_tuple("Request").field(error).finish(),
+            Self::RangeOutOfBounds {
+                sector,
+                offset,
+                len,
+                io_bytes,
+            } => f
+                .debug_struct("RangeOutOfBounds")
+                .field("sector", sector)
+                .field("offset", offset)
+                .field("len", len)
+                .field("io_bytes", io_bytes)
+                .finish(),
+            Self::Provider(error) => f.debug_tuple("Provider").field(error).finish(),
+            Self::TokenExhausted => f.write_str("TokenExhausted"),
+            Self::HandleExhausted => f.write_str("HandleExhausted"),
+            Self::UnknownToken(token) => f.debug_tuple("UnknownToken").field(token).finish(),
+            Self::UnknownHandle(handle) => f.debug_tuple("UnknownHandle").field(handle).finish(),
+        }
+    }
+}
+
+#[cfg(feature = "asset_container")]
+impl<S: fmt::Display> fmt::Display for AssetContainerStreamingError<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(error) => write!(f, "no cell request for sector: {error}"),
+            Self::RangeOutOfBounds {
+                sector,
+                offset,
+                len,
+                io_bytes,
+            } => write!(
+                f,
+                "cell read interval {}..{} of sector {}:{}:{}:{} exceeds {} bytes",
+                offset,
+                offset.saturating_add(*len),
+                sector.level,
+                sector.x,
+                sector.y,
+                sector.z,
+                io_bytes
+            ),
+            Self::Provider(error) => write!(f, "asset container read failed: {error}"),
+            Self::TokenExhausted => f.write_str("asset streaming token space exhausted"),
+            Self::HandleExhausted => f.write_str("asset streaming handle space exhausted"),
+            Self::UnknownToken(token) => write!(f, "asset streaming token {token} is not live"),
+            Self::UnknownHandle(handle) => write!(
+                f,
+                "asset streaming payload handle {} is not live",
+                handle.get()
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "asset_container")]
+impl<S: fmt::Debug + fmt::Display> core::error::Error for AssetContainerStreamingError<S> {}
+
+/// Exposes an [`AssetContainerCellProvider`] as a [`StreamingCellIo`].
+///
+/// This is the path that can hand out *borrowed* bytes. `CellIo` cannot: an
+/// `IoCompletion::Completed` always owns a `Vec<u8>`, so an `mmap`ed container
+/// payload could not travel through it without a copy. The provider's
+/// [`crate::CellPayload`] keeps that ability (`Mapped { source, range }`), and
+/// this adapter stores the payload as-is, so [`StreamingCellIo::payload`] returns
+/// a [`Cow::Borrowed`] slice *into the mapping*. The evidence is geometric: the
+/// returned pointer lies inside the mapped range, so no allocation happened.
+///
+/// The provider read is synchronous, so `submit` performs it and `poll` reports
+/// the completion; nothing is in flight, and `pending` stays zero.
+///
+/// # Byte ranges
+///
+/// [`AssetContainerCellProvider::open_cell`] validates that a logical cell
+/// payload starts at offset zero and spans the whole cell, so it cannot serve a
+/// sub-interval. The default policy is therefore
+/// [`RangePolicy::WholeCellFallback`]: an interval is widened to the whole cell
+/// and counted in [`StreamingCellIoStats::range_fallbacks`], so a host can see
+/// exactly how much of its preemption restarts are widened. With
+/// [`RangePolicy::Strict`] the same demand fails with
+/// [`AssetContainerStreamingError::Provider`] carrying the provider's explicit
+/// rejection instead of being widened.
+#[cfg(feature = "asset_container")]
+pub struct AssetContainerStreamingIo<S: CellRequestSource = CellRequestTable> {
+    provider: AssetContainerCellProvider,
+    source: S,
+    ready: BTreeMap<u64, Result<StreamingCellCompletion, AssetContainerStreamingError<S::Error>>>,
+    payloads: BTreeMap<StreamingCellHandle, AssetPayloadSlot>,
+    next_token: Option<u64>,
+    next_handle: Option<u64>,
+    range_policy: RangePolicy,
+    priority_map: StreamingPriorityMap,
+    counters: Counters,
+}
+
+#[cfg(feature = "asset_container")]
+impl<S: CellRequestSource> AssetContainerStreamingIo<S> {
+    /// Creates an adapter over `provider`, resolving demands through `source`.
+    ///
+    /// The range policy defaults to [`RangePolicy::WholeCellFallback`] because the
+    /// container provider validates whole-cell payloads only.
+    pub fn new(provider: AssetContainerCellProvider, source: S) -> Self {
+        Self {
+            provider,
+            source,
+            ready: BTreeMap::new(),
+            payloads: BTreeMap::new(),
+            next_token: Some(1),
+            next_handle: Some(1),
+            range_policy: RangePolicy::WholeCellFallback,
+            priority_map: StreamingPriorityMap::DEFAULT,
+            counters: Counters::default(),
+        }
+    }
+
+    /// Selects how a demanded byte interval is treated.
+    #[must_use]
+    pub fn with_range_policy(mut self, policy: RangePolicy) -> Self {
+        self.range_policy = policy;
+        self
+    }
+
+    /// Replaces the lane-to-priority map.
+    #[must_use]
+    pub fn with_priority_map(mut self, map: StreamingPriorityMap) -> Self {
+        self.priority_map = map;
+        self
+    }
+
+    /// Returns the wrapped provider.
+    #[must_use]
+    pub fn provider(&self) -> &AssetContainerCellProvider {
+        &self.provider
+    }
+
+    /// Returns the request source.
+    #[must_use]
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    /// Returns the configured range policy.
+    #[must_use]
+    pub fn range_policy(&self) -> RangePolicy {
+        self.range_policy
+    }
+
+    /// Returns a point-in-time snapshot of the adapter diagnostics.
+    #[must_use]
+    pub fn stats(&self) -> StreamingCellIoStats {
+        let counters = self.counters;
+        StreamingCellIoStats {
+            submitted: counters.submitted,
+            completed: counters.completed,
+            cancelled: counters.cancelled,
+            failed: counters.failed,
+            delivered: counters.delivered,
+            terminals_drained: counters.drained,
+            orphan_terminals: counters.orphans,
+            backend_errors: counters.backend_errors,
+            range_reads: counters.range_reads,
+            range_fallbacks: counters.range_fallbacks,
+            payloads_released: counters.released,
+            pending: 0,
+            buffered: self.ready.len(),
+            retained: self.payloads.len(),
+        }
+    }
+
+    /// Returns the retained payload of `handle`, if the caller still owns it.
+    ///
+    /// This is what lets a host or a test inspect *how* the bytes are stored:
+    /// [`crate::CellPayload::is_mapped`] distinguishes a borrowed mapping from an
+    /// owned buffer.
+    #[must_use]
+    pub fn retained_payload(&self, handle: StreamingCellHandle) -> Option<&crate::CellPayload> {
+        self.payloads.get(&handle).map(|slot| &slot.payload)
+    }
+
+    /// Returns the payload handles the caller has not released yet.
+    #[must_use]
+    pub fn retained_handles(&self) -> Vec<StreamingCellHandle> {
+        self.payloads.keys().copied().collect()
+    }
+
+    /// Resolves and validates the request of one demand.
+    fn resolve(
+        &mut self,
+        request: StreamingCellRequest,
+    ) -> Result<CellReadRequest, AssetContainerStreamingError<S::Error>> {
+        let sector = request.sector();
+        let base = self
+            .source
+            .request_for(sector)
+            .map_err(AssetContainerStreamingError::Request)?;
+        let Some(range) = request.range().filter(|range| !range.is_whole()) else {
+            return Ok(base);
+        };
+        let io_bytes = base.manifest().io_bytes;
+        let offset = range.offset();
+        let len = range
+            .len()
+            .unwrap_or_else(|| io_bytes.saturating_sub(offset));
+        if len == 0 || offset.saturating_add(len) > io_bytes {
+            return Err(AssetContainerStreamingError::RangeOutOfBounds {
+                sector,
+                offset,
+                len,
+                io_bytes,
+            });
+        }
+        bump(&mut self.counters.range_reads);
+        match self.range_policy {
+            RangePolicy::Strict => Ok(base.with_byte_offset(offset).with_byte_len(len)),
+            RangePolicy::WholeCellFallback => {
+                bump(&mut self.counters.range_fallbacks);
+                Ok(base)
+            }
+        }
+    }
+
+    /// Stores the payload of a completed read and returns its handle.
+    fn store(
+        &mut self,
+        sector: SectorId,
+        payload: crate::CellPayload,
+    ) -> Option<StreamingCellCompletion> {
+        let handle = StreamingCellHandle::new(self.next_handle?);
+        self.next_handle = handle.get().checked_add(1);
+        self.payloads
+            .insert(handle, AssetPayloadSlot { sector, payload });
+        Some(StreamingCellCompletion::new(sector, handle))
+    }
+}
+
+#[cfg(feature = "asset_container")]
+impl<S: CellRequestSource> StreamingCellIo for AssetContainerStreamingIo<S> {
+    type Error = AssetContainerStreamingError<S::Error>;
+
+    fn submit(&mut self, request: StreamingCellRequest) -> Result<u64, Self::Error> {
+        let sector = request.sector();
+        let mut resolved = self.resolve(request)?;
+        let mapped = self
+            .priority_map
+            .score_for(request.lane(), request.priority_score());
+        resolved = resolved.with_priority(mapped);
+        let Some(token) = self.next_token else {
+            return Err(AssetContainerStreamingError::TokenExhausted);
+        };
+        self.next_token = token.checked_add(1);
+        bump(&mut self.counters.submitted);
+        // The container read is synchronous: the payload exists before `poll`.
+        let outcome = match self
+            .provider
+            .open_cell(&resolved, crate::CancellationToken::new(false))
+        {
+            Ok(payload) => match self.store(sector, payload) {
+                Some(completion) => {
+                    bump(&mut self.counters.completed);
+                    Ok(completion)
+                }
+                None => {
+                    bump(&mut self.counters.failed);
+                    Err(AssetContainerStreamingError::HandleExhausted)
+                }
+            },
+            Err(error) => {
+                bump(&mut self.counters.failed);
+                Err(AssetContainerStreamingError::Provider(error))
+            }
+        };
+        self.ready.insert(token, outcome);
+        Ok(token)
+    }
+
+    fn poll(&mut self, token: u64) -> Option<Result<StreamingCellCompletion, Self::Error>> {
+        match self.ready.remove(&token) {
+            Some(Ok(completion)) => {
+                bump(&mut self.counters.delivered);
+                Some(Ok(completion))
+            }
+            Some(Err(error)) => Some(Err(error)),
+            None => Some(Err(AssetContainerStreamingError::UnknownToken(token))),
+        }
+    }
+
+    fn payload(
+        &self,
+        handle: StreamingCellHandle,
+    ) -> Result<StreamingCellPayload<'_>, Self::Error> {
+        let slot = self
+            .payloads
+            .get(&handle)
+            .ok_or(AssetContainerStreamingError::UnknownHandle(handle))?;
+        // Borrowed from the container payload: for a mapped cell this slice
+        // points straight into the `mmap`, no copy and no allocation.
+        Ok(StreamingCellPayload::new(
+            slot.sector,
+            Cow::Borrowed(slot.payload.as_bytes()),
+        ))
+    }
+
+    fn release(&mut self, handle: StreamingCellHandle) -> bool {
+        let Some(_) = self.payloads.remove(&handle) else {
+            return false;
+        };
+        bump(&mut self.counters.released);
+        true
+    }
+
+    fn cancel(&mut self, token: u64) -> bool {
+        // Nothing is in flight: the read finished inside `submit`. Dropping a
+        // buffered completion also drops its payload, so a cancelled demand never
+        // keeps an `mmap` alive.
+        if let Some(Ok(completion)) = self.ready.remove(&token) {
+            self.payloads.remove(&completion.handle());
+            bump(&mut self.counters.cancelled);
+            return true;
+        }
+        self.ready.remove(&token).is_some()
     }
 }

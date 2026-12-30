@@ -29,10 +29,11 @@ use prism_scene::{
 #[cfg(feature = "tasks")]
 use prism_tasks::PriorityCell;
 use prism_world::{
-    CellPersistenceState, NoopPhysicsHook, ObserverPose, SceneEcsHost, SceneEcsProvider, SceneHost,
-    ScenePersistenceCapture, ScenePersistenceRestoreLayout, SceneTreeLedger, StreamingCellIo,
-    StreamingCellPayload, StreamingDemandRules, StreamingTickBudget, StreamingTickConfig,
-    StreamingTickDriver, StreamingTickStats,
+    ByteRange, CellPersistenceState, NoopPhysicsHook, ObserverPose, SceneEcsHost, SceneEcsProvider,
+    SceneHost, ScenePersistenceCapture, ScenePersistenceRestoreLayout, SceneTreeLedger,
+    StreamingCellCompletion, StreamingCellIo, StreamingCellRequest, StreamingDemandRules,
+    StreamingLane, StreamingTickBudget, StreamingTickConfig, StreamingTickDriver,
+    StreamingTickStats,
 };
 use prism_world_persist::PersistentId as WorldPersistentId;
 use prism_world_stream::{AabbI64, CellManifest, DataLayerMask, GlobalPos, SectorId};
@@ -40,10 +41,16 @@ use prism_world_stream::{AabbI64, CellManifest, DataLayerMask, GlobalPos, Sector
 #[cfg(feature = "tasks")]
 use crate::PriorityCellIo;
 use crate::{
-    CellIo, CellReadRequest, CellRequestSource, CellRequestTable, IoCompletion, MissingCellRequest,
-    PreemptLimits, PreemptPolicy, PreemptStats, PreemptiveCellIo, RequestId,
-    StreamingCellIoAdapter, StreamingCellIoAdapterError, StreamingCellIoStats, SubmitError,
+    CellIo, CellReadRequest, CellRequestSource, CellRequestTable, IoCompletion, IoLane,
+    LaneThresholds, MissingCellRequest, PreemptLimits, PreemptPolicy, PreemptStats,
+    PreemptiveCellIo, RequestId, StreamingCellIoAdapter, StreamingCellIoAdapterError,
+    StreamingCellIoStats, StreamingPriorityMap, SubmitError,
 };
+
+/// Request of one whole-cell demand, as a tick driver would build it.
+fn demand(sector: SectorId) -> StreamingCellRequest {
+    StreamingCellRequest::new(sector)
+}
 
 /// Failure of a test fixture or of an expectation that did not hold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,9 +117,11 @@ struct MockCellIo {
     next_leg: u64,
     legs: BTreeMap<u64, Leg>,
     order: VecDeque<u64>,
-    starts: Vec<u64>,
+    starts: Vec<CellReadRequest>,
     cancels: usize,
     buffer_pointers: BTreeMap<u64, usize>,
+    bytes_read: usize,
+    ignore_range: bool,
     fail_request_for: Option<u64>,
     fail_poll: bool,
 }
@@ -130,22 +139,45 @@ impl MockCellIo {
             starts: Vec::new(),
             cancels: 0,
             buffer_pointers: BTreeMap::new(),
+            bytes_read: 0,
+            ignore_range: false,
             fail_request_for: None,
             fail_poll: false,
         }
     }
 
     /// Returns the bytes a completed read of `request` carries.
+    ///
+    /// A conforming backend reads exactly the requested interval, so the payload
+    /// length is derived from the request and not from the whole cell.
     fn payload(request: CellReadRequest) -> Vec<u8> {
         let tag = tag_of(request) as u8;
-        (0..request.manifest().io_bytes)
+        (0..request.requested_len())
             .map(|index| (index as u8).wrapping_add(tag))
             .collect()
     }
 
     /// Returns the tags of the legs that started, in start order.
     fn started_tags(&self) -> Vec<u64> {
+        self.starts.iter().map(|request| tag_of(*request)).collect()
+    }
+
+    /// Returns the requests the backend actually received, in start order.
+    fn started_requests(&self) -> Vec<CellReadRequest> {
         self.starts.clone()
+    }
+
+    /// Returns how many payload bytes the backend produced in total.
+    fn bytes_read(&self) -> usize {
+        self.bytes_read
+    }
+
+    /// Makes every read produce a whole-cell payload, interval or not.
+    ///
+    /// This models a backend that cannot narrow a read and ignores the interval
+    /// instead of rejecting it, which is exactly what the adapter has to detect.
+    fn ignore_ranges(&mut self) {
+        self.ignore_range = true;
     }
 
     /// Returns the address of the buffer handed to the adapter for `tag`.
@@ -181,7 +213,7 @@ impl CellIo for MockCellIo {
         let Some(id) = NonZeroU64::new(leg).map(RequestId::new) else {
             return Err(SubmitError::RequestIdExhausted);
         };
-        self.starts.push(tag_of(request));
+        self.starts.push(request);
         self.legs.insert(
             leg,
             Leg {
@@ -256,7 +288,15 @@ impl CellIo for MockCellIo {
                 error: MockError::Provider,
             }));
         }
-        let bytes = Self::payload(entry.request);
+        let bytes = if self.ignore_range {
+            let tag = tag_of(entry.request) as u8;
+            (0..entry.request.manifest().io_bytes)
+                .map(|index| (index as u8).wrapping_add(tag))
+                .collect()
+        } else {
+            Self::payload(entry.request)
+        };
+        self.bytes_read = self.bytes_read.saturating_add(bytes.len());
         self.buffer_pointers.insert(tag, bytes.as_ptr() as usize);
         Poll::Ready(Ok(IoCompletion::Completed {
             request_id: id,
@@ -310,7 +350,7 @@ impl CellIo for SharedCellIo {
 fn drive<I, S>(
     adapter: &mut StreamingCellIoAdapter<I, S>,
     token: u64,
-) -> Result<Option<StreamingCellPayload>, TestError>
+) -> Result<Option<StreamingCellCompletion>, TestError>
 where
     I: CellIo,
     I::Error: core::fmt::Debug,
@@ -342,21 +382,33 @@ fn single(
 fn payload_is_moved_out_of_the_backend_without_a_copy() -> Result<(), TestError> {
     let sector = SectorId::new(0, 1, 0, 0);
     let mut adapter = single(sector, 96, 24, 3)?;
-    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
-    let Some(payload) = drive(&mut adapter, token)? else {
+    let token = adapter
+        .submit(demand(sector))
+        .map_err(|_| TestError::Read)?;
+    let Some(completion) = drive(&mut adapter, token)? else {
         return Err(TestError::Read);
     };
+    assert_eq!(completion.sector, sector);
 
     let Some(pointer) = adapter.backend().buffer_pointer(sector.morton_hint()) else {
         return Err(TestError::Read);
     };
-    assert_eq!(payload.bytes.as_ptr() as usize, pointer);
-    assert_eq!(payload.bytes.len() as u64, 24);
+    // The completion only names a handle; the bytes are read through it, and they
+    // are the backend's own buffer: the address is unchanged, so nothing copied.
+    let handle = completion.handle();
+    let payload = adapter.payload(handle).map_err(|_| TestError::Read)?;
+    assert_eq!(payload.as_bytes().as_ptr() as usize, pointer);
+    assert_eq!(payload.len() as u64, 24);
     assert_eq!(payload.sector, sector);
-    assert_eq!(
-        payload.bytes,
-        MockCellIo::payload(adapter.source().get(sector).ok_or(TestError::Read)?)
-    );
+    let expected = MockCellIo::payload(adapter.source().get(sector).ok_or(TestError::Read)?);
+    assert_eq!(payload.as_bytes(), expected.as_slice());
+    drop(payload);
+
+    assert_eq!(adapter.stats().retained, 1);
+    assert!(adapter.release(handle));
+    assert!(!adapter.release(handle));
+    assert_eq!(adapter.stats().payloads_released, 1);
+    assert!(adapter.stats().retained == 0);
     assert!(adapter.stats().is_balanced());
     Ok(())
 }
@@ -367,14 +419,18 @@ fn tokens_are_never_reused_after_a_cancel() -> Result<(), TestError> {
     let sector = SectorId::new(0, 2, 0, 0);
     let mut adapter = single(sector, 96, 8, 4)?;
 
-    let first = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    let first = adapter
+        .submit(demand(sector))
+        .map_err(|_| TestError::Read)?;
     assert_eq!(adapter.pending_tokens(), vec![first]);
     assert!(adapter.cancel(first));
     assert!(!adapter.cancel(first));
     assert!(adapter.pending_tokens().is_empty());
     assert_eq!(adapter.stats().cancelled, 1);
 
-    let second = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    let second = adapter
+        .submit(demand(sector))
+        .map_err(|_| TestError::Read)?;
     assert_ne!(first, second);
     assert_eq!(second, first.saturating_add(1));
 
@@ -393,7 +449,7 @@ fn a_missing_request_never_reaches_the_backend() -> Result<(), TestError> {
     let sector = SectorId::new(0, 3, 0, 0);
 
     assert!(matches!(
-        adapter.submit(sector),
+        adapter.submit(demand(sector)),
         Err(StreamingCellIoAdapterError::Request(MissingCellRequest { sector: reported }))
             if reported == sector
     ));
@@ -423,7 +479,7 @@ fn a_request_for_another_sector_is_rejected() -> Result<(), TestError> {
         StreamingCellIoAdapter::new(MockCellIo::new(2), ForeignSource(manifest(reported, 8, 4)?));
 
     assert!(matches!(
-        adapter.submit(requested),
+        adapter.submit(demand(requested)),
         Err(StreamingCellIoAdapterError::SectorMismatch {
             requested: asked,
             reported: answered,
@@ -439,7 +495,9 @@ fn a_failed_read_is_returned_by_its_token() -> Result<(), TestError> {
     let sector = SectorId::new(0, 6, 0, 0);
     let mut adapter = single(sector, 48, 16, 2)?;
     adapter.backend_mut().fail_request_for(sector.morton_hint());
-    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    let token = adapter
+        .submit(demand(sector))
+        .map_err(|_| TestError::Read)?;
 
     let mut outcome = None;
     for _ in 0..64 {
@@ -471,7 +529,9 @@ fn a_failed_read_is_returned_by_its_token() -> Result<(), TestError> {
 fn a_backend_error_is_latched_and_delivered() -> Result<(), TestError> {
     let sector = SectorId::new(0, 7, 0, 0);
     let mut adapter = single(sector, 96, 8, 3)?;
-    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    let token = adapter
+        .submit(demand(sector))
+        .map_err(|_| TestError::Read)?;
     adapter.backend_mut().fail_next_poll();
 
     assert!(matches!(
@@ -492,7 +552,9 @@ fn a_backend_error_is_latched_and_delivered() -> Result<(), TestError> {
 fn cancelling_an_in_flight_read_drains_its_terminal() -> Result<(), TestError> {
     let sector = SectorId::new(0, 8, 0, 0);
     let mut adapter = single(sector, 96, 8, 4)?;
-    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    let token = adapter
+        .submit(demand(sector))
+        .map_err(|_| TestError::Read)?;
     assert!(adapter.cancel(token));
 
     // The backend honours the cancellation, so its admission slot is free again
@@ -509,7 +571,9 @@ fn cancelling_an_in_flight_read_drains_its_terminal() -> Result<(), TestError> {
 fn a_cancelled_read_terminal_is_counted_as_an_orphan() -> Result<(), TestError> {
     let sector = SectorId::new(0, 9, 0, 0);
     let mut adapter = single(sector, 96, 8, 4)?;
-    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    let token = adapter
+        .submit(demand(sector))
+        .map_err(|_| TestError::Read)?;
     assert_eq!(adapter.stats().orphan_terminals, 0);
 
     // `cancel` retires the token first and cancels the request afterwards, so the
@@ -951,12 +1015,388 @@ fn the_tasks_shared_priority_facade_is_drivable() -> Result<(), TestError> {
     let mut adapter = StreamingCellIoAdapter::new(backend, table);
     assert!(adapter.backend().retains_priority());
 
-    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
-    let Some(payload) = drive(&mut adapter, token)? else {
+    let token = adapter
+        .submit(demand(sector))
+        .map_err(|_| TestError::Read)?;
+    let Some(completion) = drive(&mut adapter, token)? else {
         return Err(TestError::Read);
     };
+    let payload = adapter
+        .payload(completion.handle())
+        .map_err(|_| TestError::Read)?;
     assert_eq!(payload.sector, sector);
-    assert_eq!(payload.bytes.len() as u64, 8);
+    assert_eq!(payload.len() as u64, 8);
+    drop(payload);
+    assert!(adapter.release(completion.handle()));
     assert!(adapter.stats().is_balanced());
+    Ok(())
+}
+
+/// A ranged demand reaches the backend as an interval, and only its bytes are
+/// read.
+#[test]
+fn a_ranged_read_reaches_the_backend_and_reads_only_the_interval() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 11, 0, 0);
+    let mut adapter = single(sector, 96, 24, 2)?;
+    let range = ByteRange::new(8, Some(8));
+    let token = adapter
+        .submit(StreamingCellRequest::new(sector).with_range(range))
+        .map_err(|_| TestError::Read)?;
+    let Some(completion) = drive(&mut adapter, token)? else {
+        return Err(TestError::Read);
+    };
+
+    // The interval travelled unchanged: the backend received a windowed request.
+    let started = adapter.backend().started_requests();
+    let Some(request) = started.first().copied() else {
+        return Err(TestError::Read);
+    };
+    assert_eq!(request.byte_range(), 8..16);
+    assert_eq!(request.requested_len(), 8);
+    // Only the interval was read: the backend counted what it produced.
+    assert_eq!(adapter.backend().bytes_read(), 8);
+
+    let handle = completion.handle();
+    let payload = adapter.payload(handle).map_err(|_| TestError::Read)?;
+    assert_eq!(payload.len() as u64, 8);
+    assert_eq!(payload.sector, sector);
+    drop(payload);
+
+    let stats = adapter.stats();
+    assert_eq!(stats.range_reads, 1);
+    assert_eq!(stats.range_fallbacks, 0);
+    assert!(adapter.release(handle));
+    assert!(adapter.stats().is_balanced());
+    Ok(())
+}
+
+/// A backend that ignores the interval is reported, not silently accepted.
+#[test]
+fn a_backend_that_ignores_the_interval_is_reported() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 12, 0, 0);
+    let mut adapter = single(sector, 96, 24, 2)?;
+    adapter.backend_mut().ignore_ranges();
+    let token = adapter
+        .submit(StreamingCellRequest::new(sector).with_range(ByteRange::new(4, Some(4))))
+        .map_err(|_| TestError::Read)?;
+
+    let mut outcome = None;
+    for _ in 0..64 {
+        if let Some(observed) = adapter.poll(token) {
+            outcome = Some(observed);
+            break;
+        }
+    }
+    let Some(outcome) = outcome else {
+        return Err(TestError::Read);
+    };
+    // Widening a 4-byte interval into a 24-byte payload is a contract violation:
+    // the driver must see a failure it can defer, not a plausible payload.
+    assert!(matches!(
+        outcome,
+        Err(StreamingCellIoAdapterError::BackendIgnoredRange {
+            expected: 4,
+            actual: 24,
+            ..
+        })
+    ));
+    let stats = adapter.stats();
+    assert_eq!(stats.failed, 1);
+    // The widened payload was dropped instead of being stored.
+    assert_eq!(stats.retained, 0);
+    assert!(stats.is_balanced());
+    Ok(())
+}
+
+/// An interval that leaves the cell fails before the backend is touched.
+#[test]
+fn a_range_outside_the_cell_is_rejected_before_submission() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 13, 0, 0);
+    let mut adapter = single(sector, 96, 24, 2)?;
+
+    assert!(matches!(
+        adapter.submit(StreamingCellRequest::new(sector).with_range(ByteRange::new(20, Some(8)))),
+        Err(StreamingCellIoAdapterError::RangeOutOfBounds {
+            sector: reported,
+            offset: 20,
+            len: 8,
+            io_bytes: 24,
+        }) if reported == sector
+    ));
+    assert!(adapter.backend().started_requests().is_empty());
+    let stats = adapter.stats();
+    assert_eq!(stats.submitted, 0);
+    assert_eq!(stats.range_reads, 0);
+    Ok(())
+}
+
+/// The lane of one tick becomes the backend priority of that submission.
+#[test]
+fn a_tick_lane_becomes_the_backend_priority() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 14, 0, 0);
+    let mut adapter = single(sector, 96, 8, 2)?;
+    let request = StreamingCellRequest::new(sector)
+        .with_lane(StreamingLane::Near)
+        .with_priority_score(5);
+    let token = adapter.submit(request).map_err(|_| TestError::Read)?;
+
+    let started = adapter.backend().started_requests();
+    let Some(submitted) = started.first().copied() else {
+        return Err(TestError::Read);
+    };
+    let expected = StreamingPriorityMap::DEFAULT.score_for(StreamingLane::Near, 5);
+    assert_eq!(expected, 37);
+    assert_eq!(submitted.priority(), expected);
+
+    // Under the default thresholds the three bands are the three backend lanes.
+    let thresholds = LaneThresholds::default();
+    assert_eq!(thresholds.lane_of(expected), IoLane::Urgent);
+    let saturated = u64::MAX;
+    for (lane, backend_lane) in [
+        (StreamingLane::Critical, IoLane::Critical),
+        (StreamingLane::Near, IoLane::Urgent),
+        (StreamingLane::Speculative, IoLane::Normal),
+    ] {
+        let score = StreamingPriorityMap::DEFAULT.score_for(lane, saturated);
+        assert_eq!(thresholds.lane_of(score), backend_lane);
+    }
+    // The highest score the demand rules can produce is `3 * (deadline + 1) +
+    // deadline` = 19, which is still below the lowest default threshold: passing
+    // the raw tick score through would have collapsed every lane into the lowest
+    // backend lane, which is why the map exists.
+    assert_eq!(thresholds.lane_of(19), IoLane::Normal);
+
+    assert!(adapter.cancel(token));
+    assert!(adapter.stats().is_balanced());
+    Ok(())
+}
+
+/// Bytes of one container cell body of the mapped fixtures.
+#[cfg(feature = "asset_container_mmap")]
+const MAPPED_BODY: usize = 4 * 1024;
+
+/// Body of one container cell, distinct per seed.
+#[cfg(feature = "asset_container_mmap")]
+fn mapped_body(seed: u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(MAPPED_BODY);
+    let mut state = 0x0100_0000u32 | u32::from(seed);
+    for _ in 0..MAPPED_BODY {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        bytes.push((state >> 16) as u8);
+    }
+    bytes
+}
+
+/// Manifest of one container-backed fixture cell.
+#[cfg(feature = "asset_container_mmap")]
+fn mapped_manifest(
+    scene_key: u128,
+    sector: SectorId,
+    io_bytes: u64,
+) -> Result<CellManifest, TestError> {
+    let Some(bounds) = AabbI64::new(GlobalPos::new(0, 0, 0), GlobalPos::new(1, 1, 1)) else {
+        return Err(TestError::Bounds);
+    };
+    Ok(CellManifest {
+        sector,
+        bounds,
+        scene_key,
+        content_version: 9,
+        derived_hash: 11,
+        io_bytes,
+        data_layers: DataLayerMask::EMPTY,
+    })
+}
+
+/// Removes the temporary container file of a fixture on drop.
+#[cfg(feature = "asset_container_mmap")]
+struct TempContainer {
+    path: std::path::PathBuf,
+}
+
+#[cfg(feature = "asset_container_mmap")]
+impl TempContainer {
+    /// Writes `bytes` to a fresh temporary file.
+    fn write(bytes: &[u8]) -> Result<Self, TestError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let path = std::env::temp_dir().join(format!(
+            "prism-streaming-mapped-{}-{}.prism",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, bytes).map_err(|_| TestError::Read)?;
+        Ok(Self { path })
+    }
+
+    /// Returns the path of the temporary file.
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(feature = "asset_container_mmap")]
+impl Drop for TempContainer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Builds a raw (uncompressed) container holding `cells` and mounts it.
+///
+/// A raw entry is delivered as a window into the mapping, which is the path this
+/// fixture exists for.
+#[cfg(feature = "asset_container_mmap")]
+fn mapped_container(
+    cells: &[(CellManifest, &[u8])],
+) -> Result<(crate::AssetContainerCellProvider, TempContainer), TestError> {
+    use prism_asset_container::{
+        ChunkInput, ChunkPlanner, ChunkPolicy, Codec, ContainerReader, ContainerWriter, OverlaySet,
+    };
+
+    let mut entries: Vec<(StableGuid, Vec<u8>)> = Vec::with_capacity(cells.len());
+    let mut inputs: Vec<ChunkInput> = Vec::with_capacity(cells.len());
+    for (index, (manifest, body)) in cells.iter().enumerate() {
+        let mut stream = crate::ManifestHeader::from_manifest(*manifest).encode();
+        stream.extend_from_slice(body);
+        let guid = StableGuid::from_u128(manifest.scene_key);
+        inputs.push(ChunkInput {
+            guid,
+            size: stream.len() as u64,
+            alignment: 1,
+            dependencies: Vec::new(),
+            priority: u32::try_from(index).map_err(|_| TestError::Read)?,
+        });
+        entries.push((guid, stream));
+    }
+    let total = entries
+        .iter()
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum::<u64>()
+        .max(1);
+    let policy = ChunkPolicy {
+        max_chunk_size: total.next_multiple_of(64),
+        chunk_alignment: 64,
+        max_chunks: 2,
+    };
+    let plan = ChunkPlanner::new(policy)
+        .plan(inputs)
+        .map_err(|_| TestError::Read)?;
+    let mut writer = ContainerWriter::new();
+    for (guid, bytes) in entries {
+        writer.add(guid, bytes).map_err(|_| TestError::Read)?;
+    }
+    let file_bytes = writer
+        .finish_with_chunk_compression(&plan, policy.chunk_alignment, Codec::Raw)
+        .map_err(|_| TestError::Read)?;
+    let file = TempContainer::write(&file_bytes)?;
+    let reader = ContainerReader::from_mmap_file(file.path()).map_err(|_| TestError::Read)?;
+    let mut overlays = OverlaySet::new();
+    overlays.mount("world", 7, reader);
+    let runtime = overlays.runtime_manifest().map_err(|_| TestError::Read)?;
+    Ok((
+        crate::AssetContainerCellProvider::new(runtime, overlays),
+        file,
+    ))
+}
+
+/// Page size of the mapping geometry assertions.
+#[cfg(feature = "asset_container_mmap")]
+const MAPPING_ALIGNMENT: usize = 4096;
+
+/// The streaming payload of a mapped cell borrows the mapping instead of a copy.
+///
+/// The container provider delivers a raw entry as `CellPayload::Mapped { source,
+/// range }`, and the streaming adapter stores it unchanged, so the borrowed
+/// bytes of two different cells have to be windows of *one* mapping. The
+/// geometry is what proves it: both slices are anchored at the same page-aligned
+/// base once their own window offset is subtracted, and they differ by exactly
+/// their in-container distance. A reassembled copy would produce two unrelated
+/// heap addresses.
+#[cfg(feature = "asset_container_mmap")]
+#[test]
+fn a_mapped_cell_payload_is_borrowed_from_the_mapping() -> Result<(), TestError> {
+    let first_body = mapped_body(0x5A);
+    let second_body = mapped_body(0x6B);
+    let first_manifest = mapped_manifest(
+        0xA11C_E201,
+        SectorId::new(0, 20, 0, 0),
+        (crate::CELL_HEADER_SIZE + first_body.len()) as u64,
+    )?;
+    let second_manifest = mapped_manifest(
+        0xA11C_E202,
+        SectorId::new(0, 21, 0, 0),
+        (crate::CELL_HEADER_SIZE + second_body.len()) as u64,
+    )?;
+    let (provider, file) = mapped_container(&[
+        (first_manifest, first_body.as_slice()),
+        (second_manifest, second_body.as_slice()),
+    ])?;
+    let mut table = CellRequestTable::new();
+    table.insert(CellReadRequest::new(first_manifest, 0));
+    table.insert(CellReadRequest::new(second_manifest, 0));
+    let mut io = crate::AssetContainerStreamingIo::new(provider, table);
+
+    let mut anchors = Vec::new();
+    for (manifest, expected_body) in [
+        (first_manifest, first_body.as_slice()),
+        (second_manifest, second_body.as_slice()),
+    ] {
+        let token = io
+            .submit(StreamingCellRequest::new(manifest.sector))
+            .map_err(|_| TestError::Read)?;
+        let Some(completion) = io.poll(token) else {
+            return Err(TestError::Read);
+        };
+        let completion = completion.map_err(|_| TestError::Read)?;
+        let handle = completion.handle();
+        assert_eq!(completion.sector, manifest.sector);
+
+        // The retained payload is a window into a validated mapping.
+        let Some(retained) = io.retained_payload(handle) else {
+            return Err(TestError::Read);
+        };
+        assert!(retained.is_mapped());
+        let crate::CellPayload::Mapped { range, .. } = retained else {
+            return Err(TestError::Read);
+        };
+        let window = range.clone();
+        let whole_len = retained.len();
+        // A raw entry is one uncompressed window, so the retained payload covers
+        // the complete cell stream.
+        assert_eq!(window.len(), whole_len);
+
+        let payload = io.payload(handle).map_err(|_| TestError::Read)?;
+        // The tick driver reads the mapping itself: the borrowed slice starts
+        // exactly at the window, and the window inside the mapping is the whole
+        // cell stream.
+        let pointer = payload.as_bytes().as_ptr() as usize;
+        let mut expected = crate::ManifestHeader::from_manifest(manifest).encode();
+        expected.extend_from_slice(expected_body);
+        assert_eq!(payload.as_bytes(), expected.as_slice());
+        assert_eq!(payload.len() as u64, manifest.io_bytes);
+        assert_eq!(payload.sector, manifest.sector);
+        anchors.push(pointer.checked_sub(window.start).ok_or(TestError::Read)?);
+        drop(payload);
+
+        assert_eq!(io.stats().retained, 1);
+        assert!(io.release(handle));
+        assert!(io.stats().retained == 0);
+    }
+
+    // One shared, page-aligned mapping anchors both windows.
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(anchors.first().copied(), anchors.last().copied());
+    let Some(anchor) = anchors.first().copied() else {
+        return Err(TestError::Read);
+    };
+    assert_eq!(anchor % MAPPING_ALIGNMENT, 0);
+    let stats = io.stats();
+    assert_eq!(stats.submitted, 2);
+    assert_eq!(stats.delivered, 2);
+    assert_eq!(stats.payloads_released, 2);
+    assert!(stats.is_balanced());
+    drop(file);
     Ok(())
 }

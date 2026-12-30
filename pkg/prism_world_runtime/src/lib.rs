@@ -215,10 +215,13 @@ pub use reactor_cell_io::ReactorCellIo;
 pub use residency_proxy_host::{ResidencyProxySceneHost, ResidencyProxySceneHostError};
 #[cfg(feature = "std")]
 pub use scheduled_io::ScheduledCellIo;
+#[cfg(all(feature = "asset_container", feature = "streaming_tick"))]
+pub use streaming_io_adapter::{AssetContainerStreamingError, AssetContainerStreamingIo};
 #[cfg(feature = "streaming_tick")]
 pub use streaming_io_adapter::{
-    CellRequestSource, CellRequestTable, MissingCellRequest, StreamingCellIoAdapter,
-    StreamingCellIoAdapterError, StreamingCellIoStats, MAX_TERMINALS_PER_POLL,
+    CellRequestSource, CellRequestTable, MissingCellRequest, RangePolicy, StreamingCellIoAdapter,
+    StreamingCellIoAdapterError, StreamingCellIoStats, StreamingPriorityMap,
+    MAX_TERMINALS_PER_POLL,
 };
 #[cfg(feature = "tasks")]
 pub use task_cell_io::TaskCellIo;
@@ -236,6 +239,7 @@ pub struct CellReadRequest {
     manifest: CellManifest,
     priority: u32,
     byte_offset: u64,
+    byte_len: Option<u64>,
     expected_checksum: Option<u64>,
 }
 
@@ -246,6 +250,7 @@ impl CellReadRequest {
             manifest,
             priority,
             byte_offset: 0,
+            byte_len: None,
             expected_checksum: None,
         }
     }
@@ -282,11 +287,52 @@ impl CellReadRequest {
         self
     }
 
+    /// Narrows the read to `len` bytes starting at [`Self::byte_offset`].
+    ///
+    /// A request without an explicit length reads the whole
+    /// [`CellManifest::io_bytes`] window, which is what preemption needs when it
+    /// restarts a cell: only the interval that is still missing has to travel
+    /// again. Providers that cannot serve a partial window must reject the
+    /// request instead of silently returning the whole cell.
+    #[must_use]
+    pub const fn with_byte_len(mut self, len: u64) -> Self {
+        self.byte_len = Some(len);
+        self
+    }
+
+    /// Returns the explicit read length, `None` for the whole cell stream.
+    #[must_use]
+    pub const fn byte_len(self) -> Option<u64> {
+        self.byte_len
+    }
+
+    /// Returns the length this request asks the provider for.
+    #[must_use]
+    pub const fn requested_len(self) -> u64 {
+        match self.byte_len {
+            Some(len) => len,
+            None => self.manifest.io_bytes,
+        }
+    }
+
+    /// Replaces the stream priority, which is what a per-tick lane maps onto.
+    #[must_use]
+    pub const fn with_priority(mut self, priority: u32) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Returns the byte range this request covers.
+    #[must_use]
+    pub const fn byte_range(self) -> core::ops::Range<u64> {
+        self.byte_offset..self.byte_offset.saturating_add(self.requested_len())
+    }
+
     /// Returns the corresponding engine-neutral world IO request.
     #[must_use]
     pub fn io_request(self) -> ReadRequest {
         let request =
-            ReadRequest::new(self.byte_offset, self.manifest.io_bytes).with_priority(self.priority);
+            ReadRequest::new(self.byte_offset, self.requested_len()).with_priority(self.priority);
         match self.expected_checksum {
             Some(checksum) => request.with_expected_checksum(checksum),
             None => request,

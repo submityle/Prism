@@ -53,7 +53,8 @@ pub use scene_transaction::{
 };
 #[cfg(feature = "scene_host")]
 pub use streaming_tick::{
-    NoopPhysicsHook, ObserverPose, StreamingCellIo, StreamingCellPayload, StreamingDemandRules,
+    ByteRange, NoopPhysicsHook, ObserverPose, StreamingCellCompletion, StreamingCellHandle,
+    StreamingCellIo, StreamingCellPayload, StreamingCellRequest, StreamingDemandRules,
     StreamingLane, StreamingPhysicsHook, StreamingSectorDeferral, StreamingSectorDemand,
     StreamingSectorState, StreamingTickBudget, StreamingTickConfig, StreamingTickDriver,
     StreamingTickFailure, StreamingTickPhase, StreamingTickReport, StreamingTickResult,
