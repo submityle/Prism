@@ -65,6 +65,7 @@ pub use contact_cache::{
     SdfRollingConfig, SdfSleepConfig, SdfSleepReport, SdfSolveOrder, SdfTerrainCacheError,
     SdfTerrainGenerateReport, SDF_ANCHOR_BYTES_PER_CONTACT, SDF_ANCHOR_MAX_REANCHOR_THRESHOLD_M,
     SDF_ANCHOR_MIN_REANCHOR_THRESHOLD_M, SDF_CONTACT_CACHE_DEFAULT_MEMORY_BYTES,
+    SDF_MANIFOLD_MAX_CORRECTIONS,
 };
 mod terrain_contact;
 pub use terrain_contact::{

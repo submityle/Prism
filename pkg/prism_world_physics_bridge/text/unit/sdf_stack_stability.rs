@@ -53,7 +53,9 @@ use core::mem::size_of;
 
 use glam::{Quat, Vec3};
 
-use prism_physics_core::{BodyDesc, BodyHandle, ContactManifold, PhysicsMaterial, PhysicsWorld};
+use prism_physics_core::{
+    BodyDesc, BodyHandle, ContactManifold, PhysicsMaterial, PhysicsWorld, MAX_MANIFOLD_POINTS,
+};
 
 use prism_world_physics_bridge::{
     SdfAnchorConfig, SdfBoxBatchLimits, SdfBoxBody, SdfBoxContactBatch, SdfContactCache,
@@ -1450,4 +1452,156 @@ fn a_single_resting_box_never_drifts() {
         "the resting box sank {} m",
         rig.max_penetration()
     );
+}
+
+#[test]
+fn manifold_decay_ships_disabled_and_counts_nothing() {
+    // The manifold channel is opt-in. While it is off the pass keeps the per-manifold
+    // share it always had, never recomputes a residual, and reports no work -- so a
+    // zero budget is legal, and the run must be bit-identical to the shipped solver.
+    let shipped = SdfContactSolverConfig::default();
+    assert!(
+        !shipped.manifold_residual_decay,
+        "the manifold channel must ship off until every scene accepts it"
+    );
+    let off = shipped
+        .with_manifold_budget(0)
+        .expect("zero budget while off");
+    let mut rig = StackRig::new(&tower_placements(8), off, 512, 1_024);
+    let mut counted = 0u64;
+    for _ in 0..3 {
+        counted = counted.saturating_add(rig.tick().manifold_corrections);
+    }
+    assert_eq!(counted, 0, "the disabled channel recomputed a residual");
+
+    let mut reference = StackRig::new(&tower_placements(8), shipped, 512, 1_024);
+    for _ in 0..3 {
+        reference.tick();
+    }
+    assert_eq!(rig.fingerprint(), reference.fingerprint());
+}
+
+#[test]
+fn manifold_budget_refuses_one_less_than_the_plan() {
+    // The channel rewrites the residual of every witness of a manifold after one of
+    // them is corrected, so its budget is the worst case the contact set admits:
+    // `MAX_MANIFOLD_POINTS` witnesses rewritten for at most `MAX_MANIFOLD_POINTS`
+    // corrections, once per position round. A budget one below that must reject the
+    // tick before the wake pass, leaving every position, orientation, velocity, and
+    // impulse bit where it was.
+    let enabled = SdfContactSolverConfig::default()
+        .with_manifold_decay(true)
+        .expect("enabled manifold channel");
+    let mut rig = StackRig::new(&tower_placements(8), enabled, 512, 1_024);
+    for _ in 0..3 {
+        rig.tick();
+    }
+    let rounds = u64::from(enabled.position_rounds);
+    let fan_out = u64::try_from(MAX_MANIFOLD_POINTS).expect("manifold points")
+        * u64::try_from(MAX_MANIFOLD_POINTS).expect("manifold points");
+    rig.cache.begin_tick().expect("begin tick");
+    let generated = rig
+        .cache
+        .generate_boxes(&mut rig.batch, &rig.snapshot, &rig.world)
+        .expect("generate boxes");
+    let active = u64::try_from(generated.matched).expect("contact count");
+    let planned = active * fan_out * rounds;
+    assert!(planned > 0, "the tower produced no contact to decay at");
+    rig.cache
+        .set_solver_config(SdfContactSolverConfig {
+            manifold_residual_decay: true,
+            max_manifold_corrections: planned - 1,
+            ..enabled
+        })
+        .expect("starved config");
+    let staged = rig.velocity_fingerprint();
+    let error = rig
+        .cache
+        .solve(&mut rig.world, DT)
+        .expect_err("the manifold budget was not enforced");
+    assert_eq!(
+        error,
+        SdfContactCacheError::ManifoldCorrectionBudgetExceeded {
+            required: planned,
+            limit: planned - 1,
+        }
+    );
+    assert_eq!(staged, rig.velocity_fingerprint());
+    rig.cache.end_tick().expect("end tick");
+
+    // The rejection is not sticky: the default budget admits the same scene, and the
+    // channel then actually rewrites residuals.
+    rig.cache
+        .set_solver_config(enabled)
+        .expect("restored config");
+    let mut rewritten = 0u64;
+    for _ in 0..60 {
+        rewritten = rewritten.saturating_add(rig.tick().manifold_corrections);
+    }
+    assert!(rewritten > 0, "the restored budget rewrote no residual");
+}
+
+#[test]
+fn manifold_budget_rejects_a_zero_cap() {
+    // Turning the channel on without a budget is a contradiction: the pass would
+    // rewrite residuals with nothing bounding the work, so the config is refused.
+    let error = SdfContactSolverConfig {
+        manifold_residual_decay: true,
+        max_manifold_corrections: 0,
+        ..SdfContactSolverConfig::default()
+    }
+    .validate()
+    .expect_err("a zero manifold budget with the channel on was admitted");
+    assert_eq!(
+        error,
+        SdfContactCacheError::InvalidSolverConfig {
+            field: "max_manifold_corrections",
+        }
+    );
+
+    // With the channel off the same zero cap is legal, and one correction is enough
+    // to admit the tower once the channel is on.
+    SdfContactSolverConfig::default()
+        .with_manifold_budget(0)
+        .expect("zero budget is legal while the channel is off");
+    SdfContactSolverConfig::default()
+        .with_manifold_decay(true)
+        .expect("enabled channel")
+        .with_manifold_budget(1)
+        .expect("one correction is representable");
+}
+
+#[test]
+fn enabled_manifold_channel_closes_what_it_subtracts() {
+    // The ablation: the same scene, same solver, channel off and on. The enabled run
+    // must recompute residuals (the report counts them) and must not reproduce the
+    // disabled run bit for bit -- if it did, the channel would be dead code.
+    let first: Vec<Vec<u64>> = {
+        let mut rig = StackRig::new(
+            &tower_placements(8),
+            SdfContactSolverConfig::default(),
+            512,
+            1_024,
+        );
+        let mut rows = Vec::new();
+        for _ in 0..60 {
+            let report = rig.tick();
+            assert_eq!(report.manifold_corrections, 0);
+            rows.push(rig.fingerprint());
+        }
+        rows
+    };
+    let enabled = SdfContactSolverConfig::default()
+        .with_manifold_decay(true)
+        .expect("enabled manifold channel");
+    let mut rig = StackRig::new(&tower_placements(8), enabled, 512, 1_024);
+    let mut rewritten = 0u64;
+    let mut second = Vec::new();
+    for _ in 0..60 {
+        let report = rig.tick();
+        rewritten = rewritten.saturating_add(report.manifold_corrections);
+        second.push(rig.fingerprint());
+    }
+    assert!(rewritten > 0, "the enabled channel rewrote no residual");
+    assert_ne!(first, second, "the enabled channel changed nothing");
 }

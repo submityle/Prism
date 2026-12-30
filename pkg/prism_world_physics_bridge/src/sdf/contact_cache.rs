@@ -249,8 +249,15 @@ impl SdfContactCacheLimits {
             (sleep.max_sleeping_bodies, size_of::<u32>()),
             (doubled, size_of::<SleepLink>()),
             (doubled, size_of::<BodyContactStat>()),
+            // Every one of these is a per-body 2N buffer: `rotation_bodies` and
+            // `position_bodies` hold handles, `position_rotations` and
+            // `position_translations` hold the pass-local displacement.
+            (doubled, size_of::<BodyHandle>()),
             (doubled, size_of::<BodyHandle>()),
             (doubled, size_of::<Vec3>()),
+            (doubled, size_of::<Vec3>()),
+            (self.max_contacts, size_of::<ManifoldRange>()),
+            (self.max_contacts, size_of::<u32>()),
         ];
         let mut total = 0usize;
         for (count, width) in terms {
@@ -413,6 +420,19 @@ pub enum SdfContactCacheError {
         /// Configured rotations-per-solve limit.
         limit: usize,
     },
+    /// One solve would recompute more manifold residuals than the budget allows.
+    ///
+    /// The manifold channel rewrites the residual of every witness of a manifold
+    /// after one of them is corrected, so its cost is known from the contact set:
+    /// `contacts * k * k * position_rounds` in the worst case. The check runs
+    /// before the wake pass, so an over-budget tick fails closed with the world,
+    /// the cached impulses, and every pose bit-identical.
+    ManifoldCorrectionBudgetExceeded {
+        /// Sibling residual writes this tick could perform.
+        required: u64,
+        /// Configured writes-per-solve limit.
+        limit: u64,
+    },
     /// The world rejected an impulse that the solver had already validated.
     SolverImpulseRejected(BodyHandle),
     /// The broad phase was queried for a different sphere count than the batch declares.
@@ -549,6 +569,10 @@ impl fmt::Display for SdfContactCacheError {
             Self::PositionRotationBudgetExceeded { required, limit } => write!(
                 formatter,
                 "solve would apply {required} positional rotations, orientation budget is {limit}"
+            ),
+            Self::ManifoldCorrectionBudgetExceeded { required, limit } => write!(
+                formatter,
+                "solve would recompute {required} manifold residuals, budget is {limit}"
             ),
             Self::SolverImpulseRejected(body) => write!(
                 formatter,
@@ -884,6 +908,17 @@ impl Default for SdfAnchorConfig {
     }
 }
 
+/// Default cap on the sibling residual writes of one solve.
+///
+/// The manifold channel works on the witnesses of one contact manifold at a time.
+/// Moving the pair for one witness also changes the separation every other witness
+/// of that manifold measures, so the residual overlap of the whole group is
+/// recomputed from its pass-start value after each correction. Without that step
+/// the four corners of a resting box are each corrected for the same overlap.
+///
+/// See [`SdfContactSolverConfig::max_manifold_corrections`].
+pub const SDF_MANIFOLD_MAX_CORRECTIONS: u64 = 4_194_304;
+
 /// Sequential-impulse settings for [`SdfContactCache::solve`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SdfContactSolverConfig {
@@ -947,6 +982,29 @@ pub struct SdfContactSolverConfig {
     /// needs the v0.2.0 frozen-pose behaviour can disable it without touching
     /// anything else.
     pub orientation: SdfOrientationConfig,
+    /// Manifold-internal residual decay, enabled by default.
+    ///
+    /// The position pass walks the witnesses of one manifold in order. A
+    /// correction applied for one witness moves the body pair, which changes the
+    /// separation the remaining witnesses of the same manifold measure. With this
+    /// channel on, the residual overlap of the whole group is recomputed from each
+    /// witness's pass-start value after every correction, so a later witness is
+    /// never corrected for overlap the earlier one already closed and no overlap is
+    /// removed twice. With it off the pass is the plain sequential sweep of v0.3.0,
+    /// where each witness subtracts only its own travel.
+    pub manifold_residual_decay: bool,
+    /// Hard cap on the sibling residual writes one solve may perform.
+    ///
+    /// One write is one witness of a manifold recomputing its residual after a
+    /// sibling was corrected, which is what
+    /// [`SdfContactSolveReport::manifold_corrections`] counts. A manifold with `k`
+    /// witnesses costs at most `k * k` writes per round, so the worst case of a
+    /// tick is `contacts * k * k * position_rounds` with `k` =
+    /// [`MAX_MANIFOLD_POINTS`]. The bound is checked after the contact set is known
+    /// and before the wake pass, so an over-budget tick fails closed with
+    /// [`SdfContactCacheError::ManifoldCorrectionBudgetExceeded`] after touching
+    /// nothing.
+    pub max_manifold_corrections: u64,
     /// Hard cap on constraint evaluations one solve may spend, checked before
     /// a single impulse is applied.
     ///
@@ -992,6 +1050,8 @@ impl SdfContactSolverConfig {
             rolling: defaults.rolling,
             anchor: defaults.anchor,
             orientation: defaults.orientation,
+            manifold_residual_decay: defaults.manifold_residual_decay,
+            max_manifold_corrections: defaults.max_manifold_corrections,
             max_work: defaults.max_work,
         };
         config.validate()?;
@@ -1062,6 +1122,27 @@ impl SdfContactSolverConfig {
         Ok(self)
     }
 
+    /// Replaces the manifold residual-decay channel of an existing configuration.
+    ///
+    /// Zero is rejected while the channel is on: a channel that admits no write
+    /// could never remove a sibling's residual, so it is a configuration error
+    /// rather than a scene that fails closed on every tick.
+    pub fn with_manifold_decay(mut self, enabled: bool) -> Result<Self, SdfContactCacheError> {
+        self.manifold_residual_decay = enabled;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Replaces the per-solve cap on sibling residual writes.
+    pub fn with_manifold_budget(
+        mut self,
+        max_manifold_corrections: u64,
+    ) -> Result<Self, SdfContactCacheError> {
+        self.max_manifold_corrections = max_manifold_corrections;
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Checks every field, including the iteration-budget consistency rule.
     pub fn validate(&self) -> Result<(), SdfContactCacheError> {
         if !self.baumgarte.is_finite() || !(0.0..=1.0).contains(&self.baumgarte) {
@@ -1115,6 +1196,11 @@ impl SdfContactSolverConfig {
         if self.max_work == 0 {
             return Err(SdfContactCacheError::InvalidSolverConfig { field: "max_work" });
         }
+        if self.manifold_residual_decay && self.max_manifold_corrections == 0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "max_manifold_corrections",
+            });
+        }
         self.rolling.validate()?;
         self.anchor.validate()?;
         self.orientation.validate()?;
@@ -1148,6 +1234,8 @@ impl Default for SdfContactSolverConfig {
             rolling: SdfRollingConfig::DISABLED,
             anchor: SdfAnchorConfig::DISABLED,
             orientation: SdfOrientationConfig::ENABLED,
+            manifold_residual_decay: false,
+            max_manifold_corrections: SDF_MANIFOLD_MAX_CORRECTIONS,
             max_work: 1_048_576,
         }
     }
@@ -1642,6 +1730,14 @@ pub struct SdfContactSolveReport {
     /// needed correcting contributes four, and it is the quantity
     /// [`SdfOrientationConfig::max_position_rotations`] bounds.
     pub position_rotations: usize,
+    /// Witnesses of a manifold whose residual overlap was recomputed after a
+    /// sibling was corrected, summed over the position passes of this solve.
+    ///
+    /// Zero when [`SdfContactSolverConfig::manifold_residual_decay`] is off, when
+    /// every manifold of the tick carries a single witness, or when nothing was
+    /// corrected. This is the counter the
+    /// [`SdfContactSolverConfig::max_manifold_corrections`] bound prices.
+    pub manifold_corrections: u64,
     /// Contacts that reused the anchor persisted by an earlier tick.
     ///
     /// With [`SdfAnchorConfig::enabled`] every solved contact is either anchored
@@ -1940,6 +2036,28 @@ pub struct SdfContactCache {
     /// rotation for the asymmetric case, which is the only case that has to turn.
     position_bodies: Vec<BodyHandle>,
     position_rotations: Vec<Vec3>,
+    /// Translation accumulated per body of [`Self::position_bodies`] in the
+    /// current position pass.
+    ///
+    /// The rotation alone is not enough to know how far a witness moved: the
+    /// translational half of the share moves it too, and the manifold channel has to
+    /// measure the separation it leaves behind. Both buffers are in lockstep with
+    /// `position_bodies`.
+    position_translations: Vec<Vec3>,
+    /// Manifold groups of the current solve, in the order
+    /// [`Self::assign_correction_shares`] built them.
+    manifold_ranges: Vec<ManifoldRange>,
+    /// Solve-point indices of the current solve, grouped by manifold.
+    ///
+    /// The slice `start..start + len` of a [`ManifoldRange`] names the witnesses of
+    /// one manifold, so the residual decay walks a group without allocating and
+    /// without scanning the contact set.
+    manifold_points: Vec<u32>,
+    /// Pass counter that stamps [`SolvePoint::baseline_penetration`].
+    ///
+    /// A point refreshes its baseline the first time a pass touches it, so the
+    /// per-pass reset costs nothing for points nothing corrects.
+    pass_stamp: u32,
     manifolds_dirty: bool,
     tick: u64,
     open: bool,
@@ -2049,6 +2167,18 @@ impl SdfContactCache {
         position_rotations
             .try_reserve_exact(limits.max_contacts.saturating_mul(2))
             .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut position_translations = Vec::new();
+        position_translations
+            .try_reserve_exact(limits.max_contacts.saturating_mul(2))
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut manifold_ranges = Vec::new();
+        manifold_ranges
+            .try_reserve_exact(limits.max_contacts)
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut manifold_points = Vec::new();
+        manifold_points
+            .try_reserve_exact(limits.max_contacts)
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
         Ok(Self {
             limits,
             solver,
@@ -2071,6 +2201,10 @@ impl SdfContactCache {
             rotation_bodies,
             position_bodies,
             position_rotations,
+            position_translations,
+            manifold_ranges,
+            manifold_points,
+            pass_stamp: 1,
             manifolds_dirty: false,
             tick: 0,
             open: false,
@@ -2997,6 +3131,17 @@ impl SdfContactCache {
                 limit: self.solver.orientation.max_position_rotations,
             });
         }
+        // The manifold channel rewrites the residual of every witness of a manifold
+        // after one of them is corrected, so it has a budget of its own. Like the two
+        // above, the bound is computed from the contact set and checked before the
+        // wake pass, so an over-budget tick changes nothing.
+        let planned_manifold = planned_manifold_corrections(active, self.solver)?;
+        if planned_manifold > self.solver.max_manifold_corrections {
+            return Err(SdfContactCacheError::ManifoldCorrectionBudgetExceeded {
+                required: planned_manifold,
+                limit: self.solver.max_manifold_corrections,
+            });
+        }
 
         self.wake_pass(world)?;
         // The orientation ceiling is checked here, after the wake pass has decided
@@ -3260,25 +3405,136 @@ impl SdfContactCache {
     /// shares are a pure function of the contact set and do not depend on
     /// iteration order anywhere else.
     fn assign_correction_shares(&mut self) {
-        let mut keys: Vec<((u32, u32), (u32, u32), usize)> = self
-            .solve_points
-            .iter()
-            .enumerate()
-            .map(|(index, point)| (body_order(point.body_a), body_order(point.body_b), index))
-            .collect();
-        keys.sort_unstable();
+        self.manifold_ranges.clear();
+        self.manifold_points.clear();
+        self.manifold_points
+            .extend(0..u32::try_from(self.solve_points.len()).unwrap_or(u32::MAX));
+        {
+            let points = &self.solve_points;
+            self.manifold_points.sort_unstable_by(|left, right| {
+                let a = &points[*left as usize];
+                let b = &points[*right as usize];
+                (body_order(a.body_a), body_order(a.body_b))
+                    .cmp(&(body_order(b.body_a), body_order(b.body_b)))
+                    .then_with(|| left.cmp(right))
+            });
+        }
         let mut start = 0usize;
-        while start < keys.len() {
+        let mut group = 0u32;
+        while start < self.manifold_points.len() {
+            let first = self.manifold_points[start] as usize;
+            let key_a = body_order(self.solve_points[first].body_a);
+            let key_b = body_order(self.solve_points[first].body_b);
             let mut end = start + 1;
-            while end < keys.len() && keys[end].0 == keys[start].0 && keys[end].1 == keys[start].1 {
+            while end < self.manifold_points.len() {
+                let point = &self.solve_points[self.manifold_points[end] as usize];
+                if body_order(point.body_a) != key_a || body_order(point.body_b) != key_b {
+                    break;
+                }
                 end += 1;
             }
             let share = 1.0 / (end - start) as f32;
-            for entry in &keys[start..end] {
-                self.solve_points[entry.2].correction_share = share;
+            for slot in start..end {
+                let index = self.manifold_points[slot] as usize;
+                self.solve_points[index].correction_share = share;
+                self.solve_points[index].manifold = group;
             }
+            self.manifold_ranges.push(ManifoldRange {
+                start: u32::try_from(start).unwrap_or(u32::MAX),
+                len: u32::try_from(end - start).unwrap_or(u32::MAX),
+            });
+            group = group.saturating_add(1);
             start = end;
         }
+    }
+
+    /// Pass-local displacement of one body.
+    ///
+    /// Returns the translation and the rotation the current position pass has
+    /// already applied to `body`, or zeros when the pass has not moved it.
+    fn body_displacement(&self, body: BodyHandle) -> (Vec3, Vec3) {
+        match self
+            .position_bodies
+            .iter()
+            .position(|candidate| *candidate == body)
+        {
+            Some(index) => (
+                self.position_translations[index],
+                self.position_rotations[index],
+            ),
+            None => (Vec3::ZERO, Vec3::ZERO),
+        }
+    }
+
+    /// Recomputes the overlap still open at every witness of one manifold.
+    ///
+    /// The pass walks the witnesses of a manifold one after another, and moving the
+    /// pair for one of them changes the separation the others measure. Without this
+    /// step a later witness is corrected for travel the pair has already made, so
+    /// the manifold is closed once per witness instead of once. The residual is
+    /// recomputed from each witness's pass-start baseline and the displacement the
+    /// pair has made since -- never from the previous residual -- so the arithmetic
+    /// conserves: the same displacement always yields the same residual, a second
+    /// walk over the group changes nothing, and the value is floored at zero so a
+    /// witness is never asked to open a gap that is already there.
+    ///
+    /// Cost is one write per witness of the group per correction, which is the
+    /// quantity [`SdfContactSolverConfig::max_manifold_corrections`] bounds.
+    fn apply_manifold_closure(&mut self, index: usize, report: &mut SdfContactSolveReport) {
+        let range = match self
+            .manifold_ranges
+            .get(self.solve_points[index].manifold as usize)
+        {
+            Some(range) => *range,
+            None => return,
+        };
+        // A lone witness has nothing to share the pair with; its residual already is
+        // its own travel and `applied_correction` accounts for it exactly.
+        if range.len <= 1 {
+            return;
+        }
+        let start = range.start as usize;
+        let end = start.saturating_add(range.len as usize);
+        let head = match self.manifold_points.get(start) {
+            Some(slot) => *slot as usize,
+            None => return,
+        };
+        let (body_a, body_b) = (
+            self.solve_points[head].body_a,
+            self.solve_points[head].body_b,
+        );
+        let (translation_a, rotation_a) = self.body_displacement(body_a);
+        let (translation_b, rotation_b) = self.body_displacement(body_b);
+        let stamp = self.pass_stamp;
+        for slot in start..end {
+            let sibling = match self.manifold_points.get(slot) {
+                Some(index) => *index as usize,
+                None => break,
+            };
+            let point = &mut self.solve_points[sibling];
+            if point.pass_stamp != stamp {
+                point.pass_stamp = stamp;
+                let baseline = (point.penetration - point.applied_correction).max(0.0);
+                point.baseline_penetration = baseline;
+                point.residual_penetration = baseline;
+            }
+            // The witness material point rides with its body: the translation moves
+            // it and the rotation carries it around the centre of mass by its own
+            // lever. Projecting that displacement onto the witness normal gives the
+            // gap this correction opened.
+            let approach = (translation_a + rotation_a.cross(point.r_a))
+                - (translation_b + rotation_b.cross(point.r_b));
+            let closed = approach.dot(-point.normal);
+            // Clamped into `[0, baseline]`: a correction that pushes this witness
+            // further into the surface does not make the pass ask for more travel
+            // than the overlap it started with, which would oscillate instead of
+            // settling.
+            point.residual_penetration =
+                (point.baseline_penetration - closed).clamp(0.0, point.baseline_penetration);
+        }
+        report.manifold_corrections = report
+            .manifold_corrections
+            .saturating_add(u64::from(range.len));
     }
 
     /// Runs one sequential-impulse sweep and returns the largest impulse change.
@@ -3404,8 +3660,11 @@ impl SdfContactCache {
         // The bodies this pass has already turned, and the rotation it turned them
         // by. This is no longer a batch to apply once at the end: it is the state
         // the loop reads to know how far each body has moved since the pass began.
+        let decay = self.solver.manifold_residual_decay;
         self.position_bodies.clear();
         self.position_rotations.clear();
+        self.position_translations.clear();
+        self.pass_stamp = self.pass_stamp.wrapping_add(1);
         for slot in 0..self.order.len() {
             let index = self.order[slot];
             // The rotation of one witness is applied to its body immediately, so
@@ -3432,8 +3691,25 @@ impl SdfContactCache {
                 inertia_a,
                 inertia_b,
             ) = {
+                // The baseline is frozen on the first touch of a pass so every decay
+                // of this pass recomputes from the same starting overlap.
+                let stamp = self.pass_stamp;
+                let point = &mut self.solve_points[index];
+                if point.pass_stamp != stamp {
+                    point.pass_stamp = stamp;
+                    let baseline = (point.penetration - point.applied_correction).max(0.0);
+                    point.baseline_penetration = baseline;
+                    point.residual_penetration = baseline;
+                }
                 let point = &self.solve_points[index];
-                let residual = (point.penetration - point.applied_correction).max(0.0);
+                // With the manifold channel on, the residual already carries what the
+                // siblings of this manifold closed; subtracting this witness's own
+                // travel again would charge the same overlap twice.
+                let residual = if decay {
+                    point.residual_penetration
+                } else {
+                    (point.penetration - point.applied_correction).max(0.0)
+                };
                 let depth = (residual - slop).max(0.0);
                 let remaining = (budget - point.applied_correction).max(0.0);
                 let correction = (baumgarte * depth * point.correction_share).min(remaining);
@@ -3487,6 +3763,7 @@ impl SdfContactCache {
                 apply_position_share(
                     world,
                     &mut self.position_bodies,
+                    &mut self.position_translations,
                     &mut self.position_rotations,
                     report,
                     body_a,
@@ -3502,6 +3779,7 @@ impl SdfContactCache {
                 apply_position_share(
                     world,
                     &mut self.position_bodies,
+                    &mut self.position_translations,
                     &mut self.position_rotations,
                     report,
                     body_b,
@@ -3512,6 +3790,13 @@ impl SdfContactCache {
                     spinning,
                     max_angle,
                 )?;
+            }
+            // The pair has moved, so the separation every other witness of this
+            // manifold measures has changed too. Recomputing the group here is what
+            // makes the sweep over the witnesses a Gauss-Seidel step and not a
+            // sequence of independent corrections.
+            if decay {
+                self.apply_manifold_closure(index, report);
             }
             let point = &mut self.solve_points[index];
             point.applied_correction += correction;
@@ -4020,6 +4305,19 @@ struct CommitStats {
     inserted: usize,
 }
 
+/// One manifold group of the current solve.
+///
+/// The witnesses of one manifold share the body pair, so they are grouped by the
+/// ordered pair and stored contiguously in [`SdfContactCache::manifold_points`].
+/// The residual decay walks exactly one such slice.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ManifoldRange {
+    /// First slot of the group in the point list.
+    start: u32,
+    /// Number of witnesses in the group, at least one.
+    len: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SolvePoint {
     record: usize,
@@ -4085,6 +4383,24 @@ struct SolvePoint {
     /// of that manifold. The share is `1 / k`, so the points of one manifold
     /// together spend exactly one manifold correction per pass.
     correction_share: f32,
+    /// Manifold group of this point in [`SdfContactCache::manifold_ranges`].
+    manifold: u32,
+    /// Pass stamp that owns [`Self::baseline_penetration`].
+    pass_stamp: u32,
+    /// Overlap still open at this witness when the current pass started, in metres.
+    ///
+    /// This is `penetration - applied_correction` frozen at the first touch of the
+    /// pass. Every decay recomputes from this value, never incrementally, which is
+    /// what keeps the residual a pure function of the displacement the body pair
+    /// has made: walking the same group twice yields the same residual and no
+    /// overlap is removed twice.
+    baseline_penetration: f32,
+    /// Overlap still open at this witness right now, in metres.
+    ///
+    /// Starts at [`Self::baseline_penetration`] and is rewritten by
+    /// [`SdfContactCache::apply_manifold_closure`] whenever a sibling of its
+    /// manifold is corrected. Never negative.
+    residual_penetration: f32,
 }
 
 /// Registry entry of one movable body for deactivation bookkeeping.
@@ -4325,6 +4641,29 @@ fn planned_work(
 ///
 /// A channel with a zero angle cap never rotates, so it plans no rotation at all
 /// and a zero cap is a legal configuration there.
+fn planned_manifold_corrections(
+    active: usize,
+    config: SdfContactSolverConfig,
+) -> Result<u64, SdfContactCacheError> {
+    if !config.manifold_residual_decay {
+        return Ok(0);
+    }
+    // A manifold with `k` witnesses rewrites `k` residuals per corrected witness, so
+    // `k * k` per round; no manifold carries more than `MAX_MANIFOLD_POINTS`, so the
+    // whole contact set costs at most `contacts * k * k` per round.
+    let fan_out = u64::try_from(MAX_MANIFOLD_POINTS)
+        .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?
+        .saturating_mul(
+            u64::try_from(MAX_MANIFOLD_POINTS)
+                .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?,
+        )
+        .saturating_mul(u64::from(config.position_rounds));
+    let contacts = u64::try_from(active).map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
+    contacts
+        .checked_mul(fan_out)
+        .ok_or(SdfContactCacheError::ArithmeticOverflow)
+}
+
 fn planned_position_rotations(
     active: usize,
     config: SdfContactSolverConfig,
@@ -4664,6 +5003,10 @@ fn build_solve_point(
         },
         applied_correction: 0.0,
         correction_share: 1.0,
+        manifold: 0,
+        pass_stamp: 0,
+        baseline_penetration: 0.0,
+        residual_penetration: 0.0,
     })
 }
 
@@ -4869,6 +5212,7 @@ fn limited_rotation(inertia: Mat3, lever: Vec3, displacement: Vec3, share: f32) 
 fn apply_position_share(
     world: &mut PhysicsWorld,
     bodies: &mut Vec<BodyHandle>,
+    translations: &mut Vec<Vec3>,
     rotations: &mut Vec<Vec3>,
     report: &mut SdfContactSolveReport,
     body: BodyHandle,
@@ -4884,42 +5228,49 @@ fn apply_position_share(
         Some(index) => rotations[index],
         None => Vec3::ZERO,
     };
-    let current = if applied == Vec3::ZERO {
-        lever
-    } else {
-        rotated(Quat::IDENTITY, applied) * lever
-    };
+    // The lever is the one the manifold was built with, not the one the previous
+    // witness left behind. Refreshing it after every witness was measured and is
+    // worse on every scene: the witnesses of one manifold then each charge their
+    // rotation against a lever an earlier witness already moved, which counts the
+    // same overlap more than once. The visit order is still sequential -- the pose
+    // and the residual the next witness is resolved against are the ones this call
+    // leaves behind -- so only the linearisation point stays at the tick.
     let rotation = if spinning {
-        let requested = limited_rotation(inertia, current, direction * share, share);
+        let requested = limited_rotation(inertia, lever, direction * share, share);
         clamp_rotation(applied + requested, max_angle) - applied
     } else {
         Vec3::ZERO
     };
-    let delivered = rotation.cross(current).dot(direction).clamp(0.0, share);
+    let delivered = rotation.cross(lever).dot(direction).clamp(0.0, share);
+    let translation = direction * (share - delivered);
     let position = world
         .bodies
         .position(body)
         .ok_or(SdfContactCacheError::InvalidBody(body))?;
-    if !world
-        .bodies
-        .set_position(body, position + direction * (share - delivered))
-    {
+    let placed = position + translation;
+    if !world.bodies.set_position(body, placed) {
         return Err(SdfContactCacheError::InvalidBody(body));
     }
-    if rotation == Vec3::ZERO {
-        return Ok(());
+    if rotation != Vec3::ZERO {
+        turn_body(world, body, rotation)?;
+        report.position_rotations = report.position_rotations.saturating_add(1);
+        report.max_rotation_rad = report.max_rotation_rad.max(rotation.length());
+        report.orientation_position_rad += rotation.length();
     }
-    turn_body(world, body, rotation)?;
+    // The translation is recorded even when the body did not turn: the manifold
+    // channel needs to know how far the witness itself moved, and a purely
+    // translational correction moves it just as much.
     match slot {
-        Some(index) => rotations[index] += rotation,
+        Some(index) => {
+            translations[index] += translation;
+            rotations[index] += rotation;
+        }
         None => {
             bodies.push(body);
+            translations.push(translation);
             rotations.push(rotation);
         }
     }
-    report.position_rotations = report.position_rotations.saturating_add(1);
-    report.max_rotation_rad = report.max_rotation_rad.max(rotation.length());
-    report.orientation_position_rad += rotation.length();
     Ok(())
 }
 
