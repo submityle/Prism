@@ -33,12 +33,19 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::format::{FormatError, FormatTag, FormatVersion};
 use crate::hash::checksum32;
+use crate::migration::{
+    ArchiveShape, ArchiveState, ArchiveVersions, CommittedArchive, MigrationBudget, MigrationError,
+    MigrationLimit, MigrationOutcome, MigrationPlan, MigrationRegistry,
+};
 use crate::scene::{
     RestoredSceneResidency, SceneGenerationExpectation, SceneResidencySnapshot, SceneSegmentBudget,
     SceneSegmentError, SceneTemplatePresence,
 };
-use crate::scene_codec::{decode_checkpoint_bundle, decode_scene_frame, encode_scene_frame};
+use crate::scene_codec::{
+    decode_checkpoint_bundle, decode_scene_frame_versioned, encode_scene_frame,
+};
 use crate::snapshot_delta::{SnapshotDelta, SnapshotDeltaError, DELTA_MAGIC};
 use crate::{
     encode_snapshot, CodecError, DeltaBudget, FileJournal, JournalError, JournalRecovery, Snapshot,
@@ -120,7 +127,9 @@ impl CheckpointRollback {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadedCheckpoint {
     snapshot: Snapshot,
+    snapshot_version: FormatVersion,
     scene: Option<SceneResidencySnapshot>,
+    scene_version: Option<FormatVersion>,
     generation: u64,
     rollback: Option<CheckpointRollback>,
 }
@@ -137,6 +146,26 @@ impl LoadedCheckpoint {
     /// without one; it is a valid legacy checkpoint, not a failure.
     pub const fn scene(&self) -> Option<&SceneResidencySnapshot> {
         self.scene.as_ref()
+    }
+
+    /// Returns the format version of the snapshot frame.
+    ///
+    /// A generation written before explicit format versions reports
+    /// [`FormatVersion::FIRST`]; a generation this build wrote reports the
+    /// current version. The value is the one the frame declared, so a caller can
+    /// decide whether the archive needs a migration without re-reading the file.
+    pub const fn snapshot_version(&self) -> FormatVersion {
+        self.snapshot_version
+    }
+
+    /// Returns the format version of the scene segment, when present.
+    pub const fn scene_version(&self) -> Option<FormatVersion> {
+        self.scene_version
+    }
+
+    /// Returns the versions of both halves of this generation.
+    pub const fn versions(&self) -> ArchiveVersions {
+        ArchiveVersions::new(self.snapshot_version, self.scene_version)
     }
 
     /// Returns the generation number this checkpoint was read from.
@@ -195,6 +224,14 @@ pub enum CheckpointError {
     Scene(SceneSegmentError),
     /// An incremental generation or its chain was rejected.
     Delta(SnapshotDeltaError),
+    /// A generation file declares a format version this build cannot read.
+    ///
+    /// This is never downgraded to a fallback: a checkpoint written by a newer
+    /// Prism build is refused outright instead of being replaced by an older
+    /// generation that happens to be readable.
+    Format(FormatError),
+    /// A format migration was refused or failed before anything was written.
+    Migration(MigrationError),
 }
 
 impl fmt::Display for CheckpointError {
@@ -222,6 +259,8 @@ impl fmt::Display for CheckpointError {
             Self::Replay(error) => write!(formatter, "checkpoint replay error: {error:?}"),
             Self::Scene(error) => write!(formatter, "checkpoint scene error: {error}"),
             Self::Delta(error) => write!(formatter, "checkpoint delta error: {error}"),
+            Self::Format(error) => write!(formatter, "checkpoint format error: {error}"),
+            Self::Migration(error) => write!(formatter, "checkpoint migration error: {error}"),
         }
     }
 }
@@ -269,6 +308,18 @@ impl From<SceneSegmentError> for CheckpointError {
 impl From<SnapshotDeltaError> for CheckpointError {
     fn from(error: SnapshotDeltaError) -> Self {
         Self::Delta(error)
+    }
+}
+
+impl From<FormatError> for CheckpointError {
+    fn from(error: FormatError) -> Self {
+        Self::Format(error)
+    }
+}
+
+impl From<MigrationError> for CheckpointError {
+    fn from(error: MigrationError) -> Self {
+        Self::Migration(error)
     }
 }
 
@@ -500,6 +551,13 @@ impl CheckpointStore {
         if links >= self.delta_budget.max_chain() {
             return Ok(None);
         }
+        // A base written by an older format version must not be extended with a
+        // delta: the delta would carry the old payload layout under the new
+        // marker and the migration path would then never run. Writing a full
+        // generation upgrades the chain instead.
+        if !reconstruction.versions().is_current() {
+            return Ok(None);
+        }
         let delta = SnapshotDelta::between(base_generation, reconstruction.snapshot(), snapshot)?;
         let mut bytes = delta.encode()?;
         if let Some(scene) = scene {
@@ -589,10 +647,13 @@ impl CheckpointStore {
         };
         match self.reconstruct(generation, None, u64::MAX)? {
             Ok(reconstruction) => {
+                let versions = reconstruction.versions();
                 let (snapshot, scene) = reconstruction.into_parts();
                 Ok(Some(LoadedCheckpoint {
                     snapshot,
+                    snapshot_version: versions.snapshot(),
                     scene,
+                    scene_version: versions.scene(),
                     generation,
                     rollback: None,
                 }))
@@ -666,10 +727,13 @@ impl CheckpointStore {
                         reason,
                         skipped_generations: skipped,
                     });
+                    let versions = reconstruction.versions();
                     let (snapshot, scene) = reconstruction.into_parts();
                     return Ok(Some(LoadedCheckpoint {
                         snapshot,
+                        snapshot_version: versions.snapshot(),
                         scene,
+                        scene_version: versions.scene(),
                         generation,
                         rollback,
                     }));
@@ -686,6 +750,152 @@ impl CheckpointStore {
             generation: start,
             reason: reason.unwrap_or(CheckpointFallback::MissingManifest),
         })
+    }
+
+    /// Plans a format migration without touching the disk.
+    ///
+    /// The plan names every adjacent step the committed generation needs, the
+    /// versions it starts and ends at, and the estimated usage. Nothing is
+    /// written and no generation is created, so a dry run can be used to report
+    /// what a real migration would do before it is allowed to run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Migration`] with
+    /// [`MigrationError::NoCheckpoint`] when nothing is committed, when the
+    /// chain has a gap, when the archive comes from a newer build, or when the
+    /// plan is over `budget`.
+    pub fn migrate_dry_run(
+        &self,
+        budget: MigrationBudget,
+    ) -> Result<MigrationPlan, CheckpointError> {
+        let registry = MigrationRegistry::with_standard_steps();
+        let prepared = self.prepare_migration(&registry, budget)?;
+        Ok(prepared.plan)
+    }
+
+    /// Migrates the committed checkpoint to the current format versions.
+    ///
+    /// The migrated archive is written as a new *complete* generation after the
+    /// previous one, together with a fresh manifest; the old generation and its
+    /// manifest are never rewritten in place. The previous generation and the
+    /// chain it needs stay on disk as the rollback fallback, so a torn new file
+    /// is repaired by recovery exactly like any other incomplete save.
+    ///
+    /// Every failure — an unreadable version, a missing step, a broken
+    /// invariant, or an exceeded budget — happens before the first write, so a
+    /// rejected migration leaves the directory byte-identical.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Migration`] or [`CheckpointError::Format`] for
+    /// a refused migration, and the usual I/O and encoding errors otherwise.
+    pub fn migrate(&self, budget: MigrationBudget) -> Result<MigrationOutcome, CheckpointError> {
+        let registry = MigrationRegistry::with_standard_steps();
+        self.migrate_with(&registry, budget)
+    }
+
+    /// Migrates the committed checkpoint with an explicit step registry.
+    ///
+    /// A caller-supplied registry is how a test injects a failing step: the
+    /// chain then aborts before the store writes anything.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::migrate`].
+    pub fn migrate_with(
+        &self,
+        registry: &MigrationRegistry,
+        budget: MigrationBudget,
+    ) -> Result<MigrationOutcome, CheckpointError> {
+        let prepared = self.prepare_migration(registry, budget)?;
+        if prepared.plan.is_empty() {
+            return Ok(MigrationOutcome::AlreadyCurrent {
+                versions: prepared.plan.targets(),
+            });
+        }
+        let staged = registry.execute(&prepared.state, &prepared.plan, prepared.shape, budget)?;
+        let versions = staged.versions();
+        let usage = staged.usage();
+        let (snapshot, scene) = staged.into_archive().into_parts();
+        let bytes = self.encode_generation(&snapshot, scene.as_ref())?;
+        let length = bytes.len() as u64;
+        if length > budget.max_bytes() {
+            return Err(CheckpointError::Migration(MigrationError::BudgetExceeded {
+                limit: MigrationLimit::Bytes,
+                used: length,
+                allowed: budget.max_bytes(),
+            }));
+        }
+        let generation = self.next_generation()?;
+        let mut keep = prepared.chain;
+        keep.push(generation);
+        keep.sort_unstable();
+        keep.dedup();
+        fs::create_dir_all(self.parent_directory())?;
+        self.prune_keep(&keep)?;
+        let manifest = CheckpointManifest {
+            generation,
+            sequence: snapshot.sequence(),
+            bytes_len: length,
+            bytes_crc32: checksum32(&bytes),
+        };
+        write_atomic(&self.generation_path(generation), &bytes)?;
+        write_atomic(&self.manifest_path(), &manifest.encode())?;
+        Ok(MigrationOutcome::Migrated(CommittedArchive::new(
+            generation,
+            snapshot.sequence(),
+            length,
+            versions,
+            usage,
+        )))
+    }
+
+    /// Loads the committed generation and plans its migration.
+    ///
+    /// Pure with respect to the filesystem: only reads happen here, so both the
+    /// dry run and the real migration reuse it and neither can write before the
+    /// plan is accepted.
+    fn prepare_migration(
+        &self,
+        registry: &MigrationRegistry,
+        budget: MigrationBudget,
+    ) -> Result<PreparedMigration, CheckpointError> {
+        let Some(loaded) = self.load()? else {
+            return Err(CheckpointError::Migration(MigrationError::NoCheckpoint));
+        };
+        let source = ArchiveVersions::new(loaded.snapshot_version(), loaded.scene_version());
+        let generation = loaded.generation();
+        let state = ArchiveState::new(loaded.snapshot().clone(), loaded.scene().cloned());
+        let chain = self.committed_chain(generation)?;
+        let shape = ArchiveShape::of(&state);
+        let targets = ArchiveVersions::new(
+            FormatTag::Snapshot.current(),
+            source.scene().map(|_| FormatTag::Scene.current()),
+        );
+        let plan = registry.plan_to(source, targets, shape, budget)?;
+        Ok(PreparedMigration {
+            state,
+            chain,
+            shape,
+            plan,
+        })
+    }
+
+    /// Returns the generations that back up `generation`, oldest first.
+    ///
+    /// The migration keeps this chain beside the new generation, so the
+    /// rollback fallback stays reconstructable exactly like it does for an
+    /// incremental save.
+    fn committed_chain(&self, generation: u64) -> Result<Vec<u64>, CheckpointError> {
+        let expected = match self.read_manifest()? {
+            ManifestRead::Valid(manifest) if manifest.generation == generation => Some(manifest),
+            _ => None,
+        };
+        match self.reconstruct(generation, expected, u64::MAX)? {
+            Ok(reconstruction) => Ok(reconstruction.chain().to_vec()),
+            Err(_) => Ok(vec![generation]),
+        }
     }
 
     /// Returns the generation number the next [`Self::save`] will use.
@@ -752,31 +962,40 @@ impl CheckpointStore {
     /// The marker decides the layout, so an older directory that holds only
     /// `PWP1` generations keeps decoding through the unchanged bundle path and
     /// an incremental generation is never guessed at from its length.
-    fn parse_generation(&self, bytes: &[u8]) -> Result<GenerationFrame, CheckpointFallback> {
+    ///
+    /// A format version this build cannot read is a [`GenerationParse::Fatal`]
+    /// error rather than a fallback: falling back would let an older, readable
+    /// generation mask the fact that a newer build already committed newer
+    /// data.
+    fn parse_generation(&self, bytes: &[u8]) -> Result<GenerationFrame, GenerationParse> {
         if bytes.starts_with(&DELTA_MAGIC) {
             let (delta, consumed) = SnapshotDelta::decode_prefix(bytes)
                 .map_err(|_| CheckpointFallback::DeltaCorrupt)?;
-            let scene = if consumed < bytes.len() {
-                match decode_scene_frame(&bytes[consumed..], self.scene_budget) {
-                    Ok(scene) => Some(scene),
-                    Err(_) => return Err(CheckpointFallback::InvalidSceneSegment),
+            let (scene, scene_version) = if consumed < bytes.len() {
+                match decode_scene_frame_versioned(&bytes[consumed..], self.scene_budget) {
+                    Ok((scene, version)) => (Some(scene), Some(version)),
+                    Err(error) => return Err(classify_scene_failure(error)),
                 }
             } else {
-                None
+                (None, None)
             };
-            return Ok(GenerationFrame::Delta { delta, scene });
+            return Ok(GenerationFrame::Delta {
+                delta,
+                scene,
+                scene_version,
+            });
         }
-        let (snapshot, scene) = match decode_checkpoint_bundle(bytes, self.scene_budget) {
-            Ok(bundle) => bundle.into_parts(),
-            Err(SceneSegmentError::Codec(_)) => {
-                return Err(CheckpointFallback::InvalidEncoding);
-            }
-            Err(SceneSegmentError::SequenceMismatch { .. }) => {
-                return Err(CheckpointFallback::SceneSequenceMismatch);
-            }
-            Err(_) => return Err(CheckpointFallback::InvalidSceneSegment),
+        let bundle = match decode_checkpoint_bundle(bytes, self.scene_budget) {
+            Ok(bundle) => bundle,
+            Err(error) => return Err(classify_scene_failure(error)),
         };
-        Ok(GenerationFrame::Full(LoadedGeneration { snapshot, scene }))
+        let versions = ArchiveVersions::new(bundle.snapshot_version(), bundle.scene_version());
+        let (snapshot, scene) = bundle.into_parts();
+        Ok(GenerationFrame::Full(LoadedGeneration {
+            snapshot,
+            scene,
+            versions,
+        }))
     }
 
     /// Reconstructs generation `generation` from disk, following its chain.
@@ -808,7 +1027,8 @@ impl CheckpointStore {
         }
         let frame = match self.parse_generation(&bytes) {
             Ok(frame) => frame,
-            Err(fallback) => return Ok(Err(fallback)),
+            Err(GenerationParse::Fallback(fallback)) => return Ok(Err(fallback)),
+            Err(GenerationParse::Fatal(error)) => return Err(error),
         };
         match frame {
             GenerationFrame::Full(loaded) => {
@@ -823,14 +1043,20 @@ impl CheckpointStore {
                 Ok(Ok(Reconstruction {
                     snapshot: loaded.snapshot,
                     scene: loaded.scene,
+                    versions: loaded.versions,
                     chain: vec![generation],
                 }))
             }
-            GenerationFrame::Delta { delta, scene } => Ok(self.reconstruct_delta(
+            GenerationFrame::Delta {
+                delta,
+                scene,
+                scene_version,
+            } => Ok(self.reconstruct_delta(
                 generation,
                 bytes.len() as u64,
                 delta,
                 scene,
+                scene_version,
                 sequence_limit,
             )?),
         }
@@ -848,6 +1074,7 @@ impl CheckpointStore {
         newest_len: u64,
         newest: SnapshotDelta,
         scene: Option<SceneResidencySnapshot>,
+        scene_version: Option<FormatVersion>,
         sequence_limit: u64,
     ) -> Result<Result<Reconstruction, CheckpointFallback>, CheckpointError> {
         let budget = self.delta_budget;
@@ -892,7 +1119,8 @@ impl CheckpointStore {
             }
             let base_frame = match self.parse_generation(&base_bytes) {
                 Ok(frame) => frame,
-                Err(fallback) => return Ok(Err(fallback)),
+                Err(GenerationParse::Fallback(fallback)) => return Ok(Err(fallback)),
+                Err(GenerationParse::Fatal(error)) => return Err(error),
             };
             match base_frame {
                 GenerationFrame::Full(loaded) => {
@@ -926,6 +1154,7 @@ impl CheckpointStore {
         let Some((base_generation, loaded)) = base else {
             return Ok(Err(CheckpointFallback::DeltaCorrupt));
         };
+        let base_versions = loaded.versions;
         let mut chain = vec![base_generation];
         let mut state = loaded.snapshot.state().clone();
         let mut sequence = loaded.snapshot.sequence();
@@ -954,6 +1183,7 @@ impl CheckpointStore {
         Ok(Ok(Reconstruction {
             snapshot,
             scene,
+            versions: ArchiveVersions::new(base_versions.snapshot(), scene_version),
             chain,
         }))
     }
@@ -1312,6 +1542,7 @@ impl CheckpointManifest {
 struct LoadedGeneration {
     snapshot: Snapshot,
     scene: Option<SceneResidencySnapshot>,
+    versions: ArchiveVersions,
 }
 
 /// Raw fields of one commit record, as read back by the integrity scanner.
@@ -1390,7 +1621,65 @@ enum GenerationFrame {
         delta: SnapshotDelta,
         /// The scene segment stored after the delta frame, when present.
         scene: Option<SceneResidencySnapshot>,
+        /// The format version of that scene segment, when present.
+        scene_version: Option<FormatVersion>,
     },
+}
+
+/// Why one generation file could not be parsed.
+///
+/// Damage that recovery may repair by falling back to an older generation is a
+/// [`Self::Fallback`]. A file this build cannot read at all is [`Self::Fatal`]:
+/// silently loading an older generation would hide that a newer build already
+/// committed newer data, so the load fails instead of downgrading.
+#[derive(Debug)]
+enum GenerationParse {
+    /// The file is damaged; recovery may try an older generation.
+    Fallback(CheckpointFallback),
+    /// The file declares a version this build cannot read.
+    Fatal(CheckpointError),
+}
+
+impl From<CheckpointFallback> for GenerationParse {
+    fn from(fallback: CheckpointFallback) -> Self {
+        Self::Fallback(fallback)
+    }
+}
+
+/// Classifies a bundle-decoding failure.
+///
+/// Only damage that an older generation may repair is a fallback. An
+/// unreadable format version — the snapshot's or the scene segment's — is fatal,
+/// because the archive is intact and merely newer than this build.
+fn classify_scene_failure(error: SceneSegmentError) -> GenerationParse {
+    match error {
+        SceneSegmentError::UnsupportedVersion(unsupported) => GenerationParse::Fatal(
+            CheckpointError::Format(FormatError::Unsupported(unsupported)),
+        ),
+        SceneSegmentError::Codec(CodecError::UnsupportedVersion(unsupported)) => {
+            GenerationParse::Fatal(CheckpointError::Format(FormatError::Unsupported(
+                unsupported,
+            )))
+        }
+        SceneSegmentError::Codec(_) => {
+            GenerationParse::Fallback(CheckpointFallback::InvalidEncoding)
+        }
+        SceneSegmentError::SequenceMismatch { .. } => {
+            GenerationParse::Fallback(CheckpointFallback::SceneSequenceMismatch)
+        }
+        _ => GenerationParse::Fallback(CheckpointFallback::InvalidSceneSegment),
+    }
+}
+
+/// A committed generation decoded and planned for migration.
+///
+/// Holds the in-memory state, the chain that backs it up, and the plan. Nothing
+/// in it has been written, which is why the dry run can return just the plan.
+struct PreparedMigration {
+    state: ArchiveState,
+    chain: Vec<u64>,
+    shape: ArchiveShape,
+    plan: MigrationPlan,
 }
 
 /// A generation reconstructed from disk together with the chain it came from.
@@ -1398,6 +1687,7 @@ enum GenerationFrame {
 struct Reconstruction {
     snapshot: Snapshot,
     scene: Option<SceneResidencySnapshot>,
+    versions: ArchiveVersions,
     chain: Vec<u64>,
 }
 
@@ -1415,6 +1705,11 @@ impl Reconstruction {
     /// Returns how many delta links the chain holds.
     fn delta_links(&self) -> u64 {
         self.chain.len().saturating_sub(1) as u64
+    }
+
+    /// Returns the format versions the reconstructed archive declared.
+    const fn versions(&self) -> ArchiveVersions {
+        self.versions
     }
 
     /// Splits the reconstruction into the snapshot and its scene segment.

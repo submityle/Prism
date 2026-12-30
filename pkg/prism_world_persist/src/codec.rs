@@ -4,10 +4,20 @@
 //! `PWP1 | kind:u8 | payload_len:u32le | payload | crc32:u32le`.
 //! The CRC covers only the payload. Integer fields inside payloads are
 //! little-endian, and collections are preceded by `u32` item counts.
+//!
+//! Snapshot frames are the one family that carries an explicit
+//! [`FormatVersion`]: since version 2 the header is
+//! `PWP1 | kind=5 | format_version:u16le | payload_len:u32le | payload | crc32`.
+//! A snapshot frame with the original `kind=4` header has no version field at
+//! all, so it is *defined* to be version 1 rather than guessed at. Both header
+//! shapes share the same payload body (`sequence | state`), and the frame
+//! marker stays `PWP1` so a generation is still recognised as a complete
+//! snapshot rather than a `PWDF` delta.
 
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 
+use crate::format::{FormatTag, FormatVersion, UnsupportedVersion};
 use crate::hash::checksum32;
 use crate::{ActorId, LogicalClock};
 use crate::{AppendOnlyLog, DeltaError, FieldOverride, OverrideDelta, OverrideValue};
@@ -17,7 +27,10 @@ const MAGIC: [u8; 4] = *b"PWP1";
 const KIND_DELTA: u8 = 1;
 const KIND_TRANSACTION: u8 = 2;
 const KIND_LOG: u8 = 3;
+/// Version 1 snapshot header: no format-version field at all.
 const KIND_SNAPSHOT: u8 = 4;
+/// Version 2 and later snapshot header: an explicit `u16` format version.
+const KIND_SNAPSHOT_VERSIONED: u8 = 5;
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: u32 = 1_000_000;
 
@@ -57,6 +70,8 @@ pub enum CodecError {
     InvalidLog(crate::LogError),
     /// A length could not be represented by the wire format.
     LengthOverflow,
+    /// The frame declares a format version this build cannot read.
+    UnsupportedVersion(UnsupportedVersion),
 }
 
 /// Encodes a canonical override delta.
@@ -115,36 +130,141 @@ pub fn decode_log(bytes: &[u8]) -> Result<AppendOnlyLog, CodecError> {
     Ok(log)
 }
 
-/// Encodes a materialized replay snapshot.
+/// A decoded snapshot frame together with the format version it declared.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotFrame {
+    snapshot: Snapshot,
+    version: FormatVersion,
+}
+
+impl SnapshotFrame {
+    /// Returns the decoded snapshot.
+    pub const fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Returns the format version the frame declared.
+    pub const fn version(&self) -> FormatVersion {
+        self.version
+    }
+}
+
+/// Encodes a materialized replay snapshot at the current format version.
+///
+/// The payload body is identical to version 1; version 2 only adds the
+/// explicit format version to the header.
 pub fn encode_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>, CodecError> {
     let mut payload = Vec::new();
     put_u64(&mut payload, snapshot.sequence());
     write_state(&mut payload, snapshot.state())?;
-    frame(KIND_SNAPSHOT, payload)
+    frame_versioned(
+        KIND_SNAPSHOT_VERSIONED,
+        FormatTag::Snapshot.current(),
+        payload,
+    )
 }
 
-/// Decodes a materialized replay snapshot.
+/// Decodes a materialized replay snapshot of any readable format version.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, CodecError> {
-    let payload = unframe(bytes, KIND_SNAPSHOT)?;
-    let mut reader = Reader::new(payload);
-    let sequence = reader.u64()?;
-    let state = read_state(&mut reader)?;
-    reader.finish()?;
-    Ok(Snapshot::new(sequence, state))
+    let (snapshot, _version, consumed) = decode_snapshot_prefix(bytes)?;
+    if consumed == bytes.len() {
+        Ok(snapshot)
+    } else {
+        Err(CodecError::TrailingBytes)
+    }
+}
+
+/// Decodes one complete snapshot frame and reports its format version.
+///
+/// # Errors
+///
+/// Returns [`CodecError::UnsupportedVersion`] when the frame declares a version
+/// this build cannot read, and [`CodecError::TrailingBytes`] when bytes follow
+/// the frame.
+pub fn decode_snapshot_frame(bytes: &[u8]) -> Result<SnapshotFrame, CodecError> {
+    let (snapshot, version, consumed) = decode_snapshot_prefix(bytes)?;
+    if consumed == bytes.len() {
+        Ok(SnapshotFrame { snapshot, version })
+    } else {
+        Err(CodecError::TrailingBytes)
+    }
 }
 
 /// Decodes one snapshot frame that may be followed by more bytes.
 ///
 /// A checkpoint generation stores the snapshot frame first and may append a
-/// scene segment after it, so the loader needs the frame length as well as the
-/// decoded snapshot. The returned offset is the first byte after the frame.
-pub(crate) fn decode_snapshot_prefix(bytes: &[u8]) -> Result<(Snapshot, usize), CodecError> {
-    let (payload, consumed) = unframe_prefix(bytes, KIND_SNAPSHOT)?;
+/// scene segment after it, so the loader needs the frame length and the
+/// declared format version as well as the decoded snapshot. The returned offset
+/// is the first byte after the frame.
+pub(crate) fn decode_snapshot_prefix(
+    bytes: &[u8],
+) -> Result<(Snapshot, FormatVersion, usize), CodecError> {
+    let (payload, version, consumed) = split_snapshot_frame(bytes)?;
     let mut reader = Reader::new(payload);
     let sequence = reader.u64()?;
     let state = read_state(&mut reader)?;
     reader.finish()?;
-    Ok((Snapshot::new(sequence, state), consumed))
+    Ok((Snapshot::new(sequence, state), version, consumed))
+}
+
+/// Splits one snapshot frame off the front of `bytes`.
+///
+/// The header shape selects the version: the unversioned `kind=4` header is
+/// version 1 by definition, and every `kind=5` header states its own version.
+/// The version is classified against the snapshot policy *before* the payload
+/// is decoded, so a newer artifact is refused instead of being misread.
+fn split_snapshot_frame(bytes: &[u8]) -> Result<(&[u8], FormatVersion, usize), CodecError> {
+    let mut reader = Reader::new(bytes);
+    if reader.take(4)? != MAGIC {
+        return Err(CodecError::InvalidMagic);
+    }
+    let kind = reader.u8()?;
+    let version = match kind {
+        KIND_SNAPSHOT => FormatVersion::FIRST,
+        KIND_SNAPSHOT_VERSIONED => {
+            let low = u16::from(reader.u8()?);
+            let high = u16::from(reader.u8()?);
+            FormatVersion::new(low | (high << 8))
+        }
+        other => return Err(CodecError::InvalidKind(other)),
+    };
+    if let Some(unsupported) = FormatTag::Snapshot.policy().rejection(version) {
+        return Err(CodecError::UnsupportedVersion(unsupported));
+    }
+    let length = reader.u32()?;
+    let length_usize = usize::try_from(length).map_err(|_| CodecError::LengthOverflow)?;
+    if length_usize > MAX_PAYLOAD {
+        return Err(CodecError::PayloadTooLarge(length));
+    }
+    let payload = reader.take(length_usize)?;
+    let expected = reader.u32()?;
+    let actual = checksum32(payload);
+    if actual != expected {
+        return Err(CodecError::ChecksumMismatch { expected, actual });
+    }
+    Ok((payload, version, reader.position()))
+}
+
+/// Wraps an encoded payload in the versioned snapshot header.
+fn frame_versioned(
+    kind: u8,
+    version: FormatVersion,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, CodecError> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(CodecError::LengthOverflow);
+    }
+    let length = u32::try_from(payload.len()).map_err(|_| CodecError::LengthOverflow)?;
+    let mut bytes = Vec::with_capacity(4 + 1 + 2 + 4 + payload.len() + 4);
+    bytes.extend_from_slice(&MAGIC);
+    bytes.push(kind);
+    let raw = version.raw();
+    bytes.push((raw & 0xff) as u8);
+    bytes.push((raw >> 8) as u8);
+    put_u32(&mut bytes, length);
+    bytes.extend_from_slice(&payload);
+    put_u32(&mut bytes, checksum32(&payload));
+    Ok(bytes)
 }
 
 fn frame(kind: u8, payload: Vec<u8>) -> Result<Vec<u8>, CodecError> {

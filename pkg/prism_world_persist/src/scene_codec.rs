@@ -1,9 +1,18 @@
-//! `PWS1` scene-segment frame codec.
+//! Scene-segment frame codec.
 //!
 //! A scene segment is one standalone frame in the same shape the snapshot
-//! frames use:
+//! frames use, and its format version is explicit:
 //!
-//! `PWS1 | version:u8 | payload_len:u32le | payload | crc32:u32le`
+//! * version 1 — `PWS1 | version:u8 | payload_len:u32le | payload | crc32:u32le`
+//! * version 2 — `PWS2 | format_version:u16le | payload_len:u32le | payload | crc32:u32le`
+//!
+//! Both layouts carry the same payload body. Version 2 exists so the scene
+//! family states its version in a `u16` like the snapshot family does, and so a
+//! reader can tell the two layouts apart from the marker alone instead of from
+//! the header length. A `PWS1` frame is read as version 1 only; any other
+//! version byte in that layout, and any version other than the current one in
+//! the `PWS2` layout, is refused with an explicit
+//! [`SceneSegmentError::UnsupportedVersion`] rather than guessed at.
 //!
 //! The segment is appended to the snapshot frame inside a single generation
 //! file, so an older generation that has no segment still decodes: the
@@ -15,6 +24,7 @@
 use alloc::vec::Vec;
 
 use crate::codec::{put_count, put_u128, put_u32, put_u64, read_delta, write_delta, Reader};
+use crate::format::{FormatTag, FormatVersion, UnsupportedVersion, VersionRange, VersionRejection};
 use crate::hash::checksum32;
 use crate::scene::{
     EntityBinding, InstanceVariant, LocalInstanceId, SceneResidencySnapshot, SceneSegmentBudget,
@@ -22,14 +32,14 @@ use crate::scene::{
 };
 use crate::{PersistentId, Snapshot};
 
-/// Four-byte marker that starts a scene segment.
-const SCENE_MAGIC: [u8; 4] = *b"PWS1";
+/// Four-byte marker that starts a version 1 scene segment.
+const SCENE_MAGIC_V1: [u8; 4] = *b"PWS1";
 
-/// Only version understood by this codec.
-const SCENE_VERSION: u8 = 1;
+/// Four-byte marker that starts a version 2 (and later) scene segment.
+const SCENE_MAGIC: [u8; 4] = *b"PWS2";
 
-/// Bytes of a scene frame before its payload: magic, version, and length.
-const SCENE_HEADER_LEN: usize = 4 + 1 + 4;
+/// Bytes of a scene frame before its payload: magic, `u16` version, and length.
+const SCENE_HEADER_LEN: usize = 4 + 2 + 4;
 
 /// Tag stored for "the tree has no persisted variant".
 const VARIANT_NONE: u8 = 0;
@@ -41,7 +51,9 @@ const VARIANT_PRESENT: u8 = 1;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckpointBundle {
     snapshot: Snapshot,
+    snapshot_version: FormatVersion,
     scene: Option<SceneResidencySnapshot>,
+    scene_version: Option<FormatVersion>,
 }
 
 impl CheckpointBundle {
@@ -50,9 +62,19 @@ impl CheckpointBundle {
         &self.snapshot
     }
 
+    /// Returns the format version the snapshot frame declared.
+    pub const fn snapshot_version(&self) -> FormatVersion {
+        self.snapshot_version
+    }
+
     /// Returns the scene segment, or `None` for a pre-scene generation.
     pub const fn scene(&self) -> Option<&SceneResidencySnapshot> {
         self.scene.as_ref()
+    }
+
+    /// Returns the format version the scene segment declared, when present.
+    pub const fn scene_version(&self) -> Option<FormatVersion> {
+        self.scene_version
     }
 
     /// Consumes the bundle and returns both halves.
@@ -131,20 +153,46 @@ pub fn encode_scene_frame(
 /// # Errors
 ///
 /// Returns the matching [`SceneSegmentError`] variant for any structural
-/// damage, budget violation, or invalid entry.
+/// damage, unreadable format version, budget violation, or invalid entry.
 pub fn decode_scene_frame(
     bytes: &[u8],
     budget: SceneSegmentBudget,
 ) -> Result<SceneResidencySnapshot, SceneSegmentError> {
+    decode_scene_frame_versioned(bytes, budget).map(|(scene, _version)| scene)
+}
+
+/// Decodes one complete scene segment frame and reports its format version.
+///
+/// # Errors
+///
+/// Returns [`SceneSegmentError::UnsupportedVersion`] when the frame declares a
+/// version this build cannot read, and the same variants
+/// [`decode_scene_frame`] reports otherwise.
+pub fn decode_scene_frame_versioned(
+    bytes: &[u8],
+    budget: SceneSegmentBudget,
+) -> Result<(SceneResidencySnapshot, FormatVersion), SceneSegmentError> {
     budget.check_frame_bytes(bytes.len() as u64)?;
     let mut reader = Reader::new(bytes);
-    if reader.take(4)? != SCENE_MAGIC {
+    let magic = reader.take(4)?;
+    let version = if magic == SCENE_MAGIC_V1 {
+        let found = FormatVersion::new(u16::from(reader.u8()?));
+        if found != FormatVersion::FIRST {
+            return Err(unsupported_scene_version(FormatVersion::FIRST, found));
+        }
+        FormatVersion::FIRST
+    } else if magic == SCENE_MAGIC {
+        let low = u16::from(reader.u8()?);
+        let high = u16::from(reader.u8()?);
+        let found = FormatVersion::new(low | (high << 8));
+        let layout = FormatTag::Scene.current();
+        if found != layout {
+            return Err(unsupported_scene_version(layout, found));
+        }
+        layout
+    } else {
         return Err(SceneSegmentError::InvalidMagic);
-    }
-    let version = reader.u8()?;
-    if version != SCENE_VERSION {
-        return Err(SceneSegmentError::UnsupportedVersion(version));
-    }
+    };
     let declared = u64::from(reader.u32()?);
     if declared > budget.max_bytes() {
         return Err(SceneSegmentError::PayloadTooLarge {
@@ -227,7 +275,29 @@ pub fn decode_scene_frame(
         )?);
     }
     reader.finish()?;
-    SceneResidencySnapshot::new(sequence, sectors, trees)
+    Ok((
+        SceneResidencySnapshot::new(sequence, sectors, trees)?,
+        version,
+    ))
+}
+
+/// Builds the rejection for a scene version that does not match its layout.
+///
+/// The marker selects the layout, so only that layout's own version is
+/// meaningful; a lower version is too old and a higher one comes from a newer
+/// build.
+fn unsupported_scene_version(layout: FormatVersion, found: FormatVersion) -> SceneSegmentError {
+    let reason = if found > layout {
+        VersionRejection::FromNewer
+    } else {
+        VersionRejection::TooOld
+    };
+    SceneSegmentError::UnsupportedVersion(UnsupportedVersion::new(
+        FormatTag::Scene,
+        found,
+        VersionRange::new(layout, layout),
+        reason,
+    ))
 }
 
 /// Splits a generation file into its snapshot frame and optional scene segment.
@@ -246,15 +316,17 @@ pub fn decode_checkpoint_bundle(
     bytes: &[u8],
     budget: SceneSegmentBudget,
 ) -> Result<CheckpointBundle, SceneSegmentError> {
-    let (snapshot, consumed) = crate::codec::decode_snapshot_prefix(bytes)?;
+    let (snapshot, snapshot_version, consumed) = crate::codec::decode_snapshot_prefix(bytes)?;
     let rest = &bytes[consumed..];
     if rest.is_empty() {
         return Ok(CheckpointBundle {
             snapshot,
+            snapshot_version,
             scene: None,
+            scene_version: None,
         });
     }
-    let scene = decode_scene_frame(rest, budget)?;
+    let (scene, scene_version) = decode_scene_frame_versioned(rest, budget)?;
     if scene.sequence() != snapshot.sequence() {
         return Err(SceneSegmentError::SequenceMismatch {
             scene: scene.sequence(),
@@ -263,16 +335,20 @@ pub fn decode_checkpoint_bundle(
     }
     Ok(CheckpointBundle {
         snapshot,
+        snapshot_version,
         scene: Some(scene),
+        scene_version: Some(scene_version),
     })
 }
 
-/// Wraps an encoded payload in the `PWS1` frame.
+/// Wraps an encoded payload in the current `PWS2` frame.
 fn build_frame(payload: Vec<u8>) -> Result<Vec<u8>, SceneSegmentError> {
     let length = u32::try_from(payload.len()).map_err(|_| SceneSegmentError::LengthOverflow)?;
     let mut bytes = Vec::with_capacity(SCENE_HEADER_LEN + payload.len() + 4);
     bytes.extend_from_slice(&SCENE_MAGIC);
-    bytes.push(SCENE_VERSION);
+    let raw = FormatTag::Scene.current().raw();
+    bytes.push((raw & 0xff) as u8);
+    bytes.push((raw >> 8) as u8);
     put_u32(&mut bytes, length);
     bytes.extend_from_slice(&payload);
     put_u32(&mut bytes, checksum32(&payload));

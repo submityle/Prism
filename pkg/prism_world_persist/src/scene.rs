@@ -19,6 +19,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::format::UnsupportedVersion;
 use crate::types::{OverrideDelta, OverrideValue, PersistentId};
 use crate::CodecError;
 
@@ -807,8 +808,12 @@ pub enum SceneSegmentError {
     UnexpectedEof,
     /// The four-byte scene-segment marker is wrong.
     InvalidMagic,
-    /// The scene-segment version is not supported.
-    UnsupportedVersion(u8),
+    /// The scene-segment format version is not one this build can read.
+    ///
+    /// The payload names the found version, the supported range, and whether
+    /// the segment is too old or comes from a newer build, so a segment that
+    /// was written by a newer Prism is refused instead of downgraded.
+    UnsupportedVersion(UnsupportedVersion),
     /// The declared payload is larger than the budget.
     PayloadTooLarge {
         /// Declared payload length.
@@ -910,12 +915,7 @@ impl fmt::Display for SceneSegmentError {
         match self {
             Self::UnexpectedEof => formatter.write_str("scene segment ended unexpectedly"),
             Self::InvalidMagic => formatter.write_str("scene segment marker is not PWS1"),
-            Self::UnsupportedVersion(version) => {
-                write!(
-                    formatter,
-                    "scene segment version {version} is not supported"
-                )
-            }
+            Self::UnsupportedVersion(unsupported) => fmt::Display::fmt(unsupported, formatter),
             Self::PayloadTooLarge { bytes, max } => {
                 write!(
                     formatter,

@@ -491,7 +491,11 @@ fn a_generation_without_a_scene_segment_opens_as_no_scene() -> TestResult {
     let bytes = fs::read(scratch.generation_path(1))?;
     check(
         !bytes.windows(4).any(|window| window == b"PWS1"),
-        "a snapshot-only generation still carries a scene segment",
+        "a snapshot-only generation still carries a legacy scene segment",
+    )?;
+    check(
+        !bytes.windows(4).any(|window| window == b"PWS2"),
+        "a snapshot-only generation still carries a current scene segment",
     )?;
     check(
         decode_checkpoint_bundle(&bytes, SceneSegmentBudget::DEFAULT)

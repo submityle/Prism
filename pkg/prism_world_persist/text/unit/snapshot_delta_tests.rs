@@ -304,8 +304,12 @@ fn write_amplification_after_six_generations() -> Result<(), Box<dyn Error>> {
 
     let delta_total: u64 = delta_sizes.iter().sum();
     let full_total: u64 = full_sizes.iter().sum();
-    assert_eq!(delta_total, 7_200);
-    assert_eq!(full_total, 29_430);
+    // Each snapshot frame carries the explicit format version (two bytes) from
+    // version 2 on, so the complete first generation is two bytes larger than
+    // the version-1 layout this number was first measured at.
+    assert_eq!(delta_total, 7_202);
+    // Six complete generations, each two bytes larger than the version-1 layout.
+    assert_eq!(full_total, 29_442);
     Ok(())
 }
 

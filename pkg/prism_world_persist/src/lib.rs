@@ -27,12 +27,14 @@ mod codec;
 mod crdt;
 #[cfg(feature = "std")]
 mod durable;
+mod format;
 mod hash;
 #[cfg(feature = "std")]
 mod integrity;
 #[cfg(feature = "std")]
 mod journal_segments;
 mod log;
+mod migration;
 #[cfg(feature = "std")]
 mod persistent;
 #[cfg(feature = "std")]
@@ -50,8 +52,8 @@ pub use checkpoint::{
     MAX_RECOVERY_TAIL_TRANSACTIONS,
 };
 pub use codec::{
-    decode_delta, decode_log, decode_snapshot, decode_transaction, encode_delta, encode_log,
-    encode_snapshot, encode_transaction, CodecError,
+    decode_delta, decode_log, decode_snapshot, decode_snapshot_frame, decode_transaction,
+    encode_delta, encode_log, encode_snapshot, encode_transaction, CodecError, SnapshotFrame,
 };
 pub use crdt::{CrdtError, CrdtState, LwwRegister, MergeKey};
 #[cfg(feature = "std")]
@@ -59,6 +61,10 @@ pub use durable::{
     DefaultEventLogBackend, EventCursor, EventLogBackend, FileEventLogBackend, FileJournal,
     JournalError, JournalRecovery, RecoveryReason, ReplayBatch, SnapshotError, SnapshotStore,
     MAX_REPLAY_BATCH,
+};
+pub use format::{
+    FormatError, FormatTag, FormatVersion, UnsupportedVersion, VersionPolicy, VersionRange,
+    VersionRejection, VersionVerdict,
 };
 pub use hash::{checksum32, hash64};
 #[cfg(feature = "std")]
@@ -77,6 +83,11 @@ pub use journal_segments::{
     DEFAULT_SEGMENT_LIMITS, SEGMENT_HEADER_LEN,
 };
 pub use log::{AppendOnlyLog, LogError, ObjectLogIter};
+pub use migration::{
+    ArchivePhase, ArchiveShape, ArchiveState, ArchiveVersions, CommittedArchive, InvariantKind,
+    MigrationBudget, MigrationError, MigrationLimit, MigrationOutcome, MigrationPlan,
+    MigrationRegistry, MigrationStep, MigrationUsage, PlannedStep, StagedArchive,
+};
 #[cfg(feature = "std")]
 pub use persistent::{
     JournalLayout, PersistError, PersistentFault, PersistentReport, PersistentWorld,
@@ -91,7 +102,8 @@ pub use scene::{
     MAX_SCENE_TREES,
 };
 pub use scene_codec::{
-    decode_checkpoint_bundle, decode_scene_frame, encode_scene_frame, CheckpointBundle,
+    decode_checkpoint_bundle, decode_scene_frame, decode_scene_frame_versioned, encode_scene_frame,
+    CheckpointBundle,
 };
 pub use snapshot_delta::{
     state_hash, DeltaBudget, ObjectDelta, SnapshotDelta, SnapshotDeltaError, DELTA_MAGIC,
@@ -123,3 +135,11 @@ mod scene_tests;
 #[cfg(all(test, feature = "std"))]
 #[path = "../text/unit/snapshot_delta_tests.rs"]
 mod snapshot_delta_tests;
+
+#[cfg(all(test, feature = "std"))]
+#[path = "../text/unit/archive_fixtures.rs"]
+mod archive_fixtures;
+
+#[cfg(all(test, feature = "std"))]
+#[path = "../text/unit/migration_tests.rs"]
+mod migration_tests;
