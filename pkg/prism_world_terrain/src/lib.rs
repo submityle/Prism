@@ -21,6 +21,10 @@ mod dc_lod_transition;
 #[path = "../text/unit/dc_lod_transition_tests.rs"]
 mod dc_lod_transition_tests;
 mod dual_contouring;
+mod face_seam;
+#[cfg(test)]
+#[path = "../text/unit/face_seam_tests.rs"]
+mod face_seam_tests;
 mod height;
 mod heightfield_surface;
 #[cfg(test)]
@@ -74,6 +78,12 @@ pub use dc_lod_transition::{
 pub use dual_contouring::{
     DualContouringCellRegion, DualContouringError, DualContouringGeometry, DualContouringLimits,
     DualContouringMesh, DualContouringStats,
+};
+pub use face_seam::{
+    bridge_face_seam, face_seam_neighbor, weld_face_seam, FaceAxis, FaceEdge, FaceSeamError,
+    FaceSeamLimits, FaceSeamNeighbor, FaceSeamRow, FaceSeamStats, FaceSeamVertex, FaceSeamWeld,
+    SeamOrientation, SeamParam, FACE_SEAM_MAX_DELTA, FACE_SEAM_MAX_LOD, FACE_SEAM_PARAM_BITS,
+    FACE_SEAM_PARAM_ONE,
 };
 pub use height::{DeterministicHeightSampler, HeightSample, HeightSampleValue, HeightSampler};
 pub use heightfield_surface::{
