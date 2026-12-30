@@ -4813,6 +4813,9 @@ mod tests {
     mod gi_incident_reference_tests {
         include!("../text/unit/gi_incident_reference.rs");
     }
+    mod light_tree_gi_tests {
+        include!("../text/unit/light_tree_gi.rs");
+    }
     mod packed_scene_tests {
         include!("../text/unit/lighting_trace_packed_scene.rs");
     }
