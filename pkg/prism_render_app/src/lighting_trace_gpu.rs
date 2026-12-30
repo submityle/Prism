@@ -6688,7 +6688,7 @@ mod tests {
         texels: Option<&[[u8; 4]; 4]>,
         hit_geometry: Option<hit_context_tests::GeometryProbe>,
         scene_probe: Option<incident_lighting_tests::SceneProbe<'_>>,
-    ) {
+    ) -> Vec<LightingGiCandidateInput> {
         let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
             Ok(pair) => pair,
             Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_)) => {
@@ -6697,7 +6697,7 @@ mod tests {
                     "physical GPU required for evaluator probe"
                 );
                 eprintln!("SKIPPED evaluator probe: no physical adapter");
-                return;
+                return Vec::new();
             }
             Err(HardwareDeviceError::Device(error)) => {
                 panic!("hardware GPU device creation failed: {error}")
@@ -7438,8 +7438,9 @@ mod tests {
                 expected.len() as u64 * core::mem::size_of::<LightingGiCandidateInput>() as u64,
             )
             .expect("OpenPBR evaluator-to-candidate readback must complete");
-        let candidates = bytemuck::cast_slice::<u8, LightingGiCandidateInput>(&candidate_bytes);
-        assert_eq!(candidates.len(), expected.len());
+        let readback = bytemuck::cast_slice::<u8, LightingGiCandidateInput>(&candidate_bytes);
+        assert_eq!(readback.len(), expected.len());
+        let candidates = readback.to_vec();
         for (index, (candidate, expected)) in candidates.iter().zip(expected.iter()).enumerate() {
             if scene_probe.is_some_and(|probe| {
                 probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.visibility != 1.0)
@@ -7487,6 +7488,7 @@ mod tests {
             device.destroy_texture(atlas);
             device.destroy_sampler(sampler);
         }
+        candidates
     }
 
     #[test]

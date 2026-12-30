@@ -500,3 +500,233 @@ fn hardware_material_coverage_rejects_masked_and_dissolved_secondary_responses()
         );
     }
 }
+
+/// D2: the GPU candidate radiance must equal the CPU oracle that integrates the
+/// same analytic lights at the hit point. A diffuse-only material removes the
+/// dielectric specular lobe, so the oracle's Lambert integrand *is* the whole
+/// GPU response instead of only its diffuse part.
+#[test]
+fn hardware_hit_point_direct_term_matches_the_cpu_oracle() {
+    use crate::lighting::LightingSurfaceInput;
+    use prism_render_architecture::ray_scene::{
+        Bvh, GpuBvhBuffers, RayHitAttributeRecord, RayHitIdentity, Triangle,
+    };
+
+    // Lambert only: no specular/metal/coat/fuzz/subsurface/transmission lobe and
+    // no emission, so `direct` is exactly `base_color / PI * E * cos`.
+    let surface = prism_render_material::GpuSurfaceParameters {
+        base_color: [0.3, 0.5, 0.7, 1.0],
+        base_weight: 1.0,
+        base_metalness: 0.0,
+        base_diffuse_roughness: 0.0,
+        specular_weight: 0.0,
+        specular_roughness: 1.0,
+        emission_color: [0.0; 4],
+        emission_luminance: 0.0,
+        coat_weight: 0.0,
+        fuzz_weight: 0.0,
+        subsurface_weight: 0.0,
+        transmission_weight: 0.0,
+        thin_film_weight: 0.0,
+        ..Default::default()
+    };
+    let lighting_inputs = scene();
+    let count = 3usize;
+
+    // Mirror of the evaluator probe geometry: one triangle per variant at
+    // z = -1, ray from (3i, 0, 0) along -z, so every hit is exactly (3i, 0, -1).
+    let triangles: Vec<_> = (0..count)
+        .map(|index| {
+            let x = index as f32 * 3.0;
+            Triangle::new(
+                [x - 0.8, -0.8, -1.0],
+                [x + 0.8, -0.8, -1.0],
+                [x, 0.8, -1.0],
+                100 + index as u32,
+            )
+        })
+        .collect();
+    let bvh = Bvh::build(&triangles);
+    let attributes: Vec<_> = bvh
+        .primitives()
+        .iter()
+        .map(|triangle| {
+            let index = (triangle.primitive - 100) as usize;
+            RayHitAttributeRecord::new(
+                RayHitIdentity::new(1, triangle.primitive, 7 + index as u32).with_material_proof(
+                    index as u32,
+                    11,
+                    23,
+                    [index as u32, index as u32, 0, index as u32, 0],
+                ),
+                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                [[0.0, 0.0, 1.0]; 3],
+            )
+        })
+        .collect();
+    let packed = GpuBvhBuffers::from_bvh(&bvh)
+        .with_hit_attributes(attributes)
+        .expect("oracle probe attributes match packed triangles");
+    let scene = PackedTraceScene::from(&packed);
+
+    let mut rays = Vec::with_capacity(count);
+    let mut hits = Vec::with_capacity(count);
+    let mut surfaces = Vec::with_capacity(count);
+    let mut stable_ids = Vec::with_capacity(count);
+    for index in 0..count {
+        let x = index as f32 * 3.0;
+        let attributes = scene
+            .hit_attributes()
+            .expect("oracle probe publishes hit attributes")[index]
+            .interpolate(0.25, 0.5)
+            .expect("oracle probe attributes interpolate");
+        rays.push(TraceRay {
+            origin: [x, 0.0, 0.0],
+            t_min: 0.001,
+            direction: [0.0, 0.0, -1.0],
+            t_max: 10.0,
+            direction_pdf: 1.0,
+            selection_u01: 0.5,
+            differentials: None,
+        });
+        hits.push(TraceHit {
+            hit: true,
+            primitive: 100 + index as u32,
+            triangle_index: index as u32,
+            instance_id: attributes.identity.instance_id,
+            geometry_id: attributes.identity.geometry_id,
+            material_index: attributes.identity.material_index,
+            material_generation: attributes.identity.material_generation,
+            material_revision: attributes.identity.material_revision,
+            material_epoch: attributes.identity.material_epoch,
+            execution_binding: attributes.identity.execution_binding,
+            uv: attributes.uv,
+            shading_normal: attributes.shading_normal,
+            position: [x, 0.0, -1.0],
+            geometry_normal: [0.0, 0.0, 1.0],
+            uv_differentials: None,
+            tangent: attributes.tangent,
+            t: 1.0,
+            // Barycentrics of the axis-aligned (3i, 0, -1) hit, not 0.5/0.5:
+            // a=(3i-0.8,-0.8,-1), b=(3i+0.8,-0.8,-1), c=(3i,0.8,-1).
+            u: 0.25,
+            v: 0.5,
+        });
+        // Exactly the primary-surface row the evaluator probe uploads.
+        surfaces.push(LightingSurfaceInput {
+            position: [0.0; 3],
+            normal: [0.0, 0.0, -1.0],
+            albedo: [1.0; 3],
+            ambient: [0.0; 3],
+        });
+        stable_ids.push(42);
+    }
+
+    let hit_albedo: Vec<[f32; 3]> = (0..count)
+        .map(|_| {
+            [
+                surface.base_color[0],
+                surface.base_color[1],
+                surface.base_color[2],
+            ]
+        })
+        .collect();
+    let emission = vec![[0.0f32; 3]; count];
+    let oracle = build_gi_candidates_reference_with_incident(
+        &scene,
+        &rays,
+        &hits,
+        &surfaces,
+        &stable_ids,
+        0,
+        &emission,
+        &GiHitIncident {
+            albedo: &hit_albedo,
+            lighting: NativeGiIncidentLighting::Analytic(&lighting_inputs),
+        },
+    )
+    .expect("the oracle accepts the probe scene");
+    let expected: Vec<[f32; 3]> = oracle.iter().map(|batch| batch[0].radiance).collect();
+
+    let candidates = run_hardware_material_evaluator_geometry_probe(
+        surface,
+        1 << prism_render_material::ClosureKind::Emission as u32,
+        String::new(),
+        &expected,
+        false,
+        None,
+        None,
+        None,
+        Some(SceneProbe {
+            inputs: &lighting_inputs,
+            arm: Arm::Lit,
+            corruption: None,
+            coverage: None,
+        }),
+    );
+    assert_eq!(candidates.len(), count);
+    // Hardware vs the product's own CPU OpenPBR evaluation of the same
+    // diffuse-only material, frame and light samples: this is the D2 claim.
+    let cpu_surface = prism_render_shading::surface_sample_from_parameters(&surface);
+    let mut worst_hardware = 0.0f32;
+    let mut worst_oracle = 0.0f32;
+    for (index, (candidate, expected)) in candidates.iter().zip(expected.iter()).enumerate() {
+        let mut cpu = [0.0f32; 3];
+        for light in cpu_samples(&lighting_inputs, [index as f32 * 3.0, 0.0, -1.0]) {
+            let pre = prism_render_shading::principled_pre(&cpu_surface, &frame());
+            let channels = prism_render_shading::evaluate_principled_direct_channels_with_budget(
+                cpu_surface,
+                frame(),
+                light,
+                &pre,
+                &prism_render_shading::LobeSampleBudget::default(),
+            );
+            for c in 0..3 {
+                cpu[c] += channels.direct[c] + channels.transmission[c];
+            }
+        }
+        assert_eq!(candidate.visibility, 1.0, "candidate {index} must be valid");
+        let mut offset = [0.0f32; 3];
+        for c in 0..3 {
+            // A dark channel has no relative error to measure; the oracle must
+            // stay lit on all three here so the comparison is meaningful.
+            assert!(
+                expected[c] > 1.0e-3,
+                "oracle {index}/{c} must be lit, got {}",
+                expected[c]
+            );
+            let hardware = (candidate.radiance[c] - cpu[c]).abs() / cpu[c];
+            worst_hardware = worst_hardware.max(hardware);
+            assert!(
+                hardware <= 1.0e-4,
+                "candidate {index}/{c}: {} vs CPU OpenPBR {} (relative {hardware:e})",
+                candidate.radiance[c],
+                cpu[c]
+            );
+            // The plain-Lambert oracle differs from OpenPBR's base diffuse by a
+            // white albedo offset: `cpu == (albedo + offset) * E / PI`, so
+            // `(cpu - oracle) / oracle * albedo` recovers that offset per
+            // channel. OpenPBR's base diffuse is Lambert plus an
+            // angle-dependent term that survives `specular_weight = 0`, which
+            // is why the oracle cannot match it inside 1e-4.
+            let oracle = (cpu[c] - expected[c]).abs() / expected[c];
+            worst_oracle = worst_oracle.max(oracle);
+            offset[c] = (cpu[c] - expected[c]) / expected[c] * surface.base_color[c];
+            assert!(
+                oracle <= 3.0e-3,
+                "oracle {index}/{c}: {oracle:e} from CPU OpenPBR exceeds the \
+                 documented base-diffuse offset budget"
+            );
+        }
+        let lo = offset.iter().cloned().fold(f32::INFINITY, f32::min);
+        let hi = offset.iter().cloned().fold(0.0f32, f32::max);
+        assert!(
+            lo > 5.0e-4 && hi < 1.0e-3 && hi / lo < 1.05,
+            "hit {index}: the oracle gap must be one white albedo offset, got {offset:?}"
+        );
+    }
+    eprintln!(
+        "D2: hardware vs CPU OpenPBR worst {worst_hardware:e}; \
+         plain-Lambert oracle vs OpenPBR worst {worst_oracle:e} (documented offset)"
+    );
+}
