@@ -1434,6 +1434,9 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
         stats.lighting_gpu_passes_recorded += u64::from(surface_stages.lighting_dispatches);
         stats.trace_gpu_dispatches_recorded += u64::from(surface_stages.trace_dispatches);
         stats.light_cull_passes_recorded += u64::from(surface_stages.light_cull_passes);
+        if surface_stages.light_cull_passes != 0 {
+            stats.light_cull_area_epsilon = crate::lighting_gpu::LIGHT_CULL_AREA_EPSILON;
+        }
         stats.ember_compute_passes_recorded += u64::from(surface_stages.ember_compute_passes);
         let target = PresentationTarget {
             id: id.0,

@@ -86,15 +86,52 @@ pub(crate) const COMPOSITE_SURFACE_ID_FORMAT: TextureFormat = TextureFormat::R32
 /// from it, so the tile a light is culled in and the tile the composite looks up
 /// can never disagree.
 pub(crate) const LIGHT_CULL_TILE: u32 = 16;
-/// Largest number of punctual lights one tile may list.
+/// Largest number of light tokens one tile may list.
 ///
-/// The cap bounds the composite's per-pixel loop and the tile-list size. It is
-/// *not* a truncation budget: a tile that would need more entries than this
-/// stores [`LIGHT_CULL_TILE_FULL`] and the composite keeps its untouched loop
-/// over every punctual, so overflow can never drop a light.
-pub(crate) const LIGHT_CULL_TILE_CAP: u32 = 64;
-/// Words reserved per tile: one count word plus [`LIGHT_CULL_TILE_CAP`] indices.
-pub(crate) const LIGHT_CULL_TILE_STRIDE: u32 = LIGHT_CULL_TILE_CAP + 1;
+/// Punctual and area lights share this one budget (directional lights never take
+/// a token, see [`LIGHT_CULL_TABLE_PUNCTUAL`]). The cap bounds the composite's
+/// per-pixel loop and the tile-list size. It is *not* a truncation budget: a
+/// tile that would need more entries than this stores [`LIGHT_CULL_TILE_FULL`]
+/// and the composite keeps its untouched loops over every punctual and every
+/// area, so overflow can never drop a light.
+pub(crate) const LIGHT_CULL_TOKEN_CAP: u32 = 64;
+/// Token tag for a directional light.
+///
+/// Directional lights are never written into a tile record: their illuminance
+/// has no range, so every tile on screen would list them and the tag would only
+/// spend budget that the ranged tables need. The composite therefore keeps its
+/// full directional loop and the tag stays reserved; it exists so the record is
+/// self-describing and a future ranged variant can claim it.
+pub(crate) const LIGHT_CULL_TABLE_DIRECTIONAL: u32 = 0;
+/// Token tag for an entry of `LightTables::punctuals`.
+pub(crate) const LIGHT_CULL_TABLE_PUNCTUAL: u32 = 1;
+/// Token tag for an entry of `LightTables::areas`.
+pub(crate) const LIGHT_CULL_TABLE_AREA: u32 = 2;
+/// Bit position of a token's table tag; the low bits carry the table index.
+pub(crate) const LIGHT_CULL_TOKEN_SHIFT: u32 = 30;
+/// Mask of a token's table index (`MAX_PUNCTUALS` and `MAX_AREAS` are 1024).
+pub(crate) const LIGHT_CULL_TOKEN_INDEX_MASK: u32 = 0x3ff;
+/// Illuminance bound below which an area light is dropped from a tile.
+///
+/// An area light has no range and no window, so its inverse-square falloff never
+/// reaches an analytic zero; dropping one is only sound against an explicit
+/// budget. The cull pass computes `luminance(radiance) * measure / d^2` with `d`
+/// the gap between the tile box and the light's bounds, which bounds the sum of
+/// the composite's four sub-samples (each `radiance * measure * 0.25 *
+/// source_cosine / d^2`, with both `source_cosine` and the visibility clamp at
+/// most one), and it drops the light only when even that bound is below this
+/// value.
+///
+/// `1e-5` is four orders of magnitude under the `1e-1`-scale HDR values a lit
+/// pixel carries and below one unit in the last place of `rgba16float` at `1.0`
+/// (`2^-11 = 4.88e-4`), so a dropped light cannot move a representable channel
+/// by even one representable step unless a pixel is itself below `~1e-2`. It is
+/// larger than the punctual budget ([`LIGHT_CULL_MIN_ILLUMINANCE`] = `1e-8`)
+/// because a bounded area light is described by a box and an area measure rather
+/// than by an exact range cutoff, and the bound has more slack to absorb.
+pub(crate) const LIGHT_CULL_AREA_EPSILON: f32 = 1.0e-5;
+/// Words reserved per tile: one count word plus [`LIGHT_CULL_TOKEN_CAP`] tokens.
+pub(crate) const LIGHT_CULL_TILE_STRIDE: u32 = LIGHT_CULL_TOKEN_CAP + 1;
 /// Physical row width of the flat tile-index texture.
 ///
 /// A 4K frame is `240 * 135 = 32400` tiles, i.e. `32400 * 65 = 2106000` words.
@@ -104,11 +141,12 @@ pub(crate) const LIGHT_CULL_TILE_STRIDE: u32 = LIGHT_CULL_TILE_CAP + 1;
 pub(crate) const LIGHT_CULL_TEX_WIDTH: u32 = 4096;
 /// Byte size of the cull pass's overflow counter (one `atomic<u32>`).
 pub(crate) const LIGHT_CULL_OVERFLOW_BYTES: u64 = 4;
-/// Count-word sentinel meaning "this tile keeps the full punctual loop".
+/// Count-word sentinel meaning "this tile keeps the full light loops".
 ///
 /// Written when the tile cannot be bounded (a non-finite position) or when more
-/// lights reach the tile than [`LIGHT_CULL_TILE_CAP`] can list. Both cases keep
-/// every light, so the sentinel is the conservative answer, never a truncation.
+/// lights reach the tile than [`LIGHT_CULL_TOKEN_CAP`] can list. Both cases keep
+/// every punctual and every area light, so the sentinel is the conservative
+/// answer, never a truncation.
 pub(crate) const LIGHT_CULL_TILE_FULL: u32 = u32::MAX;
 /// Relative margin added to a punctual's range before a tile trusts the
 /// analytic zero of `punctual_attenuation`.
@@ -608,14 +646,35 @@ fn light_cull_common_wgsl() -> String {
     format!(
         r#"
 const LIGHT_CULL_TILE: u32 = {tile}u;
-const LIGHT_CULL_TILE_CAP: u32 = {cap}u;
+const LIGHT_CULL_TOKEN_CAP: u32 = {cap}u;
 const LIGHT_CULL_TILE_STRIDE: u32 = {stride}u;
 const LIGHT_CULL_TEX_WIDTH: u32 = {tex_width}u;
 const LIGHT_CULL_TILE_FULL: u32 = 0xffffffffu;
 const LIGHT_CULL_RANGE_MARGIN: f32 = {range_margin};
 const LIGHT_CULL_RANGE_EPSILON: f32 = {range_epsilon};
 const LIGHT_CULL_MIN_ILLUMINANCE: f32 = {min_illuminance};
+const LIGHT_CULL_AREA_EPSILON: f32 = {area_epsilon};
 const LIGHT_CULL_LUMINANCE: vec3<f32> = vec3<f32>({lum_r}, {lum_g}, {lum_b});
+const LIGHT_CULL_TABLE_DIRECTIONAL: u32 = {table_directional}u;
+const LIGHT_CULL_TABLE_PUNCTUAL: u32 = {table_punctual}u;
+const LIGHT_CULL_TABLE_AREA: u32 = {table_area}u;
+const LIGHT_CULL_TOKEN_SHIFT: u32 = {token_shift}u;
+const LIGHT_CULL_TOKEN_INDEX_MASK: u32 = {token_mask}u;
+
+/// Tags a table index with the light table it belongs to.
+fn light_cull_token(table: u32, index: u32) -> u32 {{
+    return (table << LIGHT_CULL_TOKEN_SHIFT) | (index & LIGHT_CULL_TOKEN_INDEX_MASK);
+}}
+
+/// Light table a record token belongs to.
+fn light_cull_token_table(token: u32) -> u32 {{
+    return token >> LIGHT_CULL_TOKEN_SHIFT;
+}}
+
+/// Index into the table `light_cull_token_table` names.
+fn light_cull_token_index(token: u32) -> u32 {{
+    return token & LIGHT_CULL_TOKEN_INDEX_MASK;
+}}
 
 fn light_cull_tiles_x(extent: vec2<u32>) -> u32 {{
     return (extent.x + LIGHT_CULL_TILE - 1u) / LIGHT_CULL_TILE;
@@ -626,7 +685,7 @@ fn light_cull_tile_index(pixel: vec2<u32>, extent: vec2<u32>) -> u32 {{
     return (pixel.y / LIGHT_CULL_TILE) * light_cull_tiles_x(extent) + (pixel.x / LIGHT_CULL_TILE);
 }}
 
-/// First word of a tile's record: the count, then `LIGHT_CULL_TILE_CAP` indices.
+/// First word of a tile's record: the count, then `LIGHT_CULL_TOKEN_CAP` indices.
 fn light_cull_tile_word(tile_index: u32) -> u32 {{
     return tile_index * LIGHT_CULL_TILE_STRIDE;
 }}
@@ -644,43 +703,53 @@ fn light_cull_store(word: u32, value: u32) {{
     textureStore(cull_tiles, light_cull_texel(word), vec4<u32>(value, 0u, 0u, 0u));
 }}
 
-/// How many punctual entries this pixel's tile visits.
+/// How many record tokens this pixel's tile visits.
 ///
-/// With the cull pass off this is exactly `punctual_count`, so the total-light
-/// path keeps the untouched loop and its bit-exact result. A `FULL` tile also
-/// returns `punctual_count`: overflowing or unbounded tiles keep every light.
-fn light_cull_visit_count(pixel: vec2<u32>, extent: vec2<u32>, punctual_count: u32) -> u32 {{
-    if (params.cull.x != 1u) {{ return punctual_count; }}
+/// With the cull pass off this is exactly the caller's `fallback_count`, so the
+/// total-light path keeps the untouched loop and its bit-exact result. A `FULL`
+/// tile also returns it: overflowing or unbounded tiles keep every light.
+fn light_cull_visit_count(pixel: vec2<u32>, extent: vec2<u32>, fallback_count: u32) -> u32 {{
+    if (params.cull.x != 1u) {{ return fallback_count; }}
     let word = light_cull_tile_word(light_cull_tile_index(pixel, extent));
     let count = light_cull_load(word);
-    if (count == LIGHT_CULL_TILE_FULL) {{ return punctual_count; }}
-    return min(count, punctual_count);
+    if (count == LIGHT_CULL_TILE_FULL) {{ return fallback_count; }}
+    return min(count, LIGHT_CULL_TOKEN_CAP);
 }}
 
-/// Light index visited at `slot` for this pixel's tile.
+/// Record token visited at `slot` for this pixel's tile.
+///
+/// The caller passes the table it iterates, so the off path (and the `FULL`
+/// fallback) yields the identity mapping for that table: `slot` is the index,
+/// exactly what the loop used before the cull pass existed.
 fn light_cull_light_index(
     pixel: vec2<u32>,
     extent: vec2<u32>,
     slot: u32,
-    punctual_count: u32,
+    table: u32,
 ) -> u32 {{
-    if (params.cull.x != 1u) {{ return slot; }}
+    if (params.cull.x != 1u) {{ return light_cull_token(table, slot); }}
     let word = light_cull_tile_word(light_cull_tile_index(pixel, extent));
-    if (light_cull_load(word) == LIGHT_CULL_TILE_FULL) {{ return slot; }}
+    if (light_cull_load(word) == LIGHT_CULL_TILE_FULL) {{ return light_cull_token(table, slot); }}
     return light_cull_load(word + 1u + slot);
 }}
 "#,
-        tile = LIGHT_CULL_TILE,
-        cap = LIGHT_CULL_TILE_CAP,
-        stride = LIGHT_CULL_TILE_STRIDE,
-        tex_width = LIGHT_CULL_TEX_WIDTH,
-        range_margin = format_f32_literal(LIGHT_CULL_RANGE_MARGIN),
-        range_epsilon = format_f32_literal(LIGHT_CULL_RANGE_EPSILON),
-        min_illuminance = format_f32_literal(LIGHT_CULL_MIN_ILLUMINANCE),
-        lum_r = format_f32_literal(LIGHT_CULL_LUMINANCE[0]),
-        lum_g = format_f32_literal(LIGHT_CULL_LUMINANCE[1]),
-        lum_b = format_f32_literal(LIGHT_CULL_LUMINANCE[2]),
-    )
+    tile = LIGHT_CULL_TILE,
+    cap = LIGHT_CULL_TOKEN_CAP,
+    stride = LIGHT_CULL_TILE_STRIDE,
+    tex_width = LIGHT_CULL_TEX_WIDTH,
+    range_margin = format_f32_literal(LIGHT_CULL_RANGE_MARGIN),
+    range_epsilon = format_f32_literal(LIGHT_CULL_RANGE_EPSILON),
+    min_illuminance = format_f32_literal(LIGHT_CULL_MIN_ILLUMINANCE),
+    area_epsilon = format_f32_literal(LIGHT_CULL_AREA_EPSILON),
+    lum_r = format_f32_literal(LIGHT_CULL_LUMINANCE[0]),
+    lum_g = format_f32_literal(LIGHT_CULL_LUMINANCE[1]),
+    lum_b = format_f32_literal(LIGHT_CULL_LUMINANCE[2]),
+    table_directional = LIGHT_CULL_TABLE_DIRECTIONAL,
+    table_punctual = LIGHT_CULL_TABLE_PUNCTUAL,
+    table_area = LIGHT_CULL_TABLE_AREA,
+    token_shift = LIGHT_CULL_TOKEN_SHIFT,
+    token_mask = LIGHT_CULL_TOKEN_INDEX_MASK,
+)
 }
 
 /// Formats a Rust constant as a WGSL float literal.
@@ -1278,7 +1347,12 @@ fn composite_evaluate_program(
             let tile_extent = textureDimensions(hdr_target);
             let visit_count = light_cull_visit_count(pixel, tile_extent, punctual_count);
             for (var slot = 0u; slot < visit_count; slot += 1u) {
-                let index = light_cull_light_index(pixel, tile_extent, slot, punctual_count);
+                // The record may list area tokens in the same budget, so the
+                // punctual loop skips every token that names another table.
+                let token = light_cull_light_index(
+                    pixel, tile_extent, slot, LIGHT_CULL_TABLE_PUNCTUAL);
+                if (light_cull_token_table(token) != LIGHT_CULL_TABLE_PUNCTUAL) { continue; }
+                let index = light_cull_token_index(token);
                 if (index >= punctual_count) { continue; }
                 let light = lights.punctuals[index];
                 let to_light = light.position_range.xyz - world_position;
@@ -1298,7 +1372,17 @@ fn composite_evaluate_program(
             }
 
             let area_count = min(params.flags.y, 1024u);
-            for (var index = 0u; index < area_count; index += 1u) {
+            // Area lights come from the same record as the punctuals above, so
+            // this loop walks the same token list and keeps only its own table;
+            // with the cull pass off the accessors return the identity mapping
+            // and the loop is the untouched `0..area_count` one.
+            let area_visit_count = light_cull_visit_count(pixel, tile_extent, area_count);
+            for (var slot = 0u; slot < area_visit_count; slot += 1u) {
+                let token = light_cull_light_index(
+                    pixel, tile_extent, slot, LIGHT_CULL_TABLE_AREA);
+                if (light_cull_token_table(token) != LIGHT_CULL_TABLE_AREA) { continue; }
+                let index = light_cull_token_index(token);
+                if (index >= area_count) { continue; }
                 let light = lights.areas[index];
                 let measure = area_measure(light);
                 if (!finite(measure) || measure <= 0.0) { continue; }
@@ -1398,7 +1482,11 @@ fn composite_evaluate_program(
         let tile_extent = textureDimensions(hdr_target);
         let visit_count = light_cull_visit_count(pixel, tile_extent, punctual_count);
         for (var slot = 0u; slot < visit_count; slot += 1u) {
-            let index = light_cull_light_index(pixel, tile_extent, slot, punctual_count);
+            // Principled twin of the token filter in the NPR arm.
+            let token = light_cull_light_index(
+                pixel, tile_extent, slot, LIGHT_CULL_TABLE_PUNCTUAL);
+            if (light_cull_token_table(token) != LIGHT_CULL_TABLE_PUNCTUAL) { continue; }
+            let index = light_cull_token_index(token);
             if (index >= punctual_count) { continue; }
             let light = lights.punctuals[index];
             let to_light = light.position_range.xyz - world_position;
@@ -1419,7 +1507,14 @@ fn composite_evaluate_program(
         }
 
         let area_count = min(params.flags.y, 1024u);
-        for (var index = 0u; index < area_count; index += 1u) {
+        // Principled twin of the NPR area loop.
+        let area_visit_count = light_cull_visit_count(pixel, tile_extent, area_count);
+        for (var slot = 0u; slot < area_visit_count; slot += 1u) {
+            let token = light_cull_light_index(
+                pixel, tile_extent, slot, LIGHT_CULL_TABLE_AREA);
+            if (light_cull_token_table(token) != LIGHT_CULL_TABLE_AREA) { continue; }
+            let index = light_cull_token_index(token);
+            if (index >= area_count) { continue; }
             let light = lights.areas[index];
             let measure = area_measure(light);
             if (!finite(measure) || measure <= 0.0) { continue; }
@@ -1840,8 +1935,19 @@ fn build_composite_shader_source(response_link: Option<&str>, bindless: bool) ->
 ///   clamp — all of which only reduce the contribution — so a light under
 ///   `LIGHT_CULL_MIN_ILLUMINANCE` cannot move a pixel by more than that bound.
 ///
-/// Directional and area lights are never culled: they have no range or cutoff to
-/// prove zero contribution with, so the composite keeps their loops untouched.
+/// * an area light is bounded instead of cut off. Its emitting geometry sits
+///   inside a box (see `light_cull_area_bounds`), the composite sums four
+///   sub-samples of `radiance * measure * 0.25 * source_cosine / d^2`, and both
+///   `source_cosine` and the visibility clamp are at most one, so
+///   `luminance(radiance) * measure / d^2` at the box-to-box gap bounds the whole
+///   sum. A light is dropped only when that bound is below
+///   `LIGHT_CULL_AREA_EPSILON`, an explicit budget rather than an empirical
+///   threshold; a light whose bound cannot be computed (non-finite geometry,
+///   negative radiance, unknown shape) is kept.
+///
+/// Directional lights are never culled and never take a token: they have no
+/// range, so every tile would list them and the tag would only spend budget the
+/// ranged tables need. The composite keeps its full directional loop.
 const LIGHT_CULL_WGSL: &str = r#"
 // `params` (group 0, binding 0) and `lights` (group 0, binding 1) come from
 // `DIRECT_LIGHTING_COMMON_WGSL`, so the struct layouts and the light tables are
@@ -1901,6 +2007,110 @@ fn light_cull_is_relevant(
     return light_cull_illuminance_bound(light, box_min, box_max) >= LIGHT_CULL_MIN_ILLUMINANCE;
 }
 
+/// Squared gap between two axis-aligned boxes; `0` when they touch or overlap.
+fn light_cull_box_gap_squared(
+    a_min: vec3<f32>,
+    a_max: vec3<f32>,
+    b_min: vec3<f32>,
+    b_max: vec3<f32>,
+) -> f32 {
+    let gap = max(max(b_min - a_max, a_min - b_max), vec3<f32>(0.0));
+    return dot(gap, gap);
+}
+
+struct LightCullAreaBounds {
+    min: vec3<f32>,
+    max: vec3<f32>,
+    valid: bool,
+}
+
+/// Conservative axis-aligned bounds of an area light's emitting geometry.
+///
+/// * rect: `area_sample` places its four points at `origin ± (vector_b * shape.x
+///   * u, vector_c * shape.y * v)` with `|u|, |v| <= 0.5774`, so the box from
+///   `origin ± (|vector_b| * shape.x + |vector_c| * shape.y)` encloses all of
+///   them and the whole rectangle besides.
+/// * disk: `origin ± shape.x` (samples sit at half that radius).
+/// * capsule: the samples lie within `shape.x` of the `origin`-`vector_a`
+///   segment, so the segment's box inflated by `shape.x` encloses them.
+///
+/// A negative half-extent is rejected instead of folded through `abs`:
+/// `area_measure` multiplies the rect's two half-extents and reports a *positive*
+/// measure when both are negative, so a box built from `abs` would not describe
+/// the mirrored rectangle the shader actually samples. Anything the box cannot
+/// describe comes back `valid: false` and the light is kept.
+fn light_cull_area_bounds(light: AreaLight) -> LightCullAreaBounds {
+    var bounds = LightCullAreaBounds(vec3<f32>(0.0), vec3<f32>(0.0), false);
+    if (!(light.shape.x >= 0.0) || !(light.shape.y >= 0.0)) {
+        return bounds;
+    }
+    let radius = vec3<f32>(light.shape.x);
+    let kind = light.shape_kind.x;
+    if (kind == 0u) {
+        let half = abs(light.vector_b.xyz) * light.shape.x
+            + abs(light.vector_c.xyz) * light.shape.y;
+        bounds.min = light.origin.xyz - half;
+        bounds.max = light.origin.xyz + half;
+    } else if (kind == 1u) {
+        bounds.min = light.origin.xyz - radius;
+        bounds.max = light.origin.xyz + radius;
+    } else if (kind == 2u) {
+        bounds.min = min(light.origin.xyz, light.vector_a.xyz) - radius;
+        bounds.max = max(light.origin.xyz, light.vector_a.xyz) + radius;
+    } else {
+        return bounds;
+    }
+    // `NaN < 3e38` is false, so a non-finite corner lands here as invalid.
+    let magnitude = max(abs(bounds.min), abs(bounds.max));
+    bounds.valid = magnitude.x < 3.0e38 && magnitude.y < 3.0e38 && magnitude.z < 3.0e38;
+    return bounds;
+}
+
+/// Upper bound of the illuminance `light` can add anywhere inside the tile box.
+fn light_cull_area_illuminance_bound(
+    light: AreaLight,
+    bounds: LightCullAreaBounds,
+    box_min: vec3<f32>,
+    box_max: vec3<f32>,
+) -> f32 {
+    let measure = area_measure(light);
+    let distance_squared =
+        light_cull_box_gap_squared(box_min, box_max, bounds.min, bounds.max);
+    let radiance = max(light.radiance.xyz, vec3<f32>(0.0));
+    return dot(radiance, LIGHT_CULL_LUMINANCE) * measure
+        / max(distance_squared, 1.0e-4);
+}
+
+/// Whether `light` can still move a pixel inside the tile box.
+fn light_cull_area_is_relevant(
+    light: AreaLight,
+    box_min: vec3<f32>,
+    box_max: vec3<f32>,
+) -> bool {
+    let bounds = light_cull_area_bounds(light);
+    if (!bounds.valid) {
+        return true;
+    }
+    let measure = area_measure(light);
+    // The composite skips a non-finite or non-positive measure on every pixel,
+    // so such a light contributes exactly nothing.
+    if (!finite(measure) || measure <= 0.0) {
+        return false;
+    }
+    // A negative radiance subtracts from the image, so a bound built from
+    // `max(radiance, 0)` is not an upper bound: keep the light.
+    if (!(light.radiance.x >= 0.0) || !(light.radiance.y >= 0.0)
+        || !(light.radiance.z >= 0.0)) {
+        return true;
+    }
+    let radiance = abs(light.radiance.xyz);
+    if (!(radiance.x < 3.0e38) || !(radiance.y < 3.0e38) || !(radiance.z < 3.0e38)) {
+        return true;
+    }
+    return light_cull_area_illuminance_bound(light, bounds, box_min, box_max)
+        >= LIGHT_CULL_AREA_EPSILON;
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let extent = textureDimensions(cull_position_x);
@@ -1912,6 +2122,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let tile_index = id.y * tiles_x + id.x;
     let base = light_cull_tile_word(tile_index);
     let punctual_count = min(params.counts.z, 1024u);
+    let area_count = min(params.flags.y, 1024u);
 
     // The tile bound comes from the positions the composite actually shades,
     // not from a camera frustum: a light outside the frustum of a tile's pixels
@@ -1965,7 +2176,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     // A tile with no covered pixel draws nothing: its record stays empty and the
     // composite never reaches the shading loop for it.
-    if (!covered || punctual_count == 0u) {
+    if (!covered || (punctual_count + area_count) == 0u) {
         light_cull_store(base, 0u);
         return;
     }
@@ -1976,12 +2187,33 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             continue;
         }
         // Overflow is never a truncation: the tile asks for the untouched loop.
-        if (kept == LIGHT_CULL_TILE_CAP) {
+        if (kept == LIGHT_CULL_TOKEN_CAP) {
             light_cull_store(base, LIGHT_CULL_TILE_FULL);
             atomicAdd(&cull_overflow, 1u);
             return;
         }
-        light_cull_store(base + 1u + kept, index);
+        light_cull_store(
+            base + 1u + kept,
+            light_cull_token(LIGHT_CULL_TABLE_PUNCTUAL, index),
+        );
+        kept = kept + 1u;
+    }
+    // Area lights share the same budget and are appended after every punctual, so
+    // the record's order is a total order — (table, index) — and a re-run of the
+    // same frame writes the same bytes.
+    for (var index = 0u; index < area_count; index += 1u) {
+        if (!light_cull_area_is_relevant(lights.areas[index], box_min, box_max)) {
+            continue;
+        }
+        if (kept == LIGHT_CULL_TOKEN_CAP) {
+            light_cull_store(base, LIGHT_CULL_TILE_FULL);
+            atomicAdd(&cull_overflow, 1u);
+            return;
+        }
+        light_cull_store(
+            base + 1u + kept,
+            light_cull_token(LIGHT_CULL_TABLE_AREA, index),
+        );
         kept = kept + 1u;
     }
     light_cull_store(base, kept);
@@ -5245,7 +5477,7 @@ return RegisteredResponse(
             queue.write_buffer(
                 params,
                 cull_offset,
-                bytemuck::cast_slice(&[active, LIGHT_CULL_TILE_CAP, 0, 0]),
+                bytemuck::cast_slice(&[active, LIGHT_CULL_TOKEN_CAP, 0, 0]),
             );
         };
         write_cull(f.pass.params, 0);
@@ -5271,7 +5503,7 @@ return RegisteredResponse(
         // count past the cap and advertises the cull to the shader, so the
         // composite reads the tile list the cull pass writes.
         f._lighting
-            .force_punctual_count_for_test(LIGHT_CULL_TILE_CAP + 1);
+            .force_light_counts_for_test(LIGHT_CULL_TOKEN_CAP + 1, 0);
         let mut pass = f
             ._lighting
             .target_pass(
@@ -5340,6 +5572,191 @@ return RegisteredResponse(
             response_words[..16].iter().any(|word| *word != 0.0),
             "the culled arm must shade a real response"
         );
+    }
+
+    /// Twin of the punctual bit-identity test for the area table.
+    ///
+    /// Two bright rectangles sit close to the single shaded pixel, so the area
+    /// budget keeps both: the cull writes two area tokens, the composite decodes
+    /// them and must reproduce the untouched `0..area_count` loop bit for bit.
+    /// A record that dropped or mis-tagged either token renders unlit and fails.
+    #[test]
+    fn light_cull_area_path_is_bit_identical_to_the_full_loop() {
+        let Some(f) = fixture() else {
+            return;
+        };
+        let queue = f.runtime.queue();
+        let target = f.target;
+        let plan = LightingPlan {
+            tier: prism_render_architecture::lighting::contract::Tier::Balanced,
+            recipes: vec![RecipeId::SpecializedDeterministic],
+            candidate_source: GiCandidateSource::Disabled,
+            partition: Default::default(),
+            budget: Default::default(),
+            rejected: Vec::new(),
+        };
+
+        // The one authored pixel: a valid principled surface at the origin facing
+        // +z, so the composite shades a real response instead of an early exit.
+        let write = |texture, bytes: &[u8]| {
+            queue.write_texture(
+                rhi::TextureWrite {
+                    texture,
+                    mip_level: 0,
+                    origin: [0, 0, 0],
+                    size: Extent3d::new_2d(1, 1),
+                },
+                bytes,
+                rhi::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes.len() as u32),
+                    rows_per_image: Some(1),
+                },
+            );
+        };
+        write(
+            target.normal_texture(),
+            &half_rgba_bytes([0.0, 1.0, 0.0, 1.0]),
+        );
+        write(target.position_x_texture(), &0.0_f32.to_le_bytes());
+        write(target.position_y_texture(), &0.0_f32.to_le_bytes());
+        write(target.position_z_texture(), &0.0_f32.to_le_bytes());
+        write(target.albedo_texture(), &[255, 255, 255, 255]);
+        write(target.surface_id_texture(), &1_u32.to_le_bytes());
+        write(
+            target.surface_data_texture(),
+            &half_rgba_bytes([0.0, 0.0, 0.0, 1.0]),
+        );
+        write(
+            target.surface_material_a_texture(),
+            &half_rgba_bytes([1.0, 0.0, 0.0, -1.0]),
+        );
+        write(
+            target.surface_material_b_texture(),
+            &half_rgba_bytes([0.3, 1.0, 0.0, 0.0]),
+        );
+        write(
+            target.surface_material_c_texture(),
+            &((19_u32 << 24) | 0x008080).to_le_bytes(),
+        );
+
+        // Two rectangles facing the surface from 1 m and 2 m above it. Both are
+        // bright enough that the area bound is far above `LIGHT_CULL_AREA_EPSILON`
+        // at the shaded pixel, so the cull must list both.
+        let areas = [
+            (1.0_f32, 2.0_f32),
+            (2.0_f32, 2.0_f32),
+        ]
+        .iter()
+        .map(|(height, radiance)| crate::lighting::LightingAreaInput {
+            origin: [0.0, *height, 0.0, 0.0],
+            vector_a: [0.0, -1.0, 0.0, 0.0],
+            vector_b: [1.0, 0.0, 0.0, 0.0],
+            vector_c: [0.0, 0.0, 1.0, 0.0],
+            radiance: [*radiance, *radiance, *radiance, 0.0],
+            shape: [0.5, 0.5, 0.0, 0.0],
+            shape_kind: [0, 1, 0, 0],
+        })
+        .collect::<Vec<_>>();
+        queue.write_buffer(
+            f.pass.lights,
+            AREA_LIGHTS_OFFSET,
+            bytemuck::cast_slice(&areas),
+        );
+        // Patch only what this test owns: no punctual lights in the loop, two area
+        // lights in it, and the cull word `light_cull_active` normally writes.
+        // Uniform buffers are not readable on every backend, so the offsets are
+        // spelled out instead of read back.
+        const COUNTS_Z_OFFSET: u64 = 8;
+        const FLAGS_Y_OFFSET: u64 = 20;
+        let cull_offset = PARAM_BYTES - 16;
+        let mut write_cull = |params: prism_render_driver::BufferId, active: u32| {
+            queue.write_buffer(params, COUNTS_Z_OFFSET, &0_u32.to_le_bytes());
+            queue.write_buffer(
+                params,
+                FLAGS_Y_OFFSET,
+                &(areas.len() as u32).to_le_bytes(),
+            );
+            queue.write_buffer(
+                params,
+                cull_offset,
+                bytemuck::cast_slice(&[active, LIGHT_CULL_TOKEN_CAP, 0, 0]),
+            );
+        };
+        write_cull(f.pass.params, 0);
+
+        let mut encoder = CommandEncoder::new();
+        encoder.push_compute_pass(None, composite_commands(f.pass));
+        queue.submit(&[encoder.finish()]);
+        assert!(queue.wait_idle(), "full-loop composite dispatch completes");
+        let full_loop = queue
+            .read_texture_rgba16f(target.texture(), WIDTH, HEIGHT)
+            .expect("full-loop HDR readback must complete");
+        assert!(
+            full_loop[0][..3].iter().any(|value| *value > 0.0),
+            "the fixture must actually be lit by the area lights: {:?}",
+            full_loop[0]
+        );
+
+        // Second arm: the same two rectangles, but the frame publishes an area
+        // count past the cap and advertises the cull, so the composite walks the
+        // token list the cull pass writes.
+        f._lighting
+            .force_light_counts_for_test(0, LIGHT_CULL_TOKEN_CAP + 1);
+        let mut pass = f
+            ._lighting
+            .target_pass(
+                &plan,
+                &target,
+                &f.runtime,
+                [0.0; 3],
+                f.pass
+                    .composite_material_buffers
+                    .expect("published fixture material buffers"),
+                None,
+            )
+            .expect("cull-enabled pass must be admitted");
+        let cull = pass
+            .light_cull
+            .expect("cull-enabled pass owns a tile target");
+        assert_eq!(cull.tile_count, 1, "a 9x7 target is exactly one 16x16 tile");
+        write_cull(pass.params, 1);
+
+        let mut encoder = CommandEncoder::new();
+        encoder.push_compute_pass(
+            None,
+            vec![
+                ComputeCommand::SetPipeline(cull.pipeline),
+                ComputeCommand::SetBindGroup {
+                    index: 0,
+                    bind_group: cull.bind_group,
+                    dynamic_offsets: vec![],
+                },
+                ComputeCommand::Dispatch {
+                    x: cull.workgroups_x(),
+                    y: cull.workgroups_y(),
+                    z: 1,
+                },
+            ],
+        );
+        queue.submit(&[encoder.finish()]);
+        assert!(queue.wait_idle(), "light cull dispatch completes");
+
+        let mut encoder = CommandEncoder::new();
+        encoder.push_compute_pass(None, composite_commands(pass));
+        queue.submit(&[encoder.finish()]);
+        assert!(queue.wait_idle(), "culled composite dispatch completes");
+        let culled = queue
+            .read_texture_rgba16f(target.texture(), WIDTH, HEIGHT)
+            .expect("culled HDR readback must complete");
+
+        for (pixel, (full, culled)) in full_loop.iter().zip(culled.iter()).enumerate() {
+            assert_eq!(
+                full.map(f32::to_bits),
+                culled.map(f32::to_bits),
+                "pixel {pixel}: the area token path must reproduce the full loop bit for bit"
+            );
+        }
     }
 
     #[test]
@@ -7816,7 +8233,7 @@ fn create_light_cull_target<D: RenderDevice>(
         tiles_x,
         tiles_y,
         tile_count,
-        cap: LIGHT_CULL_TILE_CAP,
+        cap: LIGHT_CULL_TOKEN_CAP,
     }
 }
 
@@ -8020,10 +8437,12 @@ struct PreparedLightingFrame {
     candidate_source: GiCandidateSource,
     execution_flags: u32,
     /// Punctual lights in the published table. The light-cull pass is gated on
-    /// this: at or below [`LIGHT_CULL_TILE_CAP`] every tile would list every
-    /// light anyway, so the frame keeps the untouched full loop and stays
-    /// bit-identical.
+    /// this and [`Self::area_count`]: at or below [`LIGHT_CULL_TOKEN_CAP`] every
+    /// tile would list every light anyway, so the frame keeps the untouched full
+    /// loops and stays bit-identical.
     punctual_count: u32,
+    /// Area lights in the published table; they share the punctual token budget.
+    area_count: u32,
 }
 
 #[derive(Default)]
@@ -8117,7 +8536,7 @@ fn lighting_execution_flags(plan: &LightingPlan) -> u32 {
 /// Whether this frame dispatches the light-cull pass.
 ///
 /// Two conditions, and the second is the acceptance contract: at or below
-/// [`LIGHT_CULL_TILE_CAP`] punctual lights a 64-entry tile list is provably
+/// [`LIGHT_CULL_TOKEN_CAP`] punctual lights a 64-entry tile list is provably
 /// lossless but still costs a dispatch, a read and an indirection per pixel, so
 /// the frame keeps the untouched full loop instead — same shader, same light
 /// order, same `to_bits()` output. The direct lane must also be running;
@@ -8127,9 +8546,18 @@ fn lighting_execution_flags(plan: &LightingPlan) -> u32 {
 /// The decision is published to the shader in `params.cull.x` by the same
 /// caller that writes `params.counts`, so the composite and the dispatcher can
 /// never disagree.
-pub(crate) fn light_cull_active(execution_flags: u32, punctual_count: u32) -> bool {
+///
+/// Punctual and area lights share one token budget, so the gate is their sum.
+/// Directional lights are excluded: they never take a token, so they can never
+/// push a tile into overflow.
+pub(crate) fn light_cull_active(
+    execution_flags: u32,
+    punctual_count: u32,
+    area_count: u32,
+) -> bool {
     const DIRECT_LANE: u32 = 1;
-    execution_flags & DIRECT_LANE != 0 && punctual_count > LIGHT_CULL_TILE_CAP
+    execution_flags & DIRECT_LANE != 0
+        && punctual_count.saturating_add(area_count) > LIGHT_CULL_TOKEN_CAP
 }
 
 fn validate_radiance_capacity(
@@ -8510,11 +8938,12 @@ where
         }
         let surface_count = staged.surfaces.len() as u32;
         let execution_flags = lighting_execution_flags(plan);
-        // The tile list only pays off once a tile cannot list every punctual
-        // light. Below the cap the composite's per-pixel loop and the tile loop
+        // The tile list only pays off once a tile cannot list every ranged
+        // light. Below the cap the composite's per-pixel loops and the tile loops
         // would visit the same lights in the same order, so the frame keeps the
-        // untouched loop, dispatches no cull pass and stays bit-identical.
-        let light_cull = light_cull_active(execution_flags, punctual_count as u32);
+        // untouched loops, dispatches no cull pass and stays bit-identical.
+        let light_cull =
+            light_cull_active(execution_flags, punctual_count as u32, area_count as u32);
         let params = GpuLightingParams {
             counts: [
                 surface_count,
@@ -8532,7 +8961,7 @@ where
                     .map_or(0, |packed| packed.len() as u32),
             ],
             stylized: inputs.stylized,
-            cull: [u32::from(light_cull), LIGHT_CULL_TILE_CAP, 0, 0],
+            cull: [u32::from(light_cull), LIGHT_CULL_TOKEN_CAP, 0, 0],
         };
         queue.write_buffer(bundle.params, 0, bytes_of(&params));
         if !staged.surfaces.is_empty() {
@@ -8571,6 +9000,7 @@ where
             candidate_source: plan.candidate_source,
             execution_flags,
             punctual_count: punctual_count as u32,
+            area_count: area_count as u32,
         };
         Ok(())
     }
@@ -8845,14 +9275,18 @@ where
             Some(view) => self.pass_for_view(plan, view)?,
             None => self.pass(plan)?,
         };
-        // The list is only worth a dispatch once a tile cannot hold every
-        // punctual light; below the cap the composite keeps its untouched loop.
+        // The list is only worth a dispatch once a tile cannot hold every ranged
+        // light; below the cap the composite keeps its untouched loops.
         let light_cull_requested = {
             let prepared = self
                 .prepared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            light_cull_active(prepared.execution_flags, prepared.punctual_count)
+            light_cull_active(
+                prepared.execution_flags,
+                prepared.punctual_count,
+                prepared.area_count,
+            )
         };
         let bundle = self.bundle.current();
         let device = runtime.device_handle();
@@ -9022,15 +9456,22 @@ where
     /// Returns the only target-aware production pass. Its material bindings
     /// must reference one completion-published canonical generation; the
     /// optional source is used only for registered response programs.
-    /// Test-only seam: publishes a punctual count larger than the staged light
-    /// table, so a GPU test can exercise the Forward+ cull path on a small
+    /// Test-only seam: publishes light counts larger than the staged light
+    /// tables, so a GPU test can exercise the Forward+ cull path on a small
     /// fixture without staging hundreds of real emitters.
+    ///
+    /// The counts only move the *gate* and the shader's loop bounds; the tables
+    /// themselves still hold the staged entries, which is exactly what a test
+    /// wants when it stages a handful of lights and asks the composite to walk
+    /// the culled path.
     #[cfg(test)]
-    pub(crate) fn force_punctual_count_for_test(&self, punctual_count: u32) {
-        self.prepared
+    pub(crate) fn force_light_counts_for_test(&self, punctual_count: u32, area_count: u32) {
+        let mut prepared = self
+            .prepared
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .punctual_count = punctual_count;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prepared.punctual_count = punctual_count;
+        prepared.area_count = area_count;
     }
 
     pub(crate) fn target_pass(

@@ -77,18 +77,29 @@ pub struct RenderFrameStats {
     pub trace_gpu_dispatches_recorded: u64,
     /// Forward+ light-cull dispatches recorded into host frame graphs.
     ///
-    /// Zero for every frame whose punctual light count is at or below one tile's
-    /// list capacity: those frames run the untouched composite loop and dispatch
-    /// nothing extra, so a rising value is exactly "the cull path engaged".
+    /// Zero for every frame whose *ranged* light count (punctual plus area) is at
+    /// or below one tile's token capacity: those frames run the untouched
+    /// composite loops and dispatch nothing extra, so a rising value is exactly
+    /// "the cull path engaged".
     pub light_cull_passes_recorded: u64,
-    /// Tiles that fell back to the full punctual loop in the latest culled frame.
+    /// Tiles that fell back to the full light loops in the latest culled frame.
     ///
     /// `None` means the reading was not taken. The counter lives on the GPU
     /// (`LightingGpuPass::light_cull_overflow_counter`) and the engine never
     /// waits for it, so this field is filled only by a host that reads the
     /// buffer after the submission completes. The fallback itself is always
-    /// correct: an overflowing tile keeps every punctual light.
+    /// correct: an overflowing tile keeps every punctual and every area light.
     pub light_cull_overflow_tiles: Option<u32>,
+    /// Illuminance budget an area light must fall below to be culled this frame.
+    ///
+    /// `0.0` when the frame dispatched no cull pass. Otherwise it is
+    /// [`crate::lighting_gpu::LIGHT_CULL_AREA_EPSILON`], repeated here because it
+    /// is the only number a reader needs to translate "the area cull ran" into
+    /// "no dropped area light could add more than this to a pixel of its tile":
+    /// the cull pass drops an area light only when
+    /// `luminance(radiance) * measure / d^2` — an upper bound of the composite's
+    /// four sub-samples — is below it.
+    pub light_cull_area_epsilon: f32,
     /// Ember graph inputs successfully uploaded during preparation.
     pub ember_graphs_updated: u64,
     /// Ember updates that kept an older valid graph resident.
@@ -226,6 +237,7 @@ impl Default for RenderFrameStats {
             trace_gpu_dispatches_recorded: 0,
             light_cull_passes_recorded: 0,
             light_cull_overflow_tiles: None,
+            light_cull_area_epsilon: 0.0,
             ember_graphs_updated: 0,
             ember_graphs_preserved: 0,
             ember_initial_failures: 0,
