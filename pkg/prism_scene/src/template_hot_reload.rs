@@ -97,6 +97,7 @@ use crate::nested_runtime::{
     NestedInstantiateError, NestedSceneProvider, NestedSpawnLimits, SceneTreeSpawn,
 };
 use crate::residency::ResidencyTier;
+use crate::row_diff::{diff_rows, RowChangeSet, RowDiffBudget, RowDiffReject, RowWidths};
 use crate::template::TemplateError;
 use crate::template_view::TemplateView;
 
@@ -479,6 +480,15 @@ pub struct ReloadRequest<'a, 'view> {
     pub limits: NestedSpawnLimits,
     /// How a component-set change is absorbed.
     pub component_change: ComponentChangePolicy,
+    /// Row layout ABI for the row-level diff, if one is wanted.
+    ///
+    /// `None` means "no row-level metadata": the plan then answers at whole-group
+    /// granularity, exactly as before this module existed. Supplying the table
+    /// the materializer was registered with adds a [`RowChangeSet`] to the plan
+    /// which names the rows that provably need no rewrite.
+    pub row_widths: Option<&'a RowWidths>,
+    /// Bounds for the row-level diff, checked before any row is hashed.
+    pub row_budget: RowDiffBudget,
 }
 
 /// The schema [`ReloadRequest::new`] starts from: nothing declared.
@@ -503,6 +513,8 @@ impl<'a, 'view> ReloadRequest<'a, 'view> {
             budget: ReloadBudget::default(),
             limits: NestedSpawnLimits::default(),
             component_change: ComponentChangePolicy::Migrate,
+            row_widths: None,
+            row_budget: RowDiffBudget::default(),
         }
     }
 
@@ -536,6 +548,30 @@ impl<'a, 'view> ReloadRequest<'a, 'view> {
     #[must_use]
     pub fn with_component_change(mut self, policy: ComponentChangePolicy) -> Self {
         self.component_change = policy;
+        self
+    }
+
+    /// Requests row-level change metadata, using `widths` as the row ABI.
+    ///
+    /// The table must declare the same [`RowLayout`](crate::materialize::RowLayout)
+    /// the columns were baked with. A column whose component is absent, or whose
+    /// declared width does not divide its payload into whole rows, is reported as
+    /// a fallback and marked as a whole group — never guessed at.
+    #[must_use]
+    pub fn with_row_widths(mut self, widths: &'a RowWidths) -> Self {
+        self.row_widths = Some(widths);
+        self
+    }
+
+    /// Sets the row-diff budget. Ignored unless [`with_row_widths`](Self::with_row_widths)
+    /// supplied a table.
+    ///
+    /// Exhausting a bound rejects the whole plan
+    /// ([`ReloadRejectReason::RowBudget`]) instead of returning partial row
+    /// metadata, and the check runs on metadata before a single row is hashed.
+    #[must_use]
+    pub fn with_row_budget(mut self, budget: RowDiffBudget) -> Self {
+        self.row_budget = budget;
         self
     }
 }
@@ -641,6 +677,7 @@ pub struct ReloadPlan {
     limits: NestedSpawnLimits,
     instances: Vec<ReloadInstancePlan>,
     cost: ReloadCost,
+    row_diff: Option<RowChangeSet>,
 }
 
 impl ReloadPlan {
@@ -680,6 +717,19 @@ impl ReloadPlan {
     #[must_use]
     pub const fn cost(&self) -> ReloadCost {
         self.cost
+    }
+
+    /// Row-level change metadata, present only when
+    /// [`ReloadRequest::with_row_widths`] supplied a row ABI.
+    ///
+    /// The metadata is *advisory for the caller's write set*: a row it reports
+    /// as unchanged needs no rewrite, and a group it reports as a fallback must
+    /// be rewritten whole. The instance classification is unaffected — a plan
+    /// that says [`UpdateClass::InPlace`] for an instance still does, and a
+    /// caller that ignores this record gets exactly the pre-row-diff behavior.
+    #[must_use]
+    pub const fn row_diff(&self) -> Option<&RowChangeSet> {
+        self.row_diff.as_ref()
     }
 
     /// Number of surviving instances in the plan.
@@ -787,6 +837,15 @@ pub enum ReloadRejectReason {
         planned: usize,
         /// Instances the caller provided.
         provided: usize,
+    },
+    /// The requested row-level diff exhausted a [`RowDiffBudget`] bound.
+    ///
+    /// Checked before the instance loop because the bound is plan-global, so
+    /// this rejection always carries `instance: 0`. No partial row metadata is
+    /// ever produced.
+    RowBudget {
+        /// The refused diff: which bound, its value, and what was needed.
+        reject: RowDiffReject,
     },
 }
 
@@ -1138,6 +1197,22 @@ pub fn plan_hot_reload(
     validate_schema(request.previous, request.previous_schema)?;
     validate_schema(request.next, request.next_schema)?;
 
+    // The row-level diff is priced and refused before the instance loop: its
+    // bound is plan-global, so there is no instance to blame and nothing has
+    // been built yet.
+    let row_diff = match request.row_widths {
+        Some(widths) => Some(
+            diff_rows(
+                &request.previous.plan,
+                &request.next.plan,
+                widths,
+                request.row_budget,
+            )
+            .map_err(|reject| ReloadReject::new(0, ReloadRejectReason::RowBudget { reject }))?,
+        ),
+        None => None,
+    };
+
     let structure = StructureDelta::between(request.previous, request.next);
     let locals = view_locals(request.next);
     let nested = nested_locals(request.next);
@@ -1220,6 +1295,7 @@ pub fn plan_hot_reload(
         limits: request.limits,
         instances,
         cost,
+        row_diff,
     })
 }
 

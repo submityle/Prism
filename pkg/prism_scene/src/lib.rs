@@ -95,6 +95,8 @@ pub mod reload;
 pub mod remap;
 pub mod residency;
 #[cfg(feature = "materialize")]
+pub mod row_diff;
+#[cfg(feature = "materialize")]
 pub mod runtime;
 pub mod schema;
 pub mod spatial_index;
@@ -184,6 +186,11 @@ pub use reload::{
 };
 pub use remap::RemapTable;
 pub use residency::{ResidencyPlan, ResidencyTier};
+#[cfg(feature = "materialize")]
+pub use row_diff::{
+    diff_rows, row_digest, RowChangeSet, RowCounts, RowDiffBudget, RowDiffCost, RowDiffReject,
+    RowDiffScope, RowFallback, RowFallbackKind, RowGroupDiff, RowWidths,
+};
 #[cfg(feature = "materialize")]
 pub use runtime::{spawn_scene, spawn_scene_with_registry, SceneSpawnError};
 pub use schema::{SchemaMigration, SchemaMigrationError, SchemaMigrationRegistry};
@@ -413,3 +420,7 @@ mod template_hot_reload_tests;
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/spatial_index.rs"]
 mod spatial_index_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/row_diff.rs"]
+mod row_diff_tests;
