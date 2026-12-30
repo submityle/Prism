@@ -58,12 +58,46 @@
 //! `demand_count + starvation_deadline + pipeline` bound instead of assuming
 //! it.
 //!
+//! # Speculative prefetch
+//!
+//! Phase ① also derives a speculative queue when
+//! [`StreamingPrefetchConfig::enabled`] is set. The driver keeps the last
+//! [`StreamingPrefetchConfig::trend_window`] observer poses and reduces them to
+//! a per-axis sign, so the trend of this tick is `sign(latest - oldest)` on
+//! `x`, `y` and `z`. The candidates are `observer + k * trend` for
+//! `k in 1..=depth`, skipping every sector that is already demanded or already
+//! queued. A motionless observer has a zero trend and therefore prefetches
+//! nothing.
+//!
+//! The queue has its own budget — `max_submissions_per_tick`, `max_in_flight`,
+//! `max_bytes_per_tick` and `max_queued` — and its own scheduler key
+//! `(promoted, age, distance, sector)`. A prefetch therefore never consumes a
+//! submission slot the demand lanes were promised, which is what makes the
+//! no-starvation argument above hold *independently* of prefetch pressure: the
+//! demand proof only ever talks about one budget.
+//!
+//! Yielding is explicit. `yield_prefetch_to_demands` runs before phase ② and
+//! cancels at most one in-flight prefetch read per waiting real demand,
+//! farthest candidate first with the sector as tie break. A candidate is
+//! *promoted* once it reaches its own
+//! [`StreamingPrefetchConfig::starvation_deadline`] and is exempt from
+//! preemption from then on. Because each preemption increments a saturating
+//! counter, one candidate is preempted at most `starvation_deadline` times;
+//! afterwards it competes only inside the prefetch quota, which admits at least
+//! one submission per tick, so it is served within
+//! `starvation_deadline + ceil(max_queued / max_submissions_per_tick)` ticks.
+//! A candidate that stays unclaimed for `max(hit_window_ticks,
+//! starvation_deadline)` ticks is evicted as *waste* instead, and waste, hit
+//! and preemption are all counted, so misprediction is visible rather than
+//! silently queued.
+//!
 //! # Determinism
 //!
 //! Every queue is a [`BTreeMap`] or a sorted slice and every comparator is a
 //! total order ending in the sector identity or the tree key, so two runs of
 //! the same input sequence produce field-for-field identical
-//! [`StreamingTickStats`] values. No hash iteration order is ever observed.
+//! [`StreamingTickStats`] values, including every prefetch counter. No hash
+//! iteration order is ever observed.
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -278,6 +312,7 @@ pub struct StreamingCellRequest {
     range: Option<ByteRange>,
     lane: StreamingLane,
     priority_score: u64,
+    prefetch: bool,
 }
 
 impl StreamingCellRequest {
@@ -289,6 +324,7 @@ impl StreamingCellRequest {
             range: None,
             lane: StreamingLane::Speculative,
             priority_score: 0,
+            prefetch: false,
         }
     }
 
@@ -310,6 +346,17 @@ impl StreamingCellRequest {
     #[must_use]
     pub const fn with_priority_score(mut self, score: u64) -> Self {
         self.priority_score = score;
+        self
+    }
+
+    /// Marks the read as speculative prefetch rather than a real demand.
+    ///
+    /// A provider uses this to keep speculative bytes out of the demand
+    /// accounting: an adapter maps a prefetched read onto the lowest priority
+    /// band and reserves it from the independent prefetch pool.
+    #[must_use]
+    pub const fn with_prefetch(mut self, prefetch: bool) -> Self {
+        self.prefetch = prefetch;
         self
     }
 
@@ -335,6 +382,12 @@ impl StreamingCellRequest {
     #[must_use]
     pub const fn priority_score(self) -> u64 {
         self.priority_score
+    }
+
+    /// Whether this read is speculative prefetch instead of a real demand.
+    #[must_use]
+    pub const fn prefetch(self) -> bool {
+        self.prefetch
     }
 }
 
@@ -558,6 +611,225 @@ impl Default for StreamingTickBudget {
     }
 }
 
+/// Sizing and admission rules of the speculative prefetch layer.
+///
+/// The whole layer is off by [`Self::DEFAULT`], so a driver that never asks for
+/// prefetch behaves exactly like one built before this layer existed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingPrefetchConfig {
+    /// Whether phase ① derives candidates and phase ② submits them at all.
+    pub enabled: bool,
+    /// How many sectors ahead of the observer the trend is followed.
+    pub depth: u64,
+    /// How many observer poses the trend is reduced over; `0` disables it.
+    pub trend_window: usize,
+    /// Maximum prefetch reads submitted in one tick.
+    pub max_submissions_per_tick: usize,
+    /// Maximum prefetch reads in flight at once, across ticks.
+    pub max_in_flight: usize,
+    /// Maximum prefetched sectors queued at once.
+    pub max_queued: usize,
+    /// Maximum declared prefetch bytes submitted in one tick.
+    pub max_bytes_per_tick: u64,
+    /// Declared byte cost of one prefetched sector without an explicit range.
+    pub bytes_per_sector: u64,
+    /// Ticks an unclaimed candidate may wait before it is evicted as waste.
+    pub hit_window_ticks: u64,
+    /// Ticks after which a candidate is promoted and becomes unpreemptable.
+    pub starvation_deadline: u64,
+}
+
+impl StreamingPrefetchConfig {
+    /// Three sectors deep, two-pose trend, two submissions and four reads in
+    /// flight per tick, twelve queued candidates, a 512 KiB tick budget, a
+    /// 64 KiB per-sector estimate, a twelve tick hit window and a four tick
+    /// starvation deadline. Prefetch is **disabled**; a host enables it with
+    /// [`Self::new`].
+    pub const DEFAULT: Self = Self {
+        enabled: false,
+        depth: 3,
+        trend_window: 2,
+        max_submissions_per_tick: 2,
+        max_in_flight: 4,
+        max_queued: 12,
+        max_bytes_per_tick: 512 * 1024,
+        bytes_per_sector: 64 * 1024,
+        hit_window_ticks: 12,
+        starvation_deadline: 4,
+    };
+
+    /// Enables prefetch and sets the four sizing knobs a host always picks.
+    #[must_use]
+    pub const fn new(
+        depth: u64,
+        trend_window: usize,
+        max_submissions_per_tick: usize,
+        max_in_flight: usize,
+    ) -> Self {
+        Self {
+            enabled: true,
+            depth,
+            trend_window,
+            max_submissions_per_tick,
+            max_in_flight,
+            ..Self::DEFAULT
+        }
+    }
+
+    /// Sets the per-tick declared prefetch byte budget.
+    #[must_use]
+    pub const fn with_max_bytes_per_tick(mut self, max_bytes_per_tick: u64) -> Self {
+        self.max_bytes_per_tick = max_bytes_per_tick;
+        self
+    }
+
+    /// Sets the declared byte cost of one prefetched sector.
+    #[must_use]
+    pub const fn with_bytes_per_sector(mut self, bytes_per_sector: u64) -> Self {
+        self.bytes_per_sector = bytes_per_sector;
+        self
+    }
+
+    /// Sets the maximum number of queued candidates.
+    #[must_use]
+    pub const fn with_max_queued(mut self, max_queued: usize) -> Self {
+        self.max_queued = max_queued;
+        self
+    }
+
+    /// Sets how long an unclaimed candidate is kept.
+    #[must_use]
+    pub const fn with_hit_window(mut self, hit_window_ticks: u64) -> Self {
+        self.hit_window_ticks = hit_window_ticks;
+        self
+    }
+
+    /// Sets when a candidate stops being preemptable.
+    #[must_use]
+    pub const fn with_starvation_deadline(mut self, starvation_deadline: u64) -> Self {
+        self.starvation_deadline = starvation_deadline;
+        self
+    }
+
+    /// Hit window actually used, floored by the starvation deadline.
+    ///
+    /// The floor is what keeps the published service bound honest: a candidate
+    /// that is promoted at `starvation_deadline` is never evicted before it had
+    /// its unpreemptable turn, whatever window the caller configured.
+    #[must_use]
+    pub const fn effective_hit_window(&self) -> u64 {
+        if self.hit_window_ticks > self.starvation_deadline {
+            self.hit_window_ticks
+        } else {
+            self.starvation_deadline
+        }
+    }
+
+    /// Ticks within which a queued candidate is either served or evicted.
+    ///
+    /// `starvation_deadline + ceil(max_queued / max_submissions_per_tick)`; the
+    /// per-tick cap is floored at one so the ceiling is always finite.
+    #[must_use]
+    pub const fn service_bound_ticks(&self) -> u64 {
+        let per_tick = if self.max_submissions_per_tick == 0 {
+            1
+        } else {
+            self.max_submissions_per_tick as u64
+        };
+        let queued = self.max_queued as u64;
+        let bursts = if queued.is_multiple_of(per_tick) {
+            queued / per_tick
+        } else {
+            queued / per_tick + 1
+        };
+        self.starvation_deadline.saturating_add(bursts)
+    }
+}
+
+impl Default for StreamingPrefetchConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Cumulative counters and gauges of the speculative prefetch layer.
+///
+/// Every field is a plain number so that two ticks compare with `==`, which is
+/// how the determinism test compares whole tick sequences.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamingPrefetchSnapshot {
+    /// Whether the layer was enabled for the tick that produced this snapshot.
+    pub enabled: bool,
+    /// Prefetch reads submitted since the driver was created.
+    pub issued: u64,
+    /// Prefetched sectors a real demand adopted.
+    pub hits: u64,
+    /// Hits whose read was still in flight when the demand adopted it.
+    pub adopted_in_flight: u64,
+    /// Hits whose payload was already backfilled when the demand adopted it.
+    pub adopted_ready: u64,
+    /// Candidates evicted unclaimed after the hit window.
+    pub wasted: u64,
+    /// In-flight prefetch reads cancelled to yield to a real demand.
+    pub preempted: u64,
+    /// Candidates dropped because the provider rejected the read.
+    pub failed: u64,
+    /// Candidates not queued because the queue was already full.
+    pub skipped: u64,
+    /// Declared bytes of every submitted prefetch read.
+    pub bytes_issued: u64,
+    /// Declared bytes of every evicted candidate.
+    pub bytes_wasted: u64,
+    /// Candidates waiting for a submission slot.
+    pub pending: usize,
+    /// Prefetch reads in flight.
+    pub in_flight: usize,
+    /// Prefetched payloads waiting to be claimed by a demand.
+    pub ready: usize,
+    /// Prefetch submissions of the tick that produced this snapshot.
+    pub submissions_this_tick: u64,
+    /// Declared prefetch bytes of the tick that produced this snapshot.
+    pub bytes_this_tick: u64,
+    /// Per-tick submission share in force.
+    pub max_submissions_per_tick: usize,
+    /// In-flight share in force.
+    pub max_in_flight: usize,
+    /// Per-tick byte share in force.
+    pub max_bytes_per_tick: u64,
+}
+
+impl StreamingPrefetchSnapshot {
+    /// Shares of `issued` that were adopted by a real demand, in basis points.
+    ///
+    /// `None` means nothing was prefetched yet, which is different from a zero
+    /// hit rate.
+    #[must_use]
+    pub fn hit_rate_basis_points(&self) -> Option<u32> {
+        basis_points(self.hits, self.issued)
+    }
+
+    /// Shares of `issued` that were evicted unclaimed, in basis points.
+    #[must_use]
+    pub fn waste_rate_basis_points(&self) -> Option<u32> {
+        basis_points(self.wasted, self.issued)
+    }
+
+    /// Whether any prefetch read is still owned by the layer.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.pending == 0 && self.in_flight == 0 && self.ready == 0
+    }
+}
+
+/// `part / whole` in basis points, saturating instead of wrapping.
+fn basis_points(part: u64, whole: u64) -> Option<u32> {
+    if whole == 0 {
+        return None;
+    }
+    let scaled = u64::from(u32::MAX).min(part.saturating_mul(10_000) / whole);
+    Some(scaled as u32)
+}
+
 /// Observer pose, demand rules and per-tick budgets in one value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StreamingTickConfig {
@@ -567,6 +839,8 @@ pub struct StreamingTickConfig {
     pub rules: StreamingDemandRules,
     /// Per-tick budgets.
     pub budget: StreamingTickBudget,
+    /// Speculative prefetch rules.
+    pub prefetch: StreamingPrefetchConfig,
 }
 
 impl StreamingTickConfig {
@@ -580,7 +854,15 @@ impl StreamingTickConfig {
             observer,
             rules,
             budget,
+            prefetch: StreamingPrefetchConfig::DEFAULT,
         }
+    }
+
+    /// Replaces the prefetch rules.
+    #[must_use]
+    pub const fn with_prefetch(mut self, prefetch: StreamingPrefetchConfig) -> Self {
+        self.prefetch = prefetch;
+        self
     }
 }
 
@@ -590,6 +872,7 @@ impl Default for StreamingTickConfig {
             observer: ObserverPose::new(SectorId::new(0, 0, 0, 0)),
             rules: StreamingDemandRules::DEFAULT,
             budget: StreamingTickBudget::DEFAULT,
+            prefetch: StreamingPrefetchConfig::DEFAULT,
         }
     }
 }
@@ -684,6 +967,26 @@ pub struct StreamingTickStats {
     pub commit_attempted: bool,
     /// Persistence sequence replayed by the committed transaction, if any.
     pub persistence_snapshot: Option<u64>,
+    /// Prefetch candidates queued in phase ①, ascending.
+    pub prefetch_candidates: Vec<SectorId>,
+    /// Prefetch reads submitted in phase ②, in submission order.
+    pub prefetch_submitted: Vec<SectorId>,
+    /// Prefetch payloads backfilled in phase ③, ascending.
+    pub prefetch_completed: Vec<SectorId>,
+    /// Prefetched sectors a real demand adopted in phase ①, ascending.
+    pub prefetch_hits: Vec<SectorId>,
+    /// Prefetched sectors evicted unclaimed in phase ①, ascending.
+    pub prefetch_wasted: Vec<SectorId>,
+    /// In-flight prefetch reads cancelled to yield to a demand, in cancel order.
+    pub prefetch_preempted: Vec<SectorId>,
+    /// Candidates waiting for a submission slot when phase ③ ended.
+    pub prefetch_pending: usize,
+    /// Prefetch reads in flight when phase ③ ended.
+    pub prefetch_in_flight: usize,
+    /// Prefetched payloads waiting to be claimed when phase ③ ended.
+    pub prefetch_ready: usize,
+    /// Cumulative prefetch counters plus the share usage of this tick.
+    pub prefetch: StreamingPrefetchSnapshot,
 }
 
 /// What one streaming tick produced.
@@ -825,6 +1128,81 @@ impl DemandEntry {
     }
 }
 
+/// Driver-local queue entry of one speculative prefetch candidate.
+#[derive(Debug)]
+struct PrefetchEntry {
+    /// Distance to the observer when the candidate was derived.
+    distance: u64,
+    /// Tick the candidate was derived in; only used for the hit window.
+    issued_tick: u64,
+    /// Ticks the candidate has been queued.
+    age_ticks: u64,
+    /// Times an in-flight read of this candidate was cancelled for a demand.
+    preemptions: u32,
+    /// Whether the candidate reached its own starvation deadline.
+    promoted: bool,
+    /// Queue state.
+    state: StreamingSectorState,
+    /// Token of the in-flight read, if any.
+    token: Option<u64>,
+    /// Handle of the backfilled payload, if any.
+    handle: Option<StreamingCellHandle>,
+    /// Declared byte cost of the read.
+    bytes: u64,
+    /// Consecutive failures recorded for this candidate.
+    failures: u32,
+    /// First tick the candidate is eligible again.
+    retry_at: u64,
+}
+
+impl PrefetchEntry {
+    fn new(distance: u64, bytes: u64, tick: u64) -> Self {
+        Self {
+            distance,
+            issued_tick: tick,
+            age_ticks: 0,
+            preemptions: 0,
+            promoted: false,
+            state: StreamingSectorState::Pending,
+            token: None,
+            handle: None,
+            bytes,
+            failures: 0,
+            retry_at: tick,
+        }
+    }
+
+    /// Scheduler key: promoted candidates first, then the oldest, then the
+    /// nearest, then the sector identity as the final tie break.
+    ///
+    /// Nearest-first inside the prefetch quota is deliberate: a nearer candidate
+    /// is the one the observer is about to demand, so the same quota buys more
+    /// real hits.
+    fn sort_key(&self, sector: SectorId) -> (Reverse<bool>, Reverse<u64>, u64, SectorId) {
+        (
+            Reverse(self.promoted),
+            Reverse(self.age_ticks),
+            self.distance,
+            sector,
+        )
+    }
+}
+
+/// Cumulative counters of the prefetch layer, kept on the driver.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PrefetchTotals {
+    issued: u64,
+    hits: u64,
+    adopted_in_flight: u64,
+    adopted_ready: u64,
+    wasted: u64,
+    preempted: u64,
+    failed: u64,
+    skipped: u64,
+    bytes_issued: u64,
+    bytes_wasted: u64,
+}
+
 /// Deterministic streaming tick driver over one scene host.
 ///
 /// The driver owns the scene host, a read-only view of the tree ledger and an
@@ -843,6 +1221,11 @@ where
     io: I,
     config: StreamingTickConfig,
     demands: BTreeMap<SectorId, DemandEntry>,
+    prefetch: BTreeMap<SectorId, PrefetchEntry>,
+    prefetch_totals: PrefetchTotals,
+    prefetch_tick_submissions: u64,
+    prefetch_tick_bytes: u64,
+    trend: Vec<SectorId>,
     read_ranges: BTreeMap<SectorId, ByteRange>,
     tick: u64,
 }
@@ -876,6 +1259,11 @@ where
             io,
             config,
             demands: BTreeMap::new(),
+            prefetch: BTreeMap::new(),
+            prefetch_totals: PrefetchTotals::default(),
+            prefetch_tick_submissions: 0,
+            prefetch_tick_bytes: 0,
+            trend: Vec::new(),
             read_ranges: BTreeMap::new(),
             tick: 0,
         }
@@ -932,9 +1320,19 @@ where
         self.config
     }
 
+    /// Prefetch rules currently in force.
+    pub fn prefetch_config(&self) -> StreamingPrefetchConfig {
+        self.config.prefetch
+    }
+
     /// Replaces the config; takes effect on the next tick.
     pub fn set_config(&mut self, config: StreamingTickConfig) {
         self.config = config;
+        if !self.config.prefetch.enabled {
+            // A disabled layer owns neither a read nor a queue entry, so
+            // switching it off must not leak a provider slot.
+            self.clear_prefetch();
+        }
     }
 
     /// Moves the observer, which re-derives the lanes of the next tick.
@@ -978,6 +1376,71 @@ where
         self.demands.len()
     }
 
+    /// Queued prefetch candidates, ascending.
+    pub fn prefetch_sectors(&self) -> Vec<SectorId> {
+        self.prefetch.keys().copied().collect()
+    }
+
+    /// Number of queued prefetch candidates.
+    pub fn prefetch_count(&self) -> usize {
+        self.prefetch.len()
+    }
+
+    /// Cumulative prefetch counters plus the current queue gauges.
+    pub fn prefetch_snapshot(&self) -> StreamingPrefetchSnapshot {
+        let totals = self.prefetch_totals;
+        let mut pending = 0usize;
+        let mut in_flight = 0usize;
+        let mut ready = 0usize;
+        for entry in self.prefetch.values() {
+            match entry.state {
+                StreamingSectorState::Pending => pending = pending.saturating_add(1),
+                StreamingSectorState::InFlight => in_flight = in_flight.saturating_add(1),
+                StreamingSectorState::Ready => ready = ready.saturating_add(1),
+            }
+        }
+        let config = self.config.prefetch;
+        StreamingPrefetchSnapshot {
+            enabled: config.enabled,
+            issued: totals.issued,
+            hits: totals.hits,
+            adopted_in_flight: totals.adopted_in_flight,
+            adopted_ready: totals.adopted_ready,
+            wasted: totals.wasted,
+            preempted: totals.preempted,
+            failed: totals.failed,
+            skipped: totals.skipped,
+            bytes_issued: totals.bytes_issued,
+            bytes_wasted: totals.bytes_wasted,
+            pending,
+            in_flight,
+            ready,
+            submissions_this_tick: self.prefetch_tick_submissions,
+            bytes_this_tick: self.prefetch_tick_bytes,
+            max_submissions_per_tick: config.max_submissions_per_tick,
+            max_in_flight: config.max_in_flight,
+            max_bytes_per_tick: config.max_bytes_per_tick,
+        }
+    }
+
+    /// Drops the whole prefetch queue, cancelling reads and releasing payloads.
+    ///
+    /// An explicit drop is a policy change, not a misprediction, so it is not
+    /// booked as waste.
+    pub fn clear_prefetch(&mut self) {
+        let entries: Vec<PrefetchEntry> =
+            core::mem::take(&mut self.prefetch).into_values().collect();
+        for entry in entries {
+            if let Some(token) = entry.token {
+                self.io.cancel(token);
+            }
+            if let Some(handle) = entry.handle {
+                self.io.release(handle);
+            }
+        }
+        self.trend.clear();
+    }
+
     /// Observable snapshot of every demand, ordered by sector.
     pub fn demands(&self) -> Vec<StreamingSectorDemand> {
         self.demands
@@ -1019,10 +1482,14 @@ where
             ..StreamingTickStats::default()
         };
 
+        self.track_trend();
         self.derive_demands(demanded, tick, &mut stats);
+        self.derive_prefetch(tick, &mut stats);
+        self.yield_prefetch_to_demands(tick, &mut stats);
         stats.phases.push(StreamingTickPhase::Demand);
 
         self.admit_io(tick, &mut stats);
+        self.admit_prefetch(tick, &mut stats);
         stats.phases.push(StreamingTickPhase::IoAdmission);
 
         self.backfill(tick, &mut stats);
@@ -1100,6 +1567,43 @@ where
 
         let observer = self.config.observer.sector;
         let rules = self.config.rules;
+
+        // A prefetched sector that a real demand now asks for is transferred
+        // instead of re-read: the queue entry, its token or its payload move
+        // over, so an in-flight prefetch becomes a demand read without a second
+        // submission and a backfilled prefetch can even commit in this tick.
+        let hits: Vec<SectorId> = unique
+            .iter()
+            .copied()
+            .filter(|sector| self.prefetch.contains_key(sector))
+            .collect();
+        for sector in hits {
+            let Some(entry) = self.prefetch.remove(&sector) else {
+                continue;
+            };
+            let distance = observer.distance(sector);
+            let lane = rules.lane_for(distance);
+            self.prefetch_totals.hits = self.prefetch_totals.hits.saturating_add(1);
+            if entry.token.is_some() {
+                self.prefetch_totals.adopted_in_flight =
+                    self.prefetch_totals.adopted_in_flight.saturating_add(1);
+            }
+            if entry.handle.is_some() {
+                self.prefetch_totals.adopted_ready =
+                    self.prefetch_totals.adopted_ready.saturating_add(1);
+            }
+            stats.prefetch_hits.push(sector);
+            let mut demand = DemandEntry::new(&rules, lane, distance, tick);
+            demand.state = entry.state;
+            demand.token = entry.token;
+            demand.handle = entry.handle;
+            demand.failures = entry.failures;
+            demand.age_ticks = entry.age_ticks;
+            demand.priority_score = rules.priority_score(lane, demand.age_ticks);
+            demand.promoted = false;
+            self.demands.insert(sector, demand);
+        }
+
         for sector in unique {
             let distance = observer.distance(sector);
             let lane = rules.lane_for(distance);
@@ -1147,6 +1651,243 @@ where
                     );
                 }
             }
+        }
+    }
+
+    /// Records the observer pose of this tick in the bounded trend history.
+    fn track_trend(&mut self) {
+        let window = self.config.prefetch.trend_window;
+        if window == 0 {
+            self.trend.clear();
+            return;
+        }
+        self.trend.push(self.config.observer.sector);
+        while self.trend.len() > window {
+            self.trend.remove(0);
+        }
+    }
+
+    /// Signed observer movement over the trend window, one sign per axis.
+    ///
+    /// A motionless window yields `(0, 0, 0)`, and such a trend produces no
+    /// candidate at all: the layer never guesses without evidence.
+    fn trend_vector(&self) -> (i64, i64, i64) {
+        let (Some(first), Some(last)) = (self.trend.first(), self.trend.last()) else {
+            return (0, 0, 0);
+        };
+        (
+            axis_sign(last.x.saturating_sub(first.x)),
+            axis_sign(last.y.saturating_sub(first.y)),
+            axis_sign(last.z.saturating_sub(first.z)),
+        )
+    }
+
+    /// Declared byte cost of prefetching `sector`.
+    ///
+    /// A caller-supplied read range is the exact cost; without one the driver
+    /// falls back to the configured per-sector estimate, because only the
+    /// provider knows the real cell size and the policy layer must stay
+    /// provider-agnostic.
+    fn prefetch_bytes(&self, sector: SectorId) -> u64 {
+        match self.read_ranges.get(&sector).and_then(|range| range.len()) {
+            Some(len) => len,
+            None => self.config.prefetch.bytes_per_sector,
+        }
+    }
+
+    /// Phase ①: expire unclaimed candidates, then queue this tick's candidates.
+    fn derive_prefetch(&mut self, tick: u64, stats: &mut StreamingTickStats) {
+        let config = self.config.prefetch;
+        self.prefetch_tick_submissions = 0;
+        self.prefetch_tick_bytes = 0;
+
+        let window = config.effective_hit_window();
+        let expired: Vec<SectorId> = self
+            .prefetch
+            .iter()
+            .filter(|(_, entry)| tick.saturating_sub(entry.issued_tick) >= window)
+            .map(|(sector, _)| *sector)
+            .collect();
+        for sector in expired {
+            self.drop_prefetch(sector, stats);
+        }
+
+        for entry in self.prefetch.values_mut() {
+            entry.age_ticks = entry.age_ticks.saturating_add(1);
+            entry.promoted = entry.age_ticks >= config.starvation_deadline;
+        }
+
+        if !config.enabled || config.depth == 0 {
+            return;
+        }
+        let trend = self.trend_vector();
+        if trend == (0, 0, 0) {
+            return;
+        }
+        let observer = self.config.observer.sector;
+        for step in 1..=config.depth {
+            if self.prefetch.len() >= config.max_queued {
+                self.prefetch_totals.skipped = self.prefetch_totals.skipped.saturating_add(1);
+                break;
+            }
+            let offset = i64::try_from(step).unwrap_or(i64::MAX);
+            let sector = SectorId::new(
+                observer.level,
+                observer.x.saturating_add(trend.0.saturating_mul(offset)),
+                observer.y.saturating_add(trend.1.saturating_mul(offset)),
+                observer.z.saturating_add(trend.2.saturating_mul(offset)),
+            );
+            if self.demands.contains_key(&sector) || self.prefetch.contains_key(&sector) {
+                continue;
+            }
+            let distance = observer.distance(sector);
+            let bytes = self.prefetch_bytes(sector);
+            self.prefetch
+                .insert(sector, PrefetchEntry::new(distance, bytes, tick));
+            stats.prefetch_candidates.push(sector);
+        }
+    }
+
+    /// Phase ①: cancels in-flight prefetch reads so waiting demands can use the
+    /// provider.
+    ///
+    /// At most one read is cancelled per waiting demand, farthest candidate
+    /// first with the sector as tie break. A promoted candidate — one that
+    /// already waited its own starvation deadline — is never a victim, which is
+    /// what turns "prefetch yields" into a bounded, countable event instead of
+    /// an unbounded one.
+    fn yield_prefetch_to_demands(&mut self, tick: u64, stats: &mut StreamingTickStats) {
+        let waiting = self
+            .demands
+            .values()
+            .filter(|entry| entry.state == StreamingSectorState::Pending && entry.retry_at <= tick)
+            .count();
+        if waiting == 0 {
+            return;
+        }
+        let deadline = self.config.prefetch.starvation_deadline;
+        let mut victims: Vec<(Reverse<u64>, SectorId, u64)> = self
+            .prefetch
+            .iter()
+            .filter(|(_, entry)| !entry.promoted && u64::from(entry.preemptions) < deadline)
+            .filter_map(|(sector, entry)| {
+                entry
+                    .token
+                    .map(|token| (Reverse(entry.distance), *sector, token))
+            })
+            .collect();
+        victims.sort_unstable();
+        victims.truncate(waiting);
+        for (_, sector, token) in victims {
+            if !self.io.cancel(token) {
+                continue;
+            }
+            if let Some(entry) = self.prefetch.get_mut(&sector) {
+                entry.state = StreamingSectorState::Pending;
+                entry.preemptions = entry.preemptions.saturating_add(1);
+                entry.retry_at = tick;
+            }
+            self.prefetch_totals.preempted = self.prefetch_totals.preempted.saturating_add(1);
+            stats.prefetch_preempted.push(sector);
+        }
+    }
+
+    /// Evicts one queued candidate and books it as speculative waste.
+    fn drop_prefetch(&mut self, sector: SectorId, stats: &mut StreamingTickStats) {
+        let Some(entry) = self.prefetch.remove(&sector) else {
+            return;
+        };
+        if let Some(token) = entry.token {
+            self.io.cancel(token);
+        }
+        if let Some(handle) = entry.handle {
+            self.io.release(handle);
+        }
+        self.prefetch_totals.wasted = self.prefetch_totals.wasted.saturating_add(1);
+        self.prefetch_totals.bytes_wasted = self
+            .prefetch_totals
+            .bytes_wasted
+            .saturating_add(entry.bytes);
+        stats.prefetch_wasted.push(sector);
+    }
+
+    /// Phase ②: submits prefetch reads from the independent prefetch budget.
+    ///
+    /// Runs after the demand submission, so even a misconfigured prefetch quota
+    /// can only ever take what the demand lanes left over in the *same* tick.
+    fn admit_prefetch(&mut self, tick: u64, stats: &mut StreamingTickStats) {
+        let config = self.config.prefetch;
+        if !config.enabled {
+            return;
+        }
+        let in_flight = self
+            .prefetch
+            .values()
+            .filter(|entry| entry.state == StreamingSectorState::InFlight)
+            .count();
+        let mut slots = config
+            .max_submissions_per_tick
+            .min(config.max_in_flight.saturating_sub(in_flight));
+        if slots == 0 {
+            return;
+        }
+        let mut bytes_left = config.max_bytes_per_tick;
+        let mut keys: Vec<_> = self
+            .prefetch
+            .iter()
+            .filter(|(_, entry)| {
+                entry.state == StreamingSectorState::Pending && entry.retry_at <= tick
+            })
+            .map(|(sector, entry)| (entry.sort_key(*sector), *sector))
+            .collect();
+        keys.sort_unstable_by_key(|entry| entry.0);
+        for (_, sector) in keys {
+            if slots == 0 {
+                break;
+            }
+            let bytes = self.prefetch.get(&sector).map_or(0, |entry| entry.bytes);
+            if bytes > bytes_left {
+                // Too large for what is left of the byte share: the next
+                // candidate may still fit, and the order is a total order, so
+                // skipping instead of stopping stays deterministic.
+                continue;
+            }
+            match self.io.submit(self.prefetch_request(sector)) {
+                Ok(token) => {
+                    if let Some(entry) = self.prefetch.get_mut(&sector) {
+                        entry.state = StreamingSectorState::InFlight;
+                        entry.token = Some(token);
+                        entry.failures = 0;
+                    }
+                    slots -= 1;
+                    bytes_left = bytes_left.saturating_sub(bytes);
+                    self.prefetch_tick_submissions =
+                        self.prefetch_tick_submissions.saturating_add(1);
+                    self.prefetch_tick_bytes = self.prefetch_tick_bytes.saturating_add(bytes);
+                    self.prefetch_totals.issued = self.prefetch_totals.issued.saturating_add(1);
+                    self.prefetch_totals.bytes_issued =
+                        self.prefetch_totals.bytes_issued.saturating_add(bytes);
+                    stats.prefetch_submitted.push(sector);
+                }
+                Err(_) => {
+                    // Fail-closed: a rejected prefetch gives its slot back
+                    // immediately and is dropped instead of retried forever.
+                    self.prefetch.remove(&sector);
+                    self.prefetch_totals.failed = self.prefetch_totals.failed.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// Builds the submission of one speculative candidate.
+    fn prefetch_request(&self, sector: SectorId) -> StreamingCellRequest {
+        let request = StreamingCellRequest::new(sector)
+            .with_lane(StreamingLane::Speculative)
+            .with_priority_score(0)
+            .with_prefetch(true);
+        match self.read_ranges.get(&sector) {
+            Some(range) => request.with_range(*range),
+            None => request,
         }
     }
 
@@ -1205,6 +1946,44 @@ where
                 Err(error) => {
                     let reason = format!("{error:?}");
                     self.defer_pending(sector, tick, StreamingTickPhase::Completion, reason, stats);
+                }
+            }
+        }
+
+        let prefetched: Vec<(SectorId, u64)> = self
+            .prefetch
+            .iter()
+            .filter_map(|(sector, entry)| entry.token.map(|token| (*sector, token)))
+            .collect();
+        for (sector, token) in prefetched {
+            let Some(result) = self.io.poll(token) else {
+                continue;
+            };
+            if let Some(entry) = self.prefetch.get_mut(&sector) {
+                entry.token = None;
+                entry.state = StreamingSectorState::Pending;
+            }
+            match result {
+                Ok(completion) if completion.sector == sector => {
+                    if let Some(entry) = self.prefetch.get_mut(&sector) {
+                        entry.state = StreamingSectorState::Ready;
+                        entry.handle = Some(completion.handle);
+                        entry.retry_at = tick;
+                        entry.failures = 0;
+                    }
+                    stats.prefetch_completed.push(sector);
+                }
+                Ok(completion) => {
+                    // A speculative payload that does not belong to its sector
+                    // is dropped instead of published: guessing wrong must
+                    // never widen the write set of the world.
+                    self.io.release(completion.handle);
+                    self.prefetch.remove(&sector);
+                    self.prefetch_totals.failed = self.prefetch_totals.failed.saturating_add(1);
+                }
+                Err(_) => {
+                    self.prefetch.remove(&sector);
+                    self.prefetch_totals.failed = self.prefetch_totals.failed.saturating_add(1);
                 }
             }
         }
@@ -1427,7 +2206,26 @@ where
                 }
             }
         }
+        for entry in self.prefetch.values() {
+            match entry.state {
+                StreamingSectorState::Pending => {
+                    stats.prefetch_pending = stats.prefetch_pending.saturating_add(1);
+                }
+                StreamingSectorState::InFlight => {
+                    stats.prefetch_in_flight = stats.prefetch_in_flight.saturating_add(1);
+                }
+                StreamingSectorState::Ready => {
+                    stats.prefetch_ready = stats.prefetch_ready.saturating_add(1);
+                }
+            }
+        }
+        stats.prefetch = self.prefetch_snapshot();
     }
+}
+
+/// Sign of one axis of the observed movement.
+fn axis_sign(delta: i64) -> i64 {
+    delta.signum()
 }
 
 /// Folds `bytes` into a running FNV-1a hash.

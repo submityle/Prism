@@ -44,7 +44,8 @@ use crate::{
     CellIo, CellReadRequest, CellRequestSource, CellRequestTable, IoCompletion, IoLane,
     LaneThresholds, MissingCellRequest, PreemptLimits, PreemptPolicy, PreemptStats,
     PreemptiveCellIo, RequestId, StreamingCellIoAdapter, StreamingCellIoAdapterError,
-    StreamingCellIoStats, StreamingPriorityMap, SubmitError,
+    StreamingCellIoStats, StreamingPriorityMap, StreamingShareBudget, StreamingShareLedger,
+    StreamingShareSnapshot, SubmitError,
 };
 
 /// Request of one whole-cell demand, as a tick driver would build it.
@@ -1407,5 +1408,341 @@ fn a_mapped_cell_payload_is_borrowed_from_the_mapping() -> Result<(), TestError>
     assert_eq!(stats.payloads_released, 2);
     assert!(stats.is_balanced());
     drop(file);
+    Ok(())
+}
+
+/// Adapter over a deterministic backend with a multi-sector table and a ledger.
+fn shared(
+    sectors: &[SectorId],
+    io_bytes: u64,
+    chunks: u8,
+    budget: StreamingShareBudget,
+) -> Result<StreamingCellIoAdapter<MockCellIo>, TestError> {
+    let mut table = CellRequestTable::new();
+    for sector in sectors {
+        table.insert(manifest(*sector, 96, io_bytes)?);
+    }
+    Ok(StreamingCellIoAdapter::new(MockCellIo::new(chunks), table).with_share_budget(budget))
+}
+
+/// Request of one whole-cell demand in an explicit lane.
+fn demand_in(sector: SectorId, lane: StreamingLane) -> StreamingCellRequest {
+    StreamingCellRequest::new(sector).with_lane(lane)
+}
+
+/// Request of one whole-cell speculative prefetch read.
+fn prefetch(sector: SectorId) -> StreamingCellRequest {
+    StreamingCellRequest::new(sector)
+        .with_lane(StreamingLane::Speculative)
+        .with_prefetch(true)
+}
+
+/// A `Critical` read may spend exactly what the lower lanes left unused.
+///
+/// The budget is 2 / 2 / 4 bytes. Filling `Critical`'s own reservation first
+/// leaves the next 4-byte `Critical` read without own bytes, so it must borrow
+/// 2 from `Near` and 2 from `Speculative` — and nothing from itself twice.
+#[test]
+fn a_critical_read_borrows_the_unused_lower_lane_shares() -> Result<(), TestError> {
+    let budget = StreamingShareBudget {
+        critical_bytes: 2,
+        near_bytes: 2,
+        speculative_bytes: 4,
+        prefetch_bytes: 8,
+    };
+    let mut ledger = StreamingShareLedger::with_budget(budget);
+    ledger.begin_tick(1);
+    // The speculative lane is untouched by a critical read that still had own
+    // bytes: borrowing happens only after the reservation is exhausted.
+    let own = ledger
+        .try_reserve(StreamingLane::Critical, false, 2)
+        .map_err(|_| TestError::Read)?;
+    assert_eq!(
+        (own.own(), own.from_near(), own.from_speculative()),
+        (2, 0, 0)
+    );
+    let borrowed = ledger
+        .try_reserve(StreamingLane::Critical, false, 4)
+        .map_err(|_| TestError::Read)?;
+    assert_eq!(
+        (
+            borrowed.own(),
+            borrowed.from_near(),
+            borrowed.from_speculative()
+        ),
+        (0, 2, 2)
+    );
+    // 6 of the 8 bytes are charged, and the 2 speculative bytes nobody lent out
+    // stay reachable from every lane; the charged 6 are reachable from none.
+    assert_eq!(ledger.available(StreamingLane::Critical), 2);
+    assert_eq!(ledger.available(StreamingLane::Near), 2);
+    assert_eq!(ledger.available(StreamingLane::Speculative), 2);
+    let snapshot = ledger.snapshot();
+    assert_eq!(snapshot.reserved, [2, 2, 4]);
+    assert_eq!(snapshot.charged, [6, 0, 0]);
+    assert_eq!(snapshot.borrowed, [4, 0, 0]);
+    assert_eq!(snapshot.lent, [0, 2, 2]);
+    assert_eq!(snapshot.tick_granted, [6, 0, 0]);
+    assert_eq!(snapshot.granted, 6);
+    assert!(snapshot.is_balanced());
+    // Refunds return every byte to the reservation it came from.
+    ledger.release(own);
+    ledger.release(borrowed);
+    let snapshot = ledger.snapshot();
+    assert_eq!(snapshot.charged, [0; 3]);
+    assert_eq!(snapshot.lent, [0; 3]);
+    assert_eq!(snapshot.released, 6);
+    // Every lane is reachable again: a lane's available bytes are its own
+    // reservation plus every strictly lower one.
+    assert_eq!(snapshot.available, [8, 6, 4]);
+    assert!(snapshot.is_balanced());
+    Ok(())
+}
+
+/// A speculative read can never reach the `Critical` reservation.
+///
+/// The budget reserves 16 bytes for `Critical` and nothing for the other lanes,
+/// and the denied read must leave the whole world untouched: no backend request,
+/// no token, and a ledger whose only change is the rejection counter.
+#[test]
+fn a_speculative_read_cannot_take_the_critical_reserve() -> Result<(), TestError> {
+    let sector = cell(1);
+    let budget = StreamingShareBudget {
+        critical_bytes: 16,
+        near_bytes: 0,
+        speculative_bytes: 0,
+        prefetch_bytes: 0,
+    };
+    let mut adapter = shared(&[sector], 16, 2, budget)?;
+    adapter.begin_tick(1);
+    let before = adapter.share_snapshot().ok_or(TestError::Read)?;
+    let outcome = adapter.submit(demand(sector));
+    assert!(matches!(
+        outcome,
+        Err(StreamingCellIoAdapterError::ShareExceeded {
+            lane: StreamingLane::Speculative,
+            prefetch: false,
+            requested: 16,
+            available: 0,
+        })
+    ));
+    // Fail-closed and countable: the refusal is visible, and nothing else moved.
+    assert_eq!(adapter.stats().share_rejected, 1);
+    assert_eq!(adapter.stats().submitted, 0);
+    assert_eq!(adapter.stats().pending, 0);
+    assert!(adapter.backend().started_requests().is_empty());
+    assert!(adapter.prefetch_tokens().is_empty());
+    let after = adapter.share_snapshot().ok_or(TestError::Read)?;
+    assert_eq!(after.rejected, before.rejected + 1);
+    assert_eq!(after.granted, before.granted);
+    assert_eq!(after.released, before.released);
+    assert_eq!(after.charged, before.charged);
+    assert_eq!(after.borrowed, before.borrowed);
+    assert_eq!(after.lent, before.lent);
+    assert_eq!(after.available, before.available);
+    // The critical reservation is intact, so a real critical read still fits.
+    assert_eq!(
+        adapter
+            .share_ledger()
+            .map(|ledger| ledger.available(StreamingLane::Critical)),
+        Some(16)
+    );
+    let admitted = adapter.submit(demand_in(sector, StreamingLane::Critical));
+    assert!(admitted.is_ok());
+    Ok(())
+}
+
+/// Prefetch reads are billed to their own pool and cannot displace a demand.
+#[test]
+fn a_prefetch_read_is_billed_to_the_separate_pool() -> Result<(), TestError> {
+    let (first, second) = (cell(2), cell(3));
+    let budget = StreamingShareBudget {
+        critical_bytes: 16,
+        near_bytes: 0,
+        speculative_bytes: 0,
+        prefetch_bytes: 8,
+    };
+    let mut adapter = shared(&[first, second], 8, 4, budget)?;
+    adapter.begin_tick(1);
+    assert!(adapter.submit(prefetch(first)).is_ok());
+    let snapshot = adapter.share_snapshot().ok_or(TestError::Read)?;
+    assert_eq!(snapshot.prefetch_charged, 8);
+    assert_eq!(snapshot.tick_prefetch_granted, 8);
+    // Lane shares are untouched by a prefetch read.
+    assert_eq!(snapshot.charged, [0; 3]);
+    assert_eq!(snapshot.available, [16, 0, 0]);
+    // The second prefetch read overruns the pool only, and fails closed.
+    let outcome = adapter.submit(prefetch(second));
+    assert!(matches!(
+        outcome,
+        Err(StreamingCellIoAdapterError::ShareExceeded {
+            prefetch: true,
+            requested: 8,
+            available: 0,
+            ..
+        })
+    ));
+    let snapshot = adapter.share_snapshot().ok_or(TestError::Read)?;
+    assert_eq!(snapshot.prefetch_rejected, 1);
+    assert_eq!(snapshot.rejected, 0);
+    assert_eq!(snapshot.prefetch_charged, 8);
+    assert_eq!(adapter.stats().share_rejected, 1);
+    assert_eq!(adapter.stats().prefetch_submitted, 1);
+    // The demand lane is still fully available: prefetch never ate its share.
+    assert_eq!(
+        adapter
+            .share_ledger()
+            .map(|ledger| ledger.available(StreamingLane::Critical)),
+        Some(16)
+    );
+    Ok(())
+}
+
+/// A read that retires without being published gives its bytes back.
+#[test]
+fn retiring_a_read_refunds_its_share() -> Result<(), TestError> {
+    let (completed, cancelled) = (cell(4), cell(5));
+    let budget = StreamingShareBudget {
+        critical_bytes: 8,
+        near_bytes: 8,
+        speculative_bytes: 8,
+        prefetch_bytes: 8,
+    };
+    let mut adapter = shared(&[completed, cancelled], 8, 2, budget)?;
+    adapter.begin_tick(1);
+    let demand_token = adapter
+        .submit(demand_in(completed, StreamingLane::Near))
+        .map_err(|_| TestError::Read)?;
+    let prefetch_token = adapter
+        .submit(prefetch(cancelled))
+        .map_err(|_| TestError::Read)?;
+    let snapshot = adapter.share_snapshot().ok_or(TestError::Read)?;
+    assert_eq!(snapshot.charged, [0, 8, 0]);
+    assert_eq!(snapshot.prefetch_charged, 8);
+    assert!(snapshot.is_balanced());
+    // Completion refunds the demand share while the payload stays retained.
+    let Some(completion) = drive(&mut adapter, demand_token)? else {
+        return Err(TestError::Read);
+    };
+    let snapshot = adapter.share_snapshot().ok_or(TestError::Read)?;
+    assert_eq!(snapshot.charged, [0; 3]);
+    assert_eq!(snapshot.released, 8);
+    assert_eq!(adapter.stats().prefetch_completed, 0);
+    assert_eq!(adapter.stats().retained, 1);
+    assert!(adapter.release(completion.handle()));
+    // Cancellation refunds the prefetch share through the same ledger.
+    assert_eq!(adapter.cancel_prefetch(1), 1);
+    assert_eq!(adapter.stats().prefetch_cancelled, 1);
+    assert_eq!(adapter.stats().prefetch_preempted, 1);
+    assert!(adapter.prefetch_tokens().is_empty());
+    let snapshot = adapter.share_snapshot().ok_or(TestError::Read)?;
+    assert_eq!(snapshot.prefetch_charged, 0);
+    assert_eq!(snapshot.released, 16);
+    assert_eq!(snapshot.granted, snapshot.released);
+    assert!(snapshot.is_balanced());
+    assert!(adapter.stats().is_balanced());
+    let _ = prefetch_token;
+    Ok(())
+}
+
+/// Cancelling a prefetch read gives the backend slot back to a real demand.
+#[test]
+fn cancelling_a_prefetch_read_frees_backend_capacity() -> Result<(), TestError> {
+    let (first, second, demanded) = (cell(6), cell(7), cell(8));
+    let budget = StreamingShareBudget {
+        critical_bytes: 64,
+        near_bytes: 64,
+        speculative_bytes: 64,
+        prefetch_bytes: 64,
+    };
+    let mut adapter = shared(&[first, second, demanded], 8, 8, budget)?;
+    adapter.begin_tick(1);
+    let first_token = adapter
+        .submit(prefetch(first))
+        .map_err(|_| TestError::Read)?;
+    let second_token = adapter
+        .submit(prefetch(second))
+        .map_err(|_| TestError::Read)?;
+    assert_eq!(adapter.prefetch_tokens(), vec![first_token, second_token]);
+    assert_eq!(adapter.backend().in_flight(), 2);
+    // Only the oldest token is dropped, and the backend request is fully drained.
+    assert_eq!(adapter.cancel_prefetch(1), 1);
+    assert_eq!(adapter.backend().in_flight(), 1);
+    assert_eq!(adapter.backend().cancel_calls(), 1);
+    assert_eq!(adapter.prefetch_tokens(), vec![second_token]);
+    // A real demand takes the freed slot immediately.
+    let critical = adapter.submit(demand_in(demanded, StreamingLane::Critical));
+    assert!(critical.is_ok());
+    assert_eq!(adapter.backend().in_flight(), 2);
+    assert_eq!(adapter.stats().prefetch_preempted, 1);
+    assert_eq!(adapter.stats().share_rejected, 0);
+    Ok(())
+}
+
+/// Runs one mixed share sequence and returns its two tick snapshots plus the
+/// adapter counters, so two runs can be compared field by field.
+fn share_trace() -> Result<
+    (
+        StreamingShareSnapshot,
+        StreamingShareSnapshot,
+        StreamingCellIoStats,
+    ),
+    TestError,
+> {
+    let (a, b, c) = (cell(9), cell(10), cell(11));
+    let budget = StreamingShareBudget {
+        critical_bytes: 8,
+        near_bytes: 4,
+        speculative_bytes: 4,
+        prefetch_bytes: 8,
+    };
+    // Eight polls per leg: no read finishes inside the trace, so the accounting
+    // shown is the reservation state and not a mixture of grants and refunds.
+    let mut adapter = shared(&[a, b, c], 8, 8, budget)?;
+    adapter.begin_tick(1);
+    let first = adapter.submit(demand_in(a, StreamingLane::Critical));
+    assert!(first.is_ok());
+    let borrowed = adapter.submit(demand_in(b, StreamingLane::Critical));
+    assert!(borrowed.is_ok());
+    // The speculative lane is now fully lent out, so this read is refused.
+    let refused = adapter.submit(demand(c));
+    assert!(refused.is_err());
+    let prefetched = adapter.submit(prefetch(c));
+    assert!(prefetched.is_ok());
+    let tick_one = adapter.share_snapshot().ok_or(TestError::Read)?;
+    // A new period resets only the per-tick gauges, never the reservations.
+    adapter.begin_tick(2);
+    let tick_two = adapter.share_snapshot().ok_or(TestError::Read)?;
+    assert_eq!(tick_two.tick, 2);
+    assert_eq!(tick_two.tick_granted, [0; 3]);
+    assert_eq!(tick_two.tick_prefetch_granted, 0);
+    assert_eq!(tick_two.charged, tick_one.charged);
+    assert_eq!(tick_two.borrowed, tick_one.borrowed);
+    Ok((tick_one, tick_two, adapter.stats()))
+}
+
+/// The same share sequence produces the same accounting, twice over.
+#[test]
+fn share_accounting_is_deterministic_across_runs() -> Result<(), TestError> {
+    let first = share_trace()?;
+    let second = share_trace()?;
+    assert_eq!(first.0, second.0);
+    assert_eq!(first.1, second.1);
+    assert_eq!(first.2, second.2);
+    let snapshot = first.0;
+    // 8 own + 8 borrowed + 8 prefetch, one refusal, and every byte attributed.
+    assert_eq!(snapshot.granted, 24);
+    assert_eq!(snapshot.released, 0);
+    assert_eq!(snapshot.rejected, 1);
+    assert_eq!(snapshot.prefetch_rejected, 0);
+    assert_eq!(snapshot.charged, [16, 0, 0]);
+    assert_eq!(snapshot.borrowed, [8, 0, 0]);
+    assert_eq!(snapshot.lent, [0, 4, 4]);
+    assert_eq!(snapshot.prefetch_charged, 8);
+    assert_eq!(snapshot.tick_granted, [16, 0, 0]);
+    assert_eq!(snapshot.tick_prefetch_granted, 8);
+    assert!(snapshot.is_balanced());
+    assert_eq!(first.2.submitted, 3);
+    assert_eq!(first.2.share_rejected, 1);
     Ok(())
 }

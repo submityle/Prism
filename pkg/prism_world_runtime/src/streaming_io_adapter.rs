@@ -371,6 +371,459 @@ impl Default for StreamingPriorityMap {
     }
 }
 
+/// Byte shares of one budget period, per demand lane plus the speculative pool.
+///
+/// The split is what turns "submit at most N per tick" into an accounting rule
+/// the caller can reason about: a lane may only ever spend its own reservation
+/// plus what strictly *lower* lanes left unused, and the prefetch pool is not
+/// reachable from any demand lane at all. A zero field means the lane gets
+/// nothing — the ledger never treats zero as "unbounded".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingShareBudget {
+    /// Bytes reserved for `Critical` demands alone.
+    pub critical_bytes: u64,
+    /// Bytes reserved for `Near` demands.
+    pub near_bytes: u64,
+    /// Bytes reserved for `Speculative` demands.
+    pub speculative_bytes: u64,
+    /// Bytes reserved for prefetch reads, separate from every lane.
+    pub prefetch_bytes: u64,
+}
+
+impl StreamingShareBudget {
+    /// Budget with a 4 MiB / 2 MiB / 1 MiB lane split and a 512 KiB prefetch
+    /// pool: roughly one tick of reads at the default cell size.
+    pub const DEFAULT: Self = Self {
+        critical_bytes: 4 * 1024 * 1024,
+        near_bytes: 2 * 1024 * 1024,
+        speculative_bytes: 1024 * 1024,
+        prefetch_bytes: 512 * 1024,
+    };
+
+    /// Budget that admits nothing; every reservation is denied.
+    pub const ZERO: Self = Self {
+        critical_bytes: 0,
+        near_bytes: 0,
+        speculative_bytes: 0,
+        prefetch_bytes: 0,
+    };
+
+    /// Builds a budget from the four shares.
+    #[must_use]
+    pub const fn new(
+        critical_bytes: u64,
+        near_bytes: u64,
+        speculative_bytes: u64,
+        prefetch_bytes: u64,
+    ) -> Self {
+        Self {
+            critical_bytes,
+            near_bytes,
+            speculative_bytes,
+            prefetch_bytes,
+        }
+    }
+
+    /// Returns the share reserved for `lane`.
+    #[must_use]
+    pub const fn lane(&self, lane: StreamingLane) -> u64 {
+        match lane {
+            StreamingLane::Critical => self.critical_bytes,
+            StreamingLane::Near => self.near_bytes,
+            StreamingLane::Speculative => self.speculative_bytes,
+        }
+    }
+
+    /// Returns the sum of the three demand shares.
+    #[must_use]
+    pub const fn demand_total(&self) -> u64 {
+        self.critical_bytes
+            .saturating_add(self.near_bytes)
+            .saturating_add(self.speculative_bytes)
+    }
+
+    /// Returns `true` when no lane and no prefetch read can be admitted.
+    #[must_use]
+    pub const fn is_zero(&self) -> bool {
+        self.demand_total() == 0 && self.prefetch_bytes == 0
+    }
+}
+
+impl Default for StreamingShareBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Admission of one read against the share ledger.
+///
+/// `own + from_near + from_speculative == bytes` always holds, so a refund can
+/// put every byte back where it came from instead of guessing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingShareGrant {
+    lane: StreamingLane,
+    prefetch: bool,
+    bytes: u64,
+    own: u64,
+    from_near: u64,
+    from_speculative: u64,
+}
+
+impl StreamingShareGrant {
+    /// Lane the read was admitted for.
+    #[must_use]
+    pub const fn lane(&self) -> StreamingLane {
+        self.lane
+    }
+
+    /// Whether the read was a speculative prefetch.
+    #[must_use]
+    pub const fn is_prefetch(&self) -> bool {
+        self.prefetch
+    }
+
+    /// Bytes charged by this grant.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Returns the bytes charged to the lane's own reservation.
+    #[must_use]
+    pub const fn own(&self) -> u64 {
+        self.own
+    }
+
+    /// Returns the bytes borrowed from the `Near` reservation.
+    #[must_use]
+    pub const fn from_near(&self) -> u64 {
+        self.from_near
+    }
+
+    /// Returns the bytes borrowed from the `Speculative` reservation.
+    #[must_use]
+    pub const fn from_speculative(&self) -> u64 {
+        self.from_speculative
+    }
+}
+
+/// Refusal of one reservation; the ledger is unchanged when this is returned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingShareDenial {
+    /// Lane the read wanted to charge.
+    pub lane: StreamingLane,
+    /// Whether the read was a speculative prefetch.
+    pub prefetch: bool,
+    /// Bytes the read asked for.
+    pub requested: u64,
+    /// Bytes the lane could still have spent, including lower-lane leftovers.
+    pub available: u64,
+}
+
+/// Point-in-time accounting of a [`StreamingShareLedger`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingShareSnapshot {
+    /// Tick the gauges belong to, as last set by
+    /// [`StreamingShareLedger::begin_tick`].
+    pub tick: u64,
+    /// Configured budget.
+    pub budget: StreamingShareBudget,
+    /// Per lane reservation, indexed by [`StreamingLane::index`].
+    pub reserved: [u64; 3],
+    /// Per lane charged bytes, indexed by [`StreamingLane::index`].
+    pub charged: [u64; 3],
+    /// Per lane bytes borrowed from lower lanes.
+    pub borrowed: [u64; 3],
+    /// Per lane bytes lent to higher lanes.
+    pub lent: [u64; 3],
+    /// Per lane bytes a new read could still charge right now.
+    pub available: [u64; 3],
+    /// Per lane bytes granted since the last
+    /// [`StreamingShareLedger::begin_tick`].
+    pub tick_granted: [u64; 3],
+    /// Prefetch pool size.
+    pub prefetch_reserved: u64,
+    /// Prefetch bytes currently charged.
+    pub prefetch_charged: u64,
+    /// Prefetch bytes granted since the last
+    /// [`StreamingShareLedger::begin_tick`].
+    pub tick_prefetch_granted: u64,
+    /// Grants handed out, cumulative.
+    pub granted: u64,
+    /// Grant bytes refunded, cumulative.
+    pub released: u64,
+    /// Demand reservations refused, cumulative.
+    pub rejected: u64,
+    /// Prefetch reservations refused, cumulative.
+    pub prefetch_rejected: u64,
+}
+
+impl StreamingShareSnapshot {
+    /// Returns `true` when every granted byte is either still charged or
+    /// refunded.
+    ///
+    /// The identity is `granted - released == Σ charged + prefetch_charged`;
+    /// a violation means a reservation was refunded twice or not at all.
+    #[must_use]
+    pub fn is_balanced(&self) -> bool {
+        let charged: u64 = self
+            .charged
+            .iter()
+            .fold(0u64, |sum, value| sum.saturating_add(*value));
+        self.granted.saturating_sub(self.released) == charged.saturating_add(self.prefetch_charged)
+    }
+}
+
+/// Explicit byte accounting shared by the three demand lanes and the prefetch
+/// pool.
+///
+/// # Rules
+///
+/// * A lane first spends its own reservation, then — nearest lane first —
+///   whatever `Near` and `Speculative` left unused. `Critical` may therefore
+///   borrow speculative leftovers, and `Near` may borrow speculative ones, but
+///   `Speculative` borrows from nobody: it structurally cannot eat a `Critical`
+///   reservation, and no rule has to be enforced by a runtime check.
+/// * A read larger than the lane's remaining total is refused as a whole
+///   (`fail-closed`), counted, and leaves the ledger untouched, so a denial can
+///   never partially charge a lane.
+/// * Lending is recorded on the donor (`lent`) as well as the borrower
+///   (`borrowed`), so two lanes cannot spend the same leftover byte.
+/// * Prefetch has its own pool and borrows from nothing: prefetch can never
+///   occupy demand capacity, which is what makes a demand burst unable to be
+///   blocked by an already-filled prefetch queue.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StreamingShareLedger {
+    budget: StreamingShareBudget,
+    tick: u64,
+    own: [u64; 3],
+    borrowed: [u64; 3],
+    lent: [u64; 3],
+    tick_granted: [u64; 3],
+    prefetch_charged: u64,
+    tick_prefetch_granted: u64,
+    granted: u64,
+    released: u64,
+    rejected: u64,
+    prefetch_rejected: u64,
+}
+
+impl StreamingShareLedger {
+    /// Creates a ledger with no budget at all; a zero budget admits nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a ledger with `budget`.
+    #[must_use]
+    pub fn with_budget(budget: StreamingShareBudget) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the configured budget.
+    #[must_use]
+    pub fn budget(&self) -> StreamingShareBudget {
+        self.budget
+    }
+
+    /// Replaces the budget; charges already admitted keep their grant.
+    pub fn set_budget(&mut self, budget: StreamingShareBudget) {
+        self.budget = budget;
+    }
+
+    /// Returns the index of `lane` in every per-lane array.
+    fn index_of(lane: StreamingLane) -> usize {
+        lane.index()
+    }
+
+    /// Returns the lane stored at `index`.
+    fn lane_at(index: usize) -> StreamingLane {
+        match index {
+            0 => StreamingLane::Critical,
+            1 => StreamingLane::Near,
+            _ => StreamingLane::Speculative,
+        }
+    }
+
+    /// Returns the bytes of `index` that its own reservation can still admit.
+    fn own_free(&self, index: usize) -> u64 {
+        self.budget
+            .lane(Self::lane_at(index))
+            .saturating_sub(self.own[index])
+            .saturating_sub(self.lent[index])
+    }
+
+    /// Returns the bytes `lane` could charge right now.
+    ///
+    /// This is the lane's own remainder plus every strictly lower lane's
+    /// remainder; higher lanes' reservations are never part of it.
+    #[must_use]
+    pub fn available(&self, lane: StreamingLane) -> u64 {
+        let index = Self::index_of(lane);
+        let mut total = self.own_free(index);
+        for lower in (index + 1)..3 {
+            total = total.saturating_add(self.own_free(lower));
+        }
+        total
+    }
+
+    /// Returns the prefetch bytes still available.
+    #[must_use]
+    pub fn prefetch_available(&self) -> u64 {
+        self.budget
+            .prefetch_bytes
+            .saturating_sub(self.prefetch_charged)
+    }
+
+    /// Starts a new accounting period, resetting only the per-tick gauges.
+    pub fn begin_tick(&mut self, tick: u64) {
+        self.tick = tick;
+        self.tick_granted = [0; 3];
+        self.tick_prefetch_granted = 0;
+    }
+
+    /// Charges `bytes` to `lane`, or to the prefetch pool when `prefetch`.
+    ///
+    /// Returns the grant to keep until the read retires, or a denial that leaves
+    /// every counter unchanged.
+    pub fn try_reserve(
+        &mut self,
+        lane: StreamingLane,
+        prefetch: bool,
+        bytes: u64,
+    ) -> Result<StreamingShareGrant, StreamingShareDenial> {
+        if prefetch {
+            let available = self.prefetch_available();
+            if bytes > available {
+                bump(&mut self.prefetch_rejected);
+                return Err(StreamingShareDenial {
+                    lane,
+                    prefetch,
+                    requested: bytes,
+                    available,
+                });
+            }
+            self.prefetch_charged = self.prefetch_charged.saturating_add(bytes);
+            self.tick_prefetch_granted = self.tick_prefetch_granted.saturating_add(bytes);
+            self.granted = self.granted.saturating_add(bytes);
+            return Ok(StreamingShareGrant {
+                lane,
+                prefetch,
+                bytes,
+                own: bytes,
+                from_near: 0,
+                from_speculative: 0,
+            });
+        }
+
+        let index = Self::index_of(lane);
+        let available = self.available(lane);
+        if bytes > available {
+            bump(&mut self.rejected);
+            return Err(StreamingShareDenial {
+                lane,
+                prefetch,
+                requested: bytes,
+                available,
+            });
+        }
+        // The whole read fitted, so the split below always closes exactly.
+        let own = bytes.min(self.own_free(index));
+        let mut remaining = bytes.saturating_sub(own);
+        let mut from_near = 0u64;
+        let mut from_speculative = 0u64;
+        self.own[index] = self.own[index].saturating_add(own);
+        for donor in (index + 1)..3 {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(self.own_free(donor));
+            if take == 0 {
+                continue;
+            }
+            self.lent[donor] = self.lent[donor].saturating_add(take);
+            self.borrowed[index] = self.borrowed[index].saturating_add(take);
+            match Self::lane_at(donor) {
+                StreamingLane::Near => from_near = from_near.saturating_add(take),
+                StreamingLane::Speculative => {
+                    from_speculative = from_speculative.saturating_add(take);
+                }
+                StreamingLane::Critical => {}
+            }
+            remaining -= take;
+        }
+        self.tick_granted[index] = self.tick_granted[index].saturating_add(bytes);
+        self.granted = self.granted.saturating_add(bytes);
+        Ok(StreamingShareGrant {
+            lane,
+            prefetch,
+            bytes,
+            own,
+            from_near,
+            from_speculative,
+        })
+    }
+
+    /// Refunds a grant whose read retired without being published.
+    ///
+    /// Refunding twice is impossible by type: the grant is a value the caller
+    /// owns, and this takes it by copy from a single owner.
+    pub fn release(&mut self, grant: StreamingShareGrant) {
+        self.released = self.released.saturating_add(grant.bytes);
+        if grant.prefetch {
+            self.prefetch_charged = self.prefetch_charged.saturating_sub(grant.bytes);
+            return;
+        }
+        let index = Self::index_of(grant.lane);
+        self.own[index] = self.own[index].saturating_sub(grant.own);
+        self.borrowed[index] = self.borrowed[index]
+            .saturating_sub(grant.from_near.saturating_add(grant.from_speculative));
+        if grant.from_near > 0 {
+            let near = Self::index_of(StreamingLane::Near);
+            self.lent[near] = self.lent[near].saturating_sub(grant.from_near);
+        }
+        if grant.from_speculative > 0 {
+            let speculative = Self::index_of(StreamingLane::Speculative);
+            self.lent[speculative] = self.lent[speculative].saturating_sub(grant.from_speculative);
+        }
+    }
+
+    /// Returns the current accounting.
+    #[must_use]
+    pub fn snapshot(&self) -> StreamingShareSnapshot {
+        let mut reserved = [0u64; 3];
+        let mut charged = [0u64; 3];
+        let mut available = [0u64; 3];
+        for index in 0..3 {
+            let lane = Self::lane_at(index);
+            reserved[index] = self.budget.lane(lane);
+            charged[index] = self.own[index].saturating_add(self.borrowed[index]);
+            available[index] = self.available(lane);
+        }
+        StreamingShareSnapshot {
+            tick: self.tick,
+            budget: self.budget,
+            reserved,
+            charged,
+            borrowed: self.borrowed,
+            lent: self.lent,
+            available,
+            tick_granted: self.tick_granted,
+            prefetch_reserved: self.budget.prefetch_bytes,
+            prefetch_charged: self.prefetch_charged,
+            tick_prefetch_granted: self.tick_prefetch_granted,
+            granted: self.granted,
+            released: self.released,
+            rejected: self.rejected,
+            prefetch_rejected: self.prefetch_rejected,
+        }
+    }
+}
+
 /// Read of one token as tracked by the adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PendingRead {
@@ -380,6 +833,10 @@ struct PendingRead {
     sector: SectorId,
     /// Payload length the token is expected to produce.
     expected_len: u64,
+    /// Whether the read was a speculative prefetch.
+    prefetch: bool,
+    /// Share grant the read was admitted against, if a ledger is attached.
+    grant: Option<StreamingShareGrant>,
 }
 
 /// Bytes of one absorbed completion, kept until the caller releases them.
@@ -402,6 +859,11 @@ struct Counters {
     range_reads: u64,
     range_fallbacks: u64,
     released: u64,
+    prefetch_submitted: u64,
+    prefetch_completed: u64,
+    prefetch_cancelled: u64,
+    prefetch_preempted: u64,
+    share_rejected: u64,
 }
 
 /// Saturating counter increment, so diagnostics never wrap or panic.
@@ -442,6 +904,16 @@ pub struct StreamingCellIoStats {
     pub range_fallbacks: u64,
     /// Payload slots handed back through `release`.
     pub payloads_released: u64,
+    /// Tokens submitted as speculative prefetch reads.
+    pub prefetch_submitted: u64,
+    /// Prefetch reads that completed with payload bytes.
+    pub prefetch_completed: u64,
+    /// Prefetch reads retired by a cancellation.
+    pub prefetch_cancelled: u64,
+    /// Prefetch reads cancelled to make room for real demands.
+    pub prefetch_preempted: u64,
+    /// Reads refused by the share ledger before reaching the backend.
+    pub share_rejected: u64,
     /// Tokens still mapped to a live backend request.
     pub pending: usize,
     /// Terminals absorbed but not yet polled by their token.
@@ -526,6 +998,17 @@ pub enum StreamingCellIoAdapterError<E, S> {
         /// The token whose read the backend dropped.
         token: u64,
     },
+    /// The share ledger refused the read, so the backend was never asked.
+    ShareExceeded {
+        /// Lane the read wanted to charge.
+        lane: StreamingLane,
+        /// Whether the read was a speculative prefetch.
+        prefetch: bool,
+        /// Bytes the read asked for.
+        requested: u64,
+        /// Bytes the lane could still have spent.
+        available: u64,
+    },
 }
 
 impl<E, S> fmt::Debug for StreamingCellIoAdapterError<E, S>
@@ -575,6 +1058,18 @@ where
             Self::UnexpectedCancellation { token } => f
                 .debug_struct("UnexpectedCancellation")
                 .field("token", token)
+                .finish(),
+            Self::ShareExceeded {
+                lane,
+                prefetch,
+                requested,
+                available,
+            } => f
+                .debug_struct("ShareExceeded")
+                .field("lane", lane)
+                .field("prefetch", prefetch)
+                .field("requested", requested)
+                .field("available", available)
                 .finish(),
         }
     }
@@ -640,6 +1135,17 @@ where
             Self::UnexpectedCancellation { token } => {
                 write!(f, "cell backend cancelled token {token} without a request")
             }
+            Self::ShareExceeded {
+                lane,
+                prefetch,
+                requested,
+                available,
+            } => write!(
+                f,
+                "cell {} share refused {requested} bytes for {:?}: {available} available",
+                if *prefetch { "prefetch" } else { "demand" },
+                lane
+            ),
         }
     }
 }
@@ -686,6 +1192,7 @@ pub struct StreamingCellIoAdapter<I: CellIo, S: CellRequestSource = CellRequestT
     counters: Counters,
     range_policy: RangePolicy,
     priority_map: StreamingPriorityMap,
+    share: Option<StreamingShareLedger>,
     #[cfg(feature = "tasks")]
     priority_cell: Option<alloc::sync::Arc<prism_tasks::PriorityCell>>,
     max_terminals_per_poll: usize,
@@ -707,6 +1214,7 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
             counters: Counters::default(),
             range_policy: RangePolicy::Strict,
             priority_map: StreamingPriorityMap::DEFAULT,
+            share: None,
             #[cfg(feature = "tasks")]
             priority_cell: None,
             max_terminals_per_poll: MAX_TERMINALS_PER_POLL,
@@ -735,6 +1243,59 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
     pub fn with_priority_map(mut self, map: StreamingPriorityMap) -> Self {
         self.priority_map = map;
         self
+    }
+
+    /// Enables explicit share accounting with `budget`.
+    ///
+    /// Without a budget the adapter admits every read the backend accepts, which
+    /// is the behaviour of a host that does its accounting elsewhere; attaching
+    /// a budget makes every over-quota read fail closed here instead.
+    #[must_use]
+    pub fn with_share_budget(mut self, budget: StreamingShareBudget) -> Self {
+        self.share = Some(StreamingShareLedger::with_budget(budget));
+        self
+    }
+
+    /// Attaches an existing share ledger, keeping its counters.
+    #[must_use]
+    pub fn with_share_ledger(mut self, ledger: StreamingShareLedger) -> Self {
+        self.share = Some(ledger);
+        self
+    }
+
+    /// Returns the attached share ledger, if any.
+    #[must_use]
+    pub fn share_ledger(&self) -> Option<&StreamingShareLedger> {
+        self.share.as_ref()
+    }
+
+    /// Returns the attached share ledger mutably, if any.
+    #[must_use]
+    pub fn share_ledger_mut(&mut self) -> Option<&mut StreamingShareLedger> {
+        self.share.as_mut()
+    }
+
+    /// Returns the accounting snapshot, if a ledger is attached.
+    #[must_use]
+    pub fn share_snapshot(&self) -> Option<StreamingShareSnapshot> {
+        self.share.as_ref().map(StreamingShareLedger::snapshot)
+    }
+
+    /// Starts a new share accounting period.
+    pub fn begin_tick(&mut self, tick: u64) {
+        if let Some(ledger) = self.share.as_mut() {
+            ledger.begin_tick(tick);
+        }
+    }
+
+    /// Returns the live prefetch tokens, ascending.
+    #[must_use]
+    pub fn prefetch_tokens(&self) -> Vec<u64> {
+        self.tokens
+            .iter()
+            .filter(|(_, pending)| pending.prefetch)
+            .map(|(token, _)| *token)
+            .collect()
     }
 
     /// Attaches the shared priority cell a preemptive backend observes.
@@ -810,6 +1371,11 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
             range_reads: counters.range_reads,
             range_fallbacks: counters.range_fallbacks,
             payloads_released: counters.released,
+            prefetch_submitted: counters.prefetch_submitted,
+            prefetch_completed: counters.prefetch_completed,
+            prefetch_cancelled: counters.prefetch_cancelled,
+            prefetch_preempted: counters.prefetch_preempted,
+            share_rejected: counters.share_rejected,
             pending: self.tokens.len(),
             buffered: self.ready.len(),
             retained: self.payloads.len(),
@@ -848,7 +1414,18 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
     fn retire(&mut self, token: u64) -> Option<PendingRead> {
         let pending = self.tokens.remove(&token)?;
         self.requests.remove(&pending.request);
+        self.refund(pending.grant);
         Some(pending)
+    }
+
+    /// Refunds the share grant of a read that will never be published.
+    fn refund(&mut self, grant: Option<StreamingShareGrant>) {
+        let Some(grant) = grant else {
+            return;
+        };
+        if let Some(ledger) = self.share.as_mut() {
+            ledger.release(grant);
+        }
     }
 
     /// Resolves and validates the request of one demand.
@@ -939,6 +1516,9 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
             bump(&mut self.counters.orphans);
             return;
         };
+        // The read either reaches the caller or fails here, so its share is
+        // refunded exactly once, at this point.
+        self.refund(pending.grant);
         let outcome = match terminal {
             IoCompletion::Completed {
                 request: echoed,
@@ -967,6 +1547,9 @@ impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S> {
                     match self.store(pending.sector, bytes) {
                         Some(completion) => {
                             bump(&mut self.counters.completed);
+                            if pending.prefetch {
+                                bump(&mut self.counters.prefetch_completed);
+                            }
                             Ok(completion)
                         }
                         None => {
@@ -1024,17 +1607,40 @@ where
         if let Some(cell) = &self.priority_cell {
             cell.boost_to(lane_priority(mapped));
         }
+        let expected_len = resolved.requested_len();
+        let prefetch = request.prefetch();
+        // Reserve before touching the backend: an over-quota read must not
+        // occupy backend admission capacity, and a denial must leave the ledger
+        // exactly as the previous tick left it.
+        let grant = match self.share.as_mut() {
+            Some(ledger) => match ledger.try_reserve(request.lane(), prefetch, expected_len) {
+                Ok(grant) => Some(grant),
+                Err(denial) => {
+                    bump(&mut self.counters.share_rejected);
+                    return Err(StreamingCellIoAdapterError::ShareExceeded {
+                        lane: denial.lane,
+                        prefetch: denial.prefetch,
+                        requested: denial.requested,
+                        available: denial.available,
+                    });
+                }
+            },
+            None => None,
+        };
         // Drain first, so a backend that rejects on capacity has the best chance
         // of having retired a finished read.
         self.pump();
         let Some(token) = self.next_token else {
+            self.refund(grant);
             return Err(StreamingCellIoAdapterError::TokenExhausted);
         };
-        let expected_len = resolved.requested_len();
-        let id = self
-            .io
-            .submit(resolved)
-            .map_err(StreamingCellIoAdapterError::Submit)?;
+        let id = match self.io.submit(resolved) {
+            Ok(id) => id,
+            Err(error) => {
+                self.refund(grant);
+                return Err(StreamingCellIoAdapterError::Submit(error));
+            }
+        };
         self.next_token = token.checked_add(1);
         self.tokens.insert(
             token,
@@ -1042,10 +1648,15 @@ where
                 request: id.get(),
                 sector,
                 expected_len,
+                prefetch,
+                grant,
             },
         );
         self.requests.insert(id.get(), token);
         bump(&mut self.counters.submitted);
+        if prefetch {
+            bump(&mut self.counters.prefetch_submitted);
+        }
         Ok(token)
     }
 
@@ -1098,6 +1709,16 @@ where
     }
 
     fn cancel(&mut self, token: u64) -> bool {
+        self.cancel_token(token)
+    }
+}
+
+impl<I: CellIo, S: CellRequestSource> StreamingCellIoAdapter<I, S>
+where
+    I::Error: fmt::Debug,
+{
+    /// Retires one token and asks the backend to cancel its request.
+    fn cancel_token(&mut self, token: u64) -> bool {
         let Some(pending) = self.tokens.remove(&token) else {
             // A completion that was absorbed but never polled is dropped with
             // its token, including its bytes: a cancelled read must not keep a
@@ -1109,12 +1730,42 @@ where
         };
         self.requests.remove(&pending.request);
         bump(&mut self.counters.cancelled);
+        self.refund(pending.grant);
+        if pending.prefetch {
+            bump(&mut self.counters.prefetch_cancelled);
+        }
         let cancelled = NonZeroU64::new(pending.request)
             .map(RequestId::new)
             .is_some_and(|id| self.io.cancel(id));
         // Retire the terminal the backend already queued for this cancellation
         // so an eviction does not leave an undrained admission slot behind.
         self.pump();
+        cancelled
+    }
+
+    /// Cancels up to `limit` in-flight prefetch reads to free backend capacity.
+    ///
+    /// Oldest token first, so the choice is deterministic. Returns how many were
+    /// cancelled; each one is counted both as a cancelled prefetch and as a
+    /// preemption.
+    pub fn cancel_prefetch(&mut self, limit: usize) -> usize {
+        let mut cancelled = 0usize;
+        let tokens: Vec<u64> = self
+            .tokens
+            .iter()
+            .filter(|(_, pending)| pending.prefetch)
+            .map(|(token, _)| *token)
+            .collect();
+        for token in tokens {
+            if cancelled >= limit {
+                break;
+            }
+            if !self.cancel_token(token) {
+                continue;
+            }
+            bump(&mut self.counters.prefetch_preempted);
+            cancelled = cancelled.saturating_add(1);
+        }
         cancelled
     }
 }
@@ -1339,6 +1990,11 @@ impl<S: CellRequestSource> AssetContainerStreamingIo<S> {
             range_reads: counters.range_reads,
             range_fallbacks: counters.range_fallbacks,
             payloads_released: counters.released,
+            prefetch_submitted: 0,
+            prefetch_completed: 0,
+            prefetch_cancelled: 0,
+            prefetch_preempted: 0,
+            share_rejected: 0,
             pending: 0,
             buffered: self.ready.len(),
             retained: self.payloads.len(),

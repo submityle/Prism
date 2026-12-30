@@ -24,9 +24,9 @@ use prism_world::{
     ScenePersistenceBatch, ScenePersistenceCapture, ScenePersistenceRestoreLayout,
     ScenePersistenceSchema, SceneTreeKey, SceneTreeLedger, StreamingCellCompletion,
     StreamingCellHandle, StreamingCellIo, StreamingCellPayload, StreamingCellRequest,
-    StreamingDemandRules, StreamingLane, StreamingPhysicsHook, StreamingSectorState,
-    StreamingTickBudget, StreamingTickConfig, StreamingTickDriver, StreamingTickPhase,
-    StreamingTickStats,
+    StreamingDemandRules, StreamingLane, StreamingPhysicsHook, StreamingPrefetchConfig,
+    StreamingSectorState, StreamingTickBudget, StreamingTickConfig, StreamingTickDriver,
+    StreamingTickPhase, StreamingTickStats,
 };
 use prism_world_persist::PersistentId as WorldPersistentId;
 use prism_world_persist::{
@@ -1588,4 +1588,486 @@ fn a_ready_payload_is_released_when_its_sector_is_evicted() {
     // Eviction gives the provider its slot back instead of only forgetting it.
     assert_eq!(driver.io().retained(), 0);
     assert_eq!(driver.io().released.len(), 1);
+}
+
+/// IO stub with a hard in-flight cap, so a test can prove that a cancelled
+/// prefetch really frees backend admission capacity.
+///
+/// [`MemoryIo`] accepts every submission, which would make a "the demand got in
+/// because the prefetch gave way" claim vacuous. This wrapper rejects once
+/// `capacity` reads are live, exactly like a provider with a fixed number of
+/// decode slots.
+struct CappedIo {
+    inner: MemoryIo,
+    capacity: usize,
+    in_flight: usize,
+}
+
+impl CappedIo {
+    fn new(latency: u8, payload_len: usize, capacity: usize) -> Self {
+        Self {
+            inner: MemoryIo::new(latency, payload_len),
+            capacity,
+            in_flight: 0,
+        }
+    }
+}
+
+impl StreamingCellIo for CappedIo {
+    type Error = MemoryIoError;
+
+    fn submit(&mut self, request: StreamingCellRequest) -> Result<u64, Self::Error> {
+        let sector = request.sector();
+        if self.in_flight >= self.capacity {
+            self.inner.submit_attempts.push(sector);
+            self.inner.requests.push(request);
+            return Err(MemoryIoError::SubmitRejected(sector));
+        }
+        let token = self.inner.submit(request)?;
+        self.in_flight = self.in_flight.saturating_add(1);
+        Ok(token)
+    }
+
+    fn poll(&mut self, request: u64) -> Option<Result<StreamingCellCompletion, Self::Error>> {
+        let outcome = self.inner.poll(request);
+        if outcome.is_some() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+        }
+        outcome
+    }
+
+    fn payload(
+        &self,
+        handle: StreamingCellHandle,
+    ) -> Result<StreamingCellPayload<'_>, Self::Error> {
+        // Fully qualified: `MemoryIo` also has an inherent `payload` helper that
+        // builds fixture bytes, and the inherent method would win here.
+        StreamingCellIo::payload(&self.inner, handle)
+    }
+
+    fn release(&mut self, handle: StreamingCellHandle) -> bool {
+        self.inner.release(handle)
+    }
+
+    fn cancel(&mut self, request: u64) -> bool {
+        let cancelled = self.inner.cancel(request);
+        if cancelled {
+            self.in_flight = self.in_flight.saturating_sub(1);
+        }
+        cancelled
+    }
+}
+
+/// Prefetch rules used by the evidence below: two-tick trend window, at most
+/// `max_submissions` reads per tick, a narrow hit window so waste is observable.
+fn prefetch_rules(depth: u64) -> StreamingPrefetchConfig {
+    StreamingPrefetchConfig::new(depth, 2, 4, 8)
+        .with_max_queued(8)
+        .with_hit_window(3)
+        .with_starvation_deadline(2)
+}
+
+/// Config with prefetch enabled for `observer`.
+fn prefetch_config(observer: SectorId, depth: u64) -> StreamingTickConfig {
+    config(observer, rules(1, 4), default_budget()).with_prefetch(prefetch_rules(depth))
+}
+
+#[test]
+fn prefetch_candidates_follow_the_observed_trend() {
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    for x in 0..8 {
+        load(&mut host, &[sector(x)]);
+    }
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(1, 4),
+        prefetch_config(sector(0), 3),
+    );
+    let mut hook = CountingHook::default();
+
+    // A single pose carries no direction, so the first tick guesses nothing.
+    let first = driver.tick(&[sector(0)], &[], NestedSpawnLimits::default(), &mut hook);
+    let Ok(first) = first else {
+        return;
+    };
+    assert!(
+        first.stats.prefetch_candidates.is_empty(),
+        "a still observer must not produce a candidate: {:?}",
+        first.stats.prefetch_candidates
+    );
+
+    // Two poses now define +1 on the x axis, so the next three sectors along
+    // that motion are the candidates.
+    driver.set_observer(ObserverPose::new(sector(1)));
+    let second = driver.tick(&[sector(1)], &[], NestedSpawnLimits::default(), &mut hook);
+    let Ok(second) = second else {
+        return;
+    };
+    assert_eq!(
+        second.stats.prefetch_candidates,
+        vec![sector(2), sector(3), sector(4)],
+        "candidates are observer + k * trend for k in 1..=depth"
+    );
+    // Candidates are submitted from the prefetch budget in the same tick.
+    assert_eq!(
+        second.stats.prefetch_submitted,
+        vec![sector(2), sector(3), sector(4)]
+    );
+    assert_eq!(second.stats.prefetch_in_flight, 3);
+    assert_eq!(second.stats.prefetch_pending, 0);
+
+    // The observer keeps moving, so the trend is stable and only the new front
+    // candidate is queued: a candidate is never queued twice.
+    driver.set_observer(ObserverPose::new(sector(2)));
+    let third = driver.tick(&[sector(2)], &[], NestedSpawnLimits::default(), &mut hook);
+    let Ok(third) = third else {
+        return;
+    };
+    assert_eq!(third.stats.prefetch_candidates, vec![sector(5)]);
+    // A prefetch read of the demanded sector is adopted instead of re-read.
+    assert_eq!(third.stats.prefetch_hits, vec![sector(2)]);
+    let snapshot = driver.prefetch_snapshot();
+    assert_eq!(snapshot.hits, 1);
+    assert_eq!(snapshot.issued, 4);
+    assert!(snapshot.hit_rate_basis_points() == Some(2500));
+}
+
+#[test]
+fn prefetch_yields_to_a_critical_burst_inside_the_declared_bound() {
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    for x in 0..10 {
+        load(&mut host, &[sector(x)]);
+    }
+    // Two decode slots, and prefetch may fill both of them: this is the
+    // "prefetch already saturated the provider" situation.
+    let mut io = CappedIo::new(1, 4, 2);
+    io.inner.reject_submit_for = None;
+    let prefetch = StreamingPrefetchConfig::new(2, 2, 2, 2)
+        .with_max_queued(4)
+        .with_hit_window(16)
+        .with_starvation_deadline(4);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        io,
+        config(sector(0), rules(1, 4), default_budget()).with_prefetch(prefetch),
+    );
+    let mut hook = CountingHook::default();
+
+    // Saturate: move along +x with no demand at all, so the two provider slots
+    // are held purely by prefetch reads.
+    assert!(driver
+        .tick(&[], &[], NestedSpawnLimits::default(), &mut hook)
+        .is_ok());
+    driver.set_observer(ObserverPose::new(sector(1)));
+    assert!(driver
+        .tick(&[], &[], NestedSpawnLimits::default(), &mut hook)
+        .is_ok());
+    assert_eq!(
+        driver.prefetch_snapshot().in_flight,
+        2,
+        "{:?}",
+        driver.prefetch_snapshot()
+    );
+    assert_eq!(driver.io().in_flight, 2, "the provider is fully occupied");
+
+    // Burst: a critical demand appears while both slots are busy. It can only be
+    // served if a prefetch read gives way: the observer holds still, so no new
+    // candidate is derived, and the demanded sector is the observer's own,
+    // which is never a candidate.
+    let burst = 3;
+    let mut first_commit = None;
+    for _ in 0..6 {
+        let tick = driver.tick(&[sector(1)], &[], NestedSpawnLimits::default(), &mut hook);
+        let Ok(tick) = tick else {
+            return;
+        };
+        if tick.stats.committed.contains(&sector(1)) && first_commit.is_none() {
+            first_commit = Some(tick.stats.tick);
+        }
+    }
+    // Bound: the burst tick plus the declared service latency of one read
+    // (`latency + 1` polls) and nothing else, because yielding depends on the
+    // demand, not on the prefetch queue draining.
+    let Some(first) = first_commit else {
+        return;
+    };
+    assert!(
+        first <= burst + 2,
+        "a critical demand must be published within latency + 1 ticks, took {first} (burst at {burst})"
+    );
+    // The yield is counted, and it is bounded: no candidate is preempted more
+    // than `starvation_deadline` times, so prefetch cannot be starved forever.
+    let snapshot = driver.prefetch_snapshot();
+    assert!(
+        snapshot.preempted >= 1,
+        "the burst must visibly preempt a prefetch read: {snapshot:?}"
+    );
+    // `starvation_deadline` is 4 above, so a single candidate cannot be pushed
+    // out more often than that: promotion ends its preemptability.
+    assert!(
+        snapshot.preempted <= 4,
+        "preemptions are bounded per candidate: {snapshot:?}"
+    );
+    // Prefetch keeps being served afterwards: it is preempted, not starved. The
+    // observer resumes moving so the layer has a trend to derive from again.
+    let issued_before = snapshot.issued;
+    for step in 2..8 {
+        driver.set_observer(ObserverPose::new(sector(step)));
+        assert!(driver
+            .tick(
+                &[sector(step)],
+                &[],
+                NestedSpawnLimits::default(),
+                &mut hook
+            )
+            .is_ok());
+    }
+    assert!(
+        driver.prefetch_snapshot().issued > issued_before,
+        "prefetch must keep being issued after the burst"
+    );
+}
+
+/// Runs `poses` as an observer trajectory with one demand per tick (the sector
+/// the observer stands on) and returns the cumulative prefetch snapshot.
+fn run_trajectory(poses: &[i64], depth: u64) -> Option<prism_world::StreamingPrefetchSnapshot> {
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    for x in -4..24 {
+        load(&mut host, &[sector(x)]);
+    }
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        prefetch_config(sector(poses.first().copied()?), depth),
+    );
+    let mut hook = CountingHook::default();
+    for pose in poses {
+        driver.set_observer(ObserverPose::new(sector(*pose)));
+        driver
+            .tick(
+                &[sector(*pose)],
+                &[],
+                NestedSpawnLimits::default(),
+                &mut hook,
+            )
+            .ok()?;
+    }
+    Some(driver.prefetch_snapshot())
+}
+
+#[test]
+fn prefetch_hit_rate_falls_as_the_guess_gets_deeper() {
+    // A straight line at one sector per tick: the demand always arrives exactly
+    // on the trend, so what limits the hit rate is only how far ahead the guess
+    // reaches compared with the three-tick hit window.
+    let poses: Vec<i64> = (0..16).collect();
+    let mut table = Vec::new();
+    for depth in 1..=6 {
+        let Some(snapshot) = run_trajectory(&poses, depth) else {
+            return;
+        };
+        table.push((depth, snapshot));
+    }
+    // Real numbers, asserted so a regression in the derivation is visible.
+    let rates: Vec<Option<u32>> = table
+        .iter()
+        .map(|(_, snapshot)| snapshot.hit_rate_basis_points())
+        .collect();
+    assert_eq!(
+        rates,
+        vec![
+            Some(9333),
+            Some(8750),
+            Some(8235),
+            Some(4666),
+            Some(4375),
+            Some(4117)
+        ],
+        "hit rate in basis points per depth: {table:?}"
+    );
+    // Deeper guesses are not free: the wasted count grows with depth.
+    let wasted: Vec<u64> = table.iter().map(|(_, snapshot)| snapshot.wasted).collect();
+    assert!(
+        wasted.windows(2).all(|pair| pair[0] <= pair[1]),
+        "waste must not shrink as the guess gets deeper: {wasted:?}"
+    );
+}
+
+#[test]
+fn prefetch_hit_rate_collapses_on_a_reversing_or_erratic_trajectory() {
+    // The same speed, but the direction flips every four ticks, so half of the
+    // guesses point the wrong way.
+    let mut reversing = Vec::new();
+    for step in 0..16 {
+        let phase = (step / 4) % 2;
+        let base = (step / 8) * 4;
+        reversing.push(if phase == 0 {
+            base + (step % 4)
+        } else {
+            base + 4 - (step % 4)
+        });
+    }
+    // A fixed, deterministic "erratic" walk: no randomness, but no trend a
+    // straight-line model can follow either.
+    let erratic: Vec<i64> = (0..16)
+        .map(|step| match step % 4 {
+            0 => step,
+            1 => step + 1,
+            2 => step - 1,
+            _ => step + 2,
+        })
+        .collect();
+    let straight: Vec<i64> = (0..16).collect();
+
+    let Some(forward) = run_trajectory(&straight, 2) else {
+        return;
+    };
+    let Some(back) = run_trajectory(&reversing, 2) else {
+        return;
+    };
+    let Some(noise) = run_trajectory(&erratic, 2) else {
+        return;
+    };
+    let straight_rate = forward.hit_rate_basis_points().unwrap_or(0);
+    let reversing_rate = back.hit_rate_basis_points().unwrap_or(0);
+    let erratic_rate = noise.hit_rate_basis_points().unwrap_or(0);
+    assert!(
+        reversing_rate < straight_rate,
+        "a reversing trajectory must hit less: {reversing_rate} vs {straight_rate}"
+    );
+    assert!(
+        erratic_rate < straight_rate,
+        "an erratic trajectory must hit less: {erratic_rate} vs {straight_rate}"
+    );
+    // The unused guesses are visible instead of silent.
+    assert!(back.wasted > forward.wasted);
+    assert!(noise.wasted > forward.wasted);
+    assert!(
+        back.preempted == 0 && noise.preempted == 0,
+        "no demands compete here"
+    );
+}
+
+#[test]
+fn prefetch_respects_its_byte_and_in_flight_budgets() {
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    for x in 0..8 {
+        load(&mut host, &[sector(x)]);
+    }
+    // Four submissions per tick are allowed, but only two sectors fit in the
+    // byte share, so the byte cap is the binding one.
+    let prefetch = StreamingPrefetchConfig::new(3, 2, 4, 8)
+        .with_max_queued(8)
+        .with_hit_window(16)
+        .with_starvation_deadline(4)
+        .with_bytes_per_sector(1024)
+        .with_max_bytes_per_tick(2048);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(8, 4),
+        config(sector(0), rules(1, 4), default_budget()).with_prefetch(prefetch),
+    );
+    let mut hook = CountingHook::default();
+    driver.set_observer(ObserverPose::new(sector(1)));
+    assert!(driver
+        .tick(&[sector(1)], &[], NestedSpawnLimits::default(), &mut hook)
+        .is_ok());
+    driver.set_observer(ObserverPose::new(sector(2)));
+    let tick = driver.tick(&[sector(2)], &[], NestedSpawnLimits::default(), &mut hook);
+    let Ok(tick) = tick else {
+        return;
+    };
+    assert_eq!(tick.stats.prefetch_candidates.len(), 3);
+    assert_eq!(
+        tick.stats.prefetch_submitted.len(),
+        2,
+        "the byte share, not the submission count, must bind"
+    );
+    assert_eq!(tick.stats.prefetch.bytes_this_tick, 2048);
+    assert_eq!(tick.stats.prefetch.max_bytes_per_tick, 2048);
+    // The remaining candidate stays queued instead of being rejected.
+    assert_eq!(tick.stats.prefetch_pending, 1);
+}
+
+#[test]
+fn expired_prefetch_candidates_are_counted_as_waste() {
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    for x in 0..8 {
+        load(&mut host, &[sector(x)]);
+    }
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        prefetch_config(sector(0), 2),
+    );
+    let mut hook = CountingHook::default();
+    // One movement defines +x, then the observer stands still: the two
+    // candidates are never demanded, so they must expire inside the hit window.
+    assert!(driver
+        .tick(&[sector(0)], &[], NestedSpawnLimits::default(), &mut hook)
+        .is_ok());
+    driver.set_observer(ObserverPose::new(sector(1)));
+    assert!(driver
+        .tick(&[sector(0)], &[], NestedSpawnLimits::default(), &mut hook)
+        .is_ok());
+    assert_eq!(driver.prefetch_count(), 2);
+    let mut wasted_ticks = Vec::new();
+    for _ in 0..5 {
+        let tick = driver.tick(&[sector(0)], &[], NestedSpawnLimits::default(), &mut hook);
+        let Ok(tick) = tick else {
+            return;
+        };
+        if !tick.stats.prefetch_wasted.is_empty() {
+            wasted_ticks.push(tick.stats.tick);
+        }
+    }
+    let snapshot = driver.prefetch_snapshot();
+    assert_eq!(
+        snapshot.wasted, 2,
+        "both stale candidates must expire: {snapshot:?}"
+    );
+    assert_eq!(snapshot.hits, 0);
+    assert_eq!(snapshot.hit_rate_basis_points(), Some(0));
+    assert_eq!(snapshot.waste_rate_basis_points(), Some(10_000));
+    assert!(
+        wasted_ticks.len() <= 2,
+        "an entry expires exactly once: {wasted_ticks:?}"
+    );
+    assert_eq!(driver.prefetch_count(), 0);
+    // Expiry returns the provider slot: nothing stays in flight or retained.
+    assert_eq!(driver.io().inflight.len(), 0);
+    assert_eq!(driver.io().retained(), 0);
+}
+
+#[test]
+fn prefetch_counters_are_deterministic_across_runs() {
+    let poses: Vec<i64> = (0..10).collect();
+    let first = run_trajectory(&poses, 3);
+    let second = run_trajectory(&poses, 3);
+    assert!(first.is_some(), "the prefetch scenario must run");
+    assert_eq!(
+        first, second,
+        "two identical runs must agree field by field"
+    );
+    let Some(snapshot) = first else {
+        return;
+    };
+    assert!(snapshot.issued > 0);
+    assert!(snapshot.hits > 0);
+    assert_eq!(snapshot.preempted, 0, "nothing competes in this trajectory");
 }

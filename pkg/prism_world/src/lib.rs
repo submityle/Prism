@@ -55,10 +55,10 @@ pub use scene_transaction::{
 pub use streaming_tick::{
     ByteRange, NoopPhysicsHook, ObserverPose, StreamingCellCompletion, StreamingCellHandle,
     StreamingCellIo, StreamingCellPayload, StreamingCellRequest, StreamingDemandRules,
-    StreamingLane, StreamingPhysicsHook, StreamingSectorDeferral, StreamingSectorDemand,
-    StreamingSectorState, StreamingTickBudget, StreamingTickConfig, StreamingTickDriver,
-    StreamingTickFailure, StreamingTickPhase, StreamingTickReport, StreamingTickResult,
-    StreamingTickStats,
+    StreamingLane, StreamingPhysicsHook, StreamingPrefetchConfig, StreamingPrefetchSnapshot,
+    StreamingSectorDeferral, StreamingSectorDemand, StreamingSectorState, StreamingTickBudget,
+    StreamingTickConfig, StreamingTickDriver, StreamingTickFailure, StreamingTickPhase,
+    StreamingTickReport, StreamingTickResult, StreamingTickStats,
 };
 
 /// Per-frame budgets for the two hot policy paths.

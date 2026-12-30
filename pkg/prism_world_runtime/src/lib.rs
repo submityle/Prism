@@ -220,7 +220,8 @@ pub use streaming_io_adapter::{AssetContainerStreamingError, AssetContainerStrea
 #[cfg(feature = "streaming_tick")]
 pub use streaming_io_adapter::{
     CellRequestSource, CellRequestTable, MissingCellRequest, RangePolicy, StreamingCellIoAdapter,
-    StreamingCellIoAdapterError, StreamingCellIoStats, StreamingPriorityMap,
+    StreamingCellIoAdapterError, StreamingCellIoStats, StreamingPriorityMap, StreamingShareBudget,
+    StreamingShareDenial, StreamingShareGrant, StreamingShareLedger, StreamingShareSnapshot,
     MAX_TERMINALS_PER_POLL,
 };
 #[cfg(feature = "tasks")]

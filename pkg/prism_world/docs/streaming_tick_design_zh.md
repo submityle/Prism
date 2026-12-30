@@ -398,3 +398,155 @@ StreamingCellHandle, StreamingCellPayload, StreamingCellRequest, …}`；`Cargo.
 以及句柄需要显式 release 的调用负担（§8.2.2）。借用的引入没有牺牲零拷贝：`Cow::Borrowed` 路径端到端
 不复制字节（mmap 窗口直接可读），代价是接口从「返回值」变成「访问器 + 显式交还」——这是
 `&mut self` + 借用 + `forbid(unsafe)` 三者同时成立时唯一自洽的形态。
+
+## 11. 预取与份额分账（v0.1.0 增量）
+
+§2–§10 描述的是「有需求才读」。本节补两层：world 侧的**推测预取**（策略：猜哪些 sector、猜多深、
+什么时候让位）与 runtime 侧的**显式份额分账**（执行：谁能花多少字节、超限怎么拒）。两者都是纯增量，
+不改变五阶段顺序，也不改变「④ 提交是唯一发布点」。
+
+### 11.1 预取推导：只从已经发生的移动外推
+
+| 参数 | 默认 | 作用 |
+|---|---|---|
+| `enabled` | `false` | 关闭时与增量前逐字段同构（不产生候选、不占队列、不参与让位） |
+| `depth` | 3 | 沿趋势方向猜几个 sector |
+| `trend_window` | 2 | 趋势窗口 = 最近几个 tick 的观察者位姿 |
+| `max_submissions_per_tick` | 2 | 预取自己的每 tick 提交上限 |
+| `max_in_flight` | 4 | 预取自己的在飞上限 |
+| `max_queued` | 12 | 预取队列上限 |
+| `max_bytes_per_tick` | 512 KiB | 预取每 tick 字节上限 |
+| `bytes_per_sector` | 64 KiB | 无区间时的单 sector 估算（策略层不知道真实 cell 大小） |
+| `hit_window_ticks` | 12 | 候选多久没被认领就算浪费 |
+| `starvation_deadline` | 4 | 候选被抢占次数上限 / 晋升阈值 |
+
+推导公式（`track_trend` → `trend_vector` → `derive_prefetch`）：
+
+1. 每 tick 把 `config.observer.sector` 推入有界 FIFO，只保留最近 `trend_window` 个位姿（`window == 0` 时清空）。
+2. 有符号方向 `trend = (sign(x_last − x_first), sign(y_last − y_first), sign(z_last − z_first))`，
+   逐轴 `signum`，因此 `trend ∈ {−1, 0, 1}³`。
+3. 候选 `c_k = observer + k · trend`，`k ∈ 1..=depth`，`level` 继承观察者；坐标用
+   `saturating_mul` / `saturating_add`（不溢出、无 panic）。
+4. 过滤：`trend == (0,0,0)` 时**一个候选都不产生**（无证据不猜）；已在 `demands` 或 `prefetch` 里的跳过；
+   队列已达 `max_queued` 时 `skipped += 1` 并停止扩展（候选按 `k` 递增，停止即保序）。
+5. 有效窗口 `effective_hit_window = max(hit_window_ticks, starvation_deadline)`：候选项存在超过该窗口
+   仍未被真实需求认领，即判浪费并驱逐（取消在飞读 + 交还句柄 + `wasted += 1` + `bytes_wasted += bytes`）。
+
+为什么用 `sign` 而不是线性外推：sign 只用「方向」，对速度变化不敏感（变速不改方向），也没有可调系数；
+一次静止窗口立刻把趋势归零，停下时不会继续猜。反向、抖动轨迹下它会自然失效——§11.4 把失效量化了。
+
+### 11.2 独立预算：三个上限都不与需求共用
+
+| 上限 | 超限行为 |
+|---|---|
+| `max_submissions_per_tick` | 留队列，本 tick 不再提交（`slots = min(per_tick, max_in_flight − in_flight)`，为 0 直接返回） |
+| `max_in_flight` | 同上：已有在飞数扣减后再算名额 |
+| `max_bytes_per_tick` | 该候选**跳过而非 break**：按全序继续看下一个，保证「同预算、同顺序 → 同结果」 |
+| `max_queued` | `skipped += 1` 并停止扩展队列 |
+
+`admit_prefetch` 在 ② 里排在 `admit_io` **之后**：本 tick 的需求先拿 `max_io_submissions` 名额，预取只能
+用剩下的。也就是说预取的名额从不占用需求的名额，配置再错也只影响自己。提交失败的候选直接
+`prefetch.remove` + `failed += 1`，不无限重试——预算拒绝是 fail-closed，不是可恢复错误。
+
+### 11.3 让位与无饥饿界
+
+三个机制叠加：
+
+1. **同 tick 让位**：`yield_prefetch_to_demands` 在 ① 里、`admit_io` **之前**运行。等待中的需求数
+   `waiting` 取 `Pending && retry_at <= tick` 的条数；受害者取在飞且 `!promoted && preemptions <
+   starvation_deadline` 的候选，按 `(Reverse(distance), sector, token)` 升序取前 `waiting` 个，逐个
+   `io.cancel(token)`，只有 cancel 成功才计 `preempted`。释放的名额在**同一 tick** 的 ② 就能用。
+2. **采纳而非重读**：需求命中的候选被 `prefetch.remove` 后**整体转移**成 `DemandEntry`（`state` /
+   `token` / `handle` / `failures` / `age_ticks` 全部带过去），所以「在飞」直接变成需求读，「已 Ready」
+   甚至能在**同一 tick 的 ④** 发布。
+3. **有限抢占次数**：`age_ticks` 每 tick +1，`promoted = age_ticks >= starvation_deadline`，而受害者
+   过滤条件含 `!promoted`，所以一个候选被抢占的次数上限就是 `starvation_deadline`；此后它免疫。
+
+界（三条都成立，且都写进了测试）：
+
+- **需求侧界不变**：仍是 `deadline + ceil(N / max_io_submissions) + L + 1`（§5.2）。预取能占用的只是
+  provider 名额，而 ① 的让位在 ② 之前完成 → 需求因预取而多等**至多 1 个 tick**，且这一步发生在原界
+  的余量内；实测突发 Critical 在 `burst + 2` 内首提交。
+- **预取不饿死**：一个候选被抢占 ≤ `starvation_deadline` 次，之后晋升且不再被抢占；配合 `max_queued`
+  与「每 tick 从队头服务」，最坏等待 `starvation_deadline + ceil(max_queued / max_submissions_per_tick)`
+  = `StreamingPrefetchConfig::service_bound_ticks()`（默认 4 + 6 = 10）。
+- **provider 不泄漏**：cancel 与 release 成对调用；过期用例断言 `io().inflight == 0 && retained() == 0`。
+
+不成立的条件（如实记录）：provider 若对 `cancel` 返回 `false` 且永不完成，名额就不会释放——这是 §5.2
+已有的 provider 契约前提，本层不隐藏它（`cancel` 返回 false 不计 `preempted`）。
+
+### 11.4 命中率与每 tick 快照
+
+两种命中都算命中，但分开计：
+
+- `adopted_in_flight`：需求到来时候选还在飞，token 被转移 → 省一次提交；
+- `adopted_ready`：需求到来时 payload 已在手 → 省整轮 IO，且当 tick 可发布；
+- `wasted`：超过 `effective_hit_window` 未被认领。
+
+`StreamingPrefetchSnapshot` 同时给累计量与**每 tick 份额使用**：`submissions_this_tick` /
+`bytes_this_tick`，以及生效上限 `max_submissions_per_tick` / `max_in_flight` / `max_bytes_per_tick`。
+`hit_rate_basis_points()` = `hits / issued`（`issued == 0` 返回 `None`，与「0% 命中」区分），
+`waste_rate_basis_points()` 同理。`StreamingTickStats` 另有逐 tick 的
+`prefetch_candidates` / `prefetch_submitted` / `prefetch_completed` / `prefetch_hits` / `prefetch_wasted`
+/ `prefetch_preempted`（`Vec<SectorId>`，有序）与队列深度 `prefetch_pending` / `prefetch_in_flight` /
+`prefetch_ready`。
+
+实测（`prefetch_hit_rate_falls_as_the_guess_gets_deeper`、`..._collapses_on_a_reversing_or_erratic_trajectory`，
+内存 provider 延迟 0、`hit_window = 3`、16 tick、每 tick 只需求观察者自身 sector）：
+
+| 轨迹 | depth | issued | hits | wasted | 命中率 |
+|---|---|---|---|---|---|
+| 匀速 +x | 1 | 15 | 14 | 0 | 9333 bp = 93.3% |
+| 匀速 +x | 2 | 16 | 14 | 0 | 8750 bp = 87.5% |
+| 匀速 +x | 3 | 17 | 14 | 0 | 8235 bp = 82.4% |
+| 匀速 +x | 4 | 30 | 14 | 12 | 4666 bp = 46.7% |
+| 匀速 +x | 5 | 32 | 14 | 13 | 4375 bp = 43.8% |
+| 匀速 +x | 6 | 34 | 14 | 14 | 4117 bp = 41.2% |
+| 每 4 tick 反向 | 2 | 19 | 11 | 6 | 5789 bp = 57.9% |
+| 固定错步轨迹 | 2 | 24 | 6 | 14 | 2500 bp = 25.0% |
+
+读法（三条都是实测结论，不是估计）：
+
+1. 深度超过 `hit_window` 后命中率断崖：候选在窗口内没等到需求就被判浪费，随后**每个窗口重新下发一次**
+   （`issued` 17 → 30），`bytes_wasted` 从 0 涨到 786432 B。即「猜得比窗口更远」不是无成本的多猜，
+   而是重复读同一 sector。
+2. 反向轨迹把命中率从 87.5% 压到 57.9%，浪费 0 → 6：一半猜测指向错误方向，正是 sign 模型该失败的场景。
+3. 错步轨迹只剩 25.0%：固定模式的噪声对单步外推是致命的。
+
+`hit_window` 因此是这两条曲线的折中：窗口越大，深度大时越不容易误判浪费，但被浪费的 payload 保留越久
+（内存 + 句柄）。默认 12 偏保守。
+
+### 11.5 让位与预算的实测
+
+- `prefetch_yields_to_a_critical_burst_inside_the_declared_bound`：两个 tick 把 provider 占满
+  （`CappedIo` 容量 2、`latency = 1`），随后观察者停住（趋势归零 → 不再产出候选）并突发 Critical 需求。
+  断言 `preempted >= 1`、`preempted <= 4`（= `starvation_deadline`）、首提交在 `burst + 2` 内、
+  突发后继续移动仍能下发（`issued` 继续增长 = 不饿死）。
+- `prefetch_respects_its_byte_and_in_flight_budgets`：`max_bytes_per_tick` 只够一个候选时本 tick 只下发一个，
+  其余留队列。
+- `expired_prefetch_candidates_are_counted_as_waste`：静止 + 过期 → `wasted == 2`、`hit_rate == Some(0)`、
+  `waste_rate == Some(10000)`、`io().inflight == 0 && io().retained() == 0`。
+
+### 11.6 关闭语义与破坏性
+
+`StreamingPrefetchConfig::DEFAULT` 是 `enabled: false`：不配置就与增量前逐字段同构。
+`StreamingTickConfig::new(observer, rules, budget)` 三参数签名不变，新字段取默认值；需要预取时用
+`StreamingPrefetchConfig::new(depth, trend_window, max_submissions, max_in_flight)` + builder，再
+`StreamingTickConfig::with_prefetch`。`set_config` 关掉预取时会顺带 `clear_prefetch()`（取消在飞读 + 交还
+句柄），避免「开关一关、provider 名额漏着」。
+
+破坏性：`StreamingCellRequest` 加了私有字段 `prefetch`（只经 `with_prefetch` / `prefetch()` 访问），
+构造仍走 `new`，源码兼容；`StreamingTickConfig` 与 `StreamingTickStats` 加了公开字段，**用结构体字面量**
+构造它们的代码会编译失败（本 crate 内只有 `tick()` 一处，已同步）。
+
+### 11.7 确定性
+
+- 候选集合来自 `BTreeMap` + 全序，让位受害者来自全序 `(Reverse(distance), sector, token)`；
+  无哈希迭代序、无随机、无时钟；
+- 趋势窗口是有界 `Vec`，`while len > window { remove(0) }`，与 tick 数无关；
+- 所有新计数是 `u64` + `saturating_add`，不回绕；
+- `prefetch_counters_are_deterministic_across_runs`：同一 16 tick 轨迹跑两遍，逐字段比较
+  `StreamingPrefetchSnapshot`（含 `issued/hits/wasted/preempted/failed/skipped/bytes_*`）与每 tick 的
+  `prefetch_*` 向量。
+
+runtime 侧的份额分账见 `pkg/prism_world_runtime/docs/prism_world_streaming_share_ledger_zh.md`。
