@@ -4718,9 +4718,12 @@ fn wgpu_backend_records_and_clears_a_real_frame() {
         .chunks_exact(4)
         .map(|bytes| f32::from_ne_bytes(bytes.try_into().expect("f32-sized GI output")))
         .collect::<Vec<_>>();
+    // The buffer is sized for the largest admitted surface set (the GI cell
+    // grid), not for the material table: the published prefix is the material
+    // surface count, the tail is whatever the cell mode would own.
     assert_eq!(
         gi_values.len(),
-        crate::lighting_gpu::MAX_LIGHTING_SURFACES * 4
+        crate::lighting_gpu::MAX_GI_SURFACES * 4
     );
     for surface_index in 0..surfaces.len() {
         let base = surface_index * 4;
