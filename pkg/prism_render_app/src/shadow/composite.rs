@@ -115,7 +115,20 @@ pub const SHADOW_AREA_BLOCKER_RADIUS_TEXELS: f32 = 2.0;
 /// The kernel is a 3x3 grid, so a radius above three texels would undersample
 /// the penumbra and read as banding; the four emitter taps already soften the
 /// far-field edge, so the kernel stays small and the layer count stays sane.
-pub const SHADOW_AREA_MAX_PCF_TEXELS: f32 = 3.0;
+pub const SHADOW_AREA_MAX_PCF_TEXELS: f32 = 32.0;
+/// Far-to-near ratio of an area light's perspective fit.
+///
+/// The emitter is a plane, so a perspective map from its centre has to start
+/// somewhere: `/ 64` puts the near plane at `1/64` of the reach, which keeps a
+/// contact caster (a quarter of a metre off a four-metre emitter) inside the
+/// map while leaving enough depth precision for a 16-bit comparison.
+pub const SHADOW_AREA_DEPTH_RATIO: f32 = 64.0;
+/// Vertical field of view of an area light's perspective fit.
+///
+/// A right angle at `fovy / 2 = 45°` covers exactly `reach` at the far plane,
+/// which is the same square the orthographic fit used to cover, so the reach
+/// budget did not change with the projection.
+pub const AREA_SHADOW_FOV_RADIANS: f32 = core::f32::consts::FRAC_PI_2;
 
 /// Shadowed area lights one pixel may sample before the rest degrade.
 ///
@@ -429,19 +442,26 @@ pub const MIN_AREA_EMITTER_RADIUS: f32 = 1.0e-3;
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AreaFit {
     view_proj: Mat4,
+    /// Texel size at the far plane of the perspective map.
     texel_world_size: f32,
     depth_bias: f32,
     normal_bias: f32,
+    /// Distance from the emitter to the far plane; the slot's `depth_span`.
     depth_span: f32,
+    /// Distance from the emitter to the near plane (`depth_span / 64`).
+    near: f32,
     emitter_radius: f32,
 }
 
-/// Fits one area light's orthographic depth map.
+/// Fits one area light's perspective depth map.
 ///
-/// Depth is linear here — the view sits on the emitter plane looking down the
-/// emission axis and the projection is orthographic with the near plane at the
-/// emitter — which is what lets the shader convert a depth difference into a
-/// world-space blocker distance with one multiply-add.
+/// The view sits at the emitter's centre looking down the emission axis and the
+/// projection has a right-angle field of view, so the map covers the same
+/// `reach` square the earlier orthographic fit did — but it is centred on the
+/// emitter, which is what makes the receiver's own uv the texel that lies along
+/// the ray from the light. Depth is *not* linear in distance; the shader undoes
+/// the projection (`near * far / (far - z * (far - near))`) before it compares
+/// blocker and receiver distances.
 fn fit_area(light: &ShadowAreaLight, resolution: u32) -> Option<AreaFit> {
     if resolution == 0 {
         return None;
@@ -460,13 +480,23 @@ fn fit_area(light: &ShadowAreaLight, resolution: u32) -> Option<AreaFit> {
     if !reach.is_finite() || reach <= 0.0 {
         return None;
     }
-    let texel_world_size = 2.0 * reach / resolution as f32;
+    // A perspective fit from the emitter's centre, not an orthographic one
+    // straight down: the map has to answer "what lies along the ray from this
+    // light point to this receiver", and only a projection centred on the
+    // emitter makes the receiver's own uv the right lookup. An orthographic fit
+    // instead samples the receiver's *column*, so a blocker casts exactly its
+    // own straight-down footprint and the whole penumbra lands outside it.
+    let far = reach;
+    let near = far * (1.0 / SHADOW_AREA_DEPTH_RATIO);
+    if !near.is_finite() || near <= 0.0 || near >= far {
+        return None;
+    }
+    let texel_world_size = 2.0 * far / resolution as f32;
     if !texel_world_size.is_finite() || texel_world_size <= 0.0 {
         return None;
     }
     let view = prism_math::look_to_rh(light.center, forward, area_stable_up(forward));
-    let projection =
-        prism_math::orthographic_rh(-reach, reach, -reach, reach, 0.0, reach);
+    let projection = prism_math::perspective_rh(AREA_SHADOW_FOV_RADIANS, 1.0, near, far);
     let view_proj = projection * view;
     if !view_proj.to_cols_array().iter().all(|value| value.is_finite()) {
         return None;
@@ -474,9 +504,10 @@ fn fit_area(light: &ShadowAreaLight, resolution: u32) -> Option<AreaFit> {
     Some(AreaFit {
         view_proj,
         texel_world_size,
-        depth_bias: cascade_depth_bias(texel_world_size, reach),
+        depth_bias: cascade_depth_bias(texel_world_size, far),
         normal_bias: cascade_normal_bias(texel_world_size),
-        depth_span: reach,
+        depth_span: far,
+        near,
         emitter_radius: radius,
     })
 }
@@ -843,8 +874,14 @@ pub struct ShadowDiagnostics {
     pub cascades: u32,
     /// Per-cascade edge length in texels.
     pub resolution: u32,
-    /// Array layers the map occupies.
+    /// Array layers the map spans, as an extent.
+    ///
+    /// This is the shape of the atlas, not the number of caster passes: an
+    /// area-only frame spans `[0, SHADOW_CASCADE_SLOTS + slots)` but renders
+    /// only the area layers. See [`Self::layer_passes`].
     pub layer_count: u32,
+    /// Layers the caster pass renders this frame ([`ShadowFramePlan::layer_mask`]).
+    pub layer_passes: u32,
     /// Area-light layers that hold a rendered map this frame.
     pub area_slots: u32,
     /// Number of directional lights whose fit failed this frame.
@@ -867,6 +904,7 @@ impl Default for ShadowDiagnostics {
             cascades: 0,
             resolution: 0,
             layer_count: 0,
+            layer_passes: 0,
             area_slots: 0,
             fit_failures: 0,
             last_fit_error: None,
@@ -887,6 +925,7 @@ impl ShadowDiagnostics {
             cascades: plan.uniforms.cascade_count,
             resolution: plan.uniforms.resolution,
             layer_count: plan.layer_count,
+            layer_passes: plan.occupied_layer_count(),
             area_slots: plan.uniforms.area_slot_count(),
             fit_failures: plan.fit_failures,
             last_fit_error: plan.last_fit_error,
@@ -903,13 +942,14 @@ impl ShadowDiagnostics {
         let mut summary = String::new();
         let _ = write!(
             summary,
-            "shadow fallback={} sets={} cascades={} res={} layers={} area_slots={} \
+            "shadow fallback={} sets={} cascades={} res={} layers={} passes={} area_slots={} \
              fit_failures={} composite_fallback={} caster_draws={} caster_skipped={}",
             self.fallback,
             self.cascade_sets,
             self.cascades,
             self.resolution,
             self.layer_count,
+            self.layer_passes,
             self.area_slots,
             self.fit_failures,
             self.composite_bound_to_fallback,
@@ -988,7 +1028,8 @@ const SHADOW_AREA_COUNT_MASK: u32 = 0xfu << SHADOW_AREA_COUNT_SHIFT;
 const SHADOW_AREA_GOLDEN_ANGLE: f32 = 0.38196602;
 const SHADOW_AREA_BLOCKER_TAPS: u32 = 5u;
 const SHADOW_AREA_BLOCKER_RADIUS_TEXELS: f32 = 2.0;
-const SHADOW_AREA_MAX_PCF_TEXELS: f32 = 3.0;
+const SHADOW_AREA_MAX_PCF_TEXELS: f32 = 32.0;
+const SHADOW_AREA_DEPTH_RATIO: f32 = 64.0;
 const SHADOW_AREA_PIXEL_BUDGET: u32 = 4u;
 
 @group(3) @binding(0) var<uniform> shadow_uniforms: ShadowUniforms;
@@ -1094,6 +1135,17 @@ fn shadow_area_slot_index(light_index: u32) -> i32 {
 // One stored depth, clamped to the map. The area path loads texels instead of
 // using the comparison sampler so the blocker search, the PCF and the CPU
 // mirror in `shadow::area_reference` all evaluate the same arithmetic.
+// Distance from the emitter to a stored normalised depth.
+//
+// The area fit is a perspective projection from the emitter's centre, so the
+// depth it stores is not linear in world distance: `near` maps to 0 and `far` to
+// 1. Both the blocker distances and the receiver distance have to be brought
+// back into world units before they can be compared or subtracted, which is what
+// makes the penumbra formula dimensionally meaningful.
+fn shadow_area_distance(depth: f32, near: f32, far: f32) -> f32 {
+    return near * far / max(far - depth * (far - near), 1.0e-6);
+}
+
 fn shadow_area_depth(uv: vec2<f32>, layer: i32) -> f32 {
     let resolution = i32(max(shadow_uniforms.resolution, 1u));
     let coord = clamp(
@@ -1132,8 +1184,15 @@ fn shadow_area_visibility(
         return 1.0;
     }
     let texel = 1.0 / f32(max(shadow_uniforms.resolution, 1u));
-    let receiver = uv_depth.z * slot.depth_span;
+    let far = slot.depth_span;
+    let near = far * (1.0 / SHADOW_AREA_DEPTH_RATIO);
     let depth = uv_depth.z - slot.depth_bias;
+    let receiver = shadow_area_distance(depth, near, far);
+    // `texel_world_size` is the texel size at the far plane; a perspective map
+    // shrinks its texels linearly with distance, so the kernel and the penumbra
+    // have to be converted with the texel size at the receiver, not at the edge
+    // of the slab.
+    let texel_at_receiver = slot.texel_world_size * max(receiver / far, 1.0e-4);
     if ((shadow_uniforms.flags & SHADOW_FLAG_PCF) == 0u) {
         return shadow_area_compare(uv_depth.xy, layer, depth, true);
     }
@@ -1156,7 +1215,7 @@ fn shadow_area_visibility(
         if (any(sample_uv < vec2<f32>(0.0)) || any(sample_uv > vec2<f32>(1.0))) { continue; }
         let stored = shadow_area_depth(sample_uv, layer);
         if (stored < depth) {
-            blocker_sum = blocker_sum + stored * slot.depth_span;
+            blocker_sum = blocker_sum + shadow_area_distance(stored, near, far);
             blocker_taps = blocker_taps + 1.0;
         }
     }
@@ -1167,7 +1226,7 @@ fn shadow_area_visibility(
     // is why a contact shadow is sharp and a distant one is wide.
     let penumbra_world = slot.emitter_radius * max(receiver - blocker, 0.0) / blocker;
     let penumbra_texels = clamp(
-        penumbra_world / max(slot.texel_world_size, 1.0e-6),
+        penumbra_world / max(texel_at_receiver, 1.0e-9),
         0.0,
         SHADOW_AREA_MAX_PCF_TEXELS,
     );
@@ -1562,7 +1621,7 @@ mod tests {
     }
 
     #[test]
-    fn an_area_fit_is_a_linear_depth_slab_around_its_emitter() {
+    fn an_area_fit_is_a_perspective_slab_around_its_emitter() {
         let policy = ShadowFramePolicy::default();
         let radius = 2.0;
         let center = Vec3::new(1.0, 4.0, -2.0);
@@ -1577,16 +1636,35 @@ mod tests {
         let reach = radius * AREA_SHADOW_REACH_SCALE;
         assert_eq!(fit.depth_span, reach);
         assert_eq!(fit.emitter_radius, radius);
-        // The emitter plane is the near plane: the emitter centre projects to
-        // zero depth, and the far plane to one.
-        let projected = fit.view_proj * center.extend(1.0);
-        let ndc = projected.truncate() / projected.w;
-        assert!(ndc.z.abs() < 1.0e-5, "emitter depth must be zero: {ndc:?}");
-        let far = fit.view_proj * (center + Vec3::NEG_Y * reach).extend(1.0);
-        let far_ndc = far.truncate() / far.w;
-        assert!((far_ndc.z - 1.0).abs() < 1.0e-4, "far plane depth must be one: {far_ndc:?}");
-        // ...which is what makes the shader's depth-to-distance a multiply.
-        assert!((far_ndc.z * fit.depth_span - reach).abs() < 1.0e-3);
+        assert_eq!(fit.near, reach / SHADOW_AREA_DEPTH_RATIO);
+        // The near and far planes of the perspective map are the distances the
+        // shader reconstructs, so they have to project to zero and one exactly.
+        let project = |distance: f32| {
+            let point = center + Vec3::NEG_Y * distance;
+            let projected = fit.view_proj * point.extend(1.0);
+            let ndc = projected.truncate() / projected.w;
+            assert!(ndc.x.abs() < 1.0e-5 && ndc.y.abs() < 1.0e-5, "on axis: {ndc:?}");
+            ndc.z
+        };
+        assert!(project(fit.near).abs() < 1.0e-4, "near plane must be depth zero");
+        assert!(
+            (project(fit.depth_span) - 1.0).abs() < 1.0e-4,
+            "far plane must be depth one"
+        );
+        // Halfway through the slab is *not* halfway in depth: that non-linearity
+        // is exactly what `shadow_area_distance` inverts in the shader.
+        let middle = fit.depth_span * 0.5;
+        let middle_depth = project(middle);
+        let near = fit.near;
+        let far = fit.depth_span;
+        let reconstructed = near * far / (far - middle_depth * (far - near));
+        assert!(
+            (reconstructed - middle).abs() < 1.0e-2,
+            "the shader's depth-to-distance must invert this projection: {reconstructed} vs {middle}"
+        );
+        // A synthetic receiver further than the far plane is clipped by the
+        // depth range rather than silently shadowed.
+        assert!(project(fit.depth_span * 1.5) > 1.0);
         // Degenerate emitters are refused instead of producing a NaN matrix.
         assert!(fit_area(&ShadowAreaLight { emission_normal: Vec3::ZERO, ..area_light(radius, 1.0) }, 1024).is_none());
         assert!(fit_area(&area_light(radius, 1.0), 0).is_none());

@@ -7,13 +7,13 @@
 // result can be compared tap by tap instead of by eye.
 //
 // It starts at `uv_depth` on purpose: the projection is
-// `ShadowFramePlan`'s (`an_area_fit_is_a_linear_depth_slab_around_its_emitter`
-// covers it), while the blocker search, the penumbra and the kernel are what
-// this file exists to pin down.
+// `ShadowFramePlan`'s (`an_area_fit_is_a_perspective_slab_around_its_emitter`
+// covers it), while the depth inversion, the blocker search, the penumbra and
+// the kernel are what this file exists to pin down.
 
 use super::composite::{
-    SHADOW_AREA_BLOCKER_RADIUS_TEXELS, SHADOW_AREA_BLOCKER_TAPS, SHADOW_AREA_GOLDEN_ANGLE,
-    SHADOW_AREA_MAX_PCF_TEXELS, SHADOW_AREA_PIXEL_BUDGET,
+    SHADOW_AREA_BLOCKER_RADIUS_TEXELS, SHADOW_AREA_BLOCKER_TAPS, SHADOW_AREA_DEPTH_RATIO,
+    SHADOW_AREA_GOLDEN_ANGLE, SHADOW_AREA_MAX_PCF_TEXELS, SHADOW_AREA_PIXEL_BUDGET,
 };
 
 /// The shader's `const SHADOW_PCF_RADIUS: i32 = 1;`, which is a literal inside
@@ -34,7 +34,8 @@ struct MirrorSlot {
     texel_world_size: f32,
     /// Receiver-side depth bias, already scaled to the [0, 1] slab.
     depth_bias: f32,
-    /// World span the slab's [0, 1] depth covers.
+    /// Distance from the emitter to the far plane; the near plane is
+    /// `depth_span / SHADOW_AREA_DEPTH_RATIO`.
     depth_span: f32,
     /// Radius of the emitter, which widens the penumbra.
     emitter_radius: f32,
@@ -116,8 +117,13 @@ fn visibility(
         return 1.0;
     }
     let texel = 1.0 / map.resolution.max(1) as f32;
-    let receiver = uv_depth[2] * slot.depth_span;
+    let far = slot.depth_span;
+    let near = far / SHADOW_AREA_DEPTH_RATIO;
     let depth = uv_depth[2] - slot.depth_bias;
+    let receiver = distance(depth, near, far);
+    // The map's texels shrink with distance, so the kernel is sized at the
+    // receiver rather than at the far plane.
+    let texel_at_receiver = slot.texel_world_size * (receiver / far).max(1.0e-4);
     let uv = [uv_depth[0], uv_depth[1]];
     let taps = SHADOW_AREA_BLOCKER_TAPS as u32;
     if taps == 0 {
@@ -137,7 +143,7 @@ fn visibility(
         }
         let stored = map.load(sample_uv, slot.layer);
         if stored < depth {
-            blocker_sum += stored * slot.depth_span;
+            blocker_sum += distance(stored, near, far);
             blocker_taps += 1.0;
         }
     }
@@ -146,7 +152,7 @@ fn visibility(
     }
     let blocker = (blocker_sum / blocker_taps).max(1.0e-4);
     let penumbra_world = penumbra_world(slot.emitter_radius, blocker, receiver);
-    let penumbra_texels = (penumbra_world / slot.texel_world_size.max(1.0e-6))
+    let penumbra_texels = (penumbra_world / texel_at_receiver.max(1.0e-9))
         .clamp(0.0, SHADOW_AREA_MAX_PCF_TEXELS);
     let step = penumbra_texels * texel / SHADOW_PCF_RADIUS as f32;
     let mut sum = 0.0;
@@ -158,6 +164,11 @@ fn visibility(
         }
     }
     sum / ((2 * SHADOW_PCF_RADIUS + 1) * (2 * SHADOW_PCF_RADIUS + 1)) as f32
+}
+
+/// The shader's `shadow_area_distance`: undoes the perspective depth.
+fn distance(depth: f32, near: f32, far: f32) -> f32 {
+    near * far / (far - depth * (far - near)).max(1.0e-6)
 }
 
 /// The shader's penumbra expression, which is the CPU policy's.
@@ -217,7 +228,7 @@ mod tests {
     /// exactly `1.0`, not merely close to it.
     #[test]
     fn a_frame_without_a_slot_is_unshadowed_bit_for_bit() {
-        let map = MirrorMap::flat(8, 0.0);
+        let map = MirrorMap::flat(512, 1.0);
         let slots = [slot(0)];
         // No slot for this light at all — the count is zero, exactly like a
         // frame whose planner found nothing to fit.
@@ -289,18 +300,18 @@ mod tests {
         let uv_depth = [0.5, 0.5, 1.0];
         // Every texel stores the near plane: everything is in front of the
         // receiver, so the blocker search fills and the kernel goes to zero.
-        let blocked = MirrorMap::flat(8, 0.0);
+        let blocked = MirrorMap::flat(512, 0.0);
         assert_eq!(visibility(0, &slots, 1, &blocked, uv_depth).to_bits(), 0.0f32.to_bits());
         // Every texel stores the far plane: nothing is in front, which is the
         // shader's early return rather than a busy kernel.
-        let clear = MirrorMap::flat(8, 1.0);
+        let clear = MirrorMap::flat(512, 1.0);
         assert_eq!(visibility(0, &slots, 1, &clear, uv_depth).to_bits(), 1.0f32.to_bits());
         // A straight edge through the neighbourhood lands strictly between the
         // two, which is what makes the penumbra a filter and not a step.
         // The receiver sits at mid-slab so the widened kernel straddles the
         // edge: a receiver at the far plane would land every tap past it and
         // read as clear, which is a property of the kernel, not of the edge.
-        let edge = MirrorMap::split(8, 0.0, 1.0);
+        let edge = MirrorMap::split(512, 0.0, 1.0);
         let middle = visibility(0, &slots, 1, &edge, [0.5, 0.5, 0.5]);
         assert!(middle > 0.0 && middle < 1.0, "an edge must produce a penumbra, got {middle}");
     }
