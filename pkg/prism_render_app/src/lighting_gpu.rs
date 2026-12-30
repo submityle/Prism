@@ -3347,19 +3347,21 @@ fn composite_gi_bilateral(
     pixel_normal: vec3<f32>,
     fallback_slot: u32,
 ) -> vec3<f32> {
-    let fallback = gi[fallback_slot].xyz;
+    // The fallback slot is read at each exit and not before, so a pixel that
+    // resolves never pays for it. `params.gi.z == 0` is the material path and
+    // still costs exactly the one read it always did.
     if (params.gi.z == 0u) {
-        return fallback;
+        return gi[fallback_slot].xyz;
     }
     if (!finite(pixel_position.x) || !finite(pixel_position.y) || !finite(pixel_position.z) ||
         !finite(pixel_normal.x) || !finite(pixel_normal.y) || !finite(pixel_normal.z)) {
-        return fallback;
+        return gi[fallback_slot].xyz;
     }
     // A degenerate normal defines no tangent plane, so there is nothing to gate
     // against; the CPU mirror refuses the pixel for the same reason.
     let normal_length_squared = dot(pixel_normal, pixel_normal);
     if (!(normal_length_squared > 1.0e-24)) {
-        return fallback;
+        return gi[fallback_slot].xyz;
     }
     let unit_normal = pixel_normal / sqrt(normal_length_squared);
     let extent = textureDimensions(normal_gbuffer);
@@ -3409,6 +3411,14 @@ fn composite_gi_bilateral(
         if (!(centre_sample.w > 0.0)) {
             continue;
         }
+        // The normal gate needs only the centre's normal word, which is already
+        // in hand, so it runs before the three position loads: a neighbour on a
+        // crease is rejected for one texture read instead of four. The gates are
+        // a pure conjunction, so moving this one earlier cannot move a result.
+        let neighbour_normal = normalize_or(centre_sample.xyz, vec3<f32>(0.0, 1.0, 0.0));
+        if (!(dot(unit_normal, neighbour_normal) >= GI_BILATERAL_NORMAL_COS)) {
+            continue;
+        }
         let offset = composite_gi_position(centre) - pixel_position;
         if (!finite(offset.x) || !finite(offset.y) || !finite(offset.z)) {
             continue;
@@ -3430,19 +3440,15 @@ fn composite_gi_bilateral(
         if (!finite(tangential)) {
             continue;
         }
-        let neighbour_normal = normalize_or(centre_sample.xyz, vec3<f32>(0.0, 1.0, 0.0));
-        if (!(dot(unit_normal, neighbour_normal) >= GI_BILATERAL_NORMAL_COS)) {
-            continue;
-        }
         accumulated = accumulated + weight * gi[cell].xyz;
         total = total + weight;
     }
     if (!(total > 0.0) || !finite(total)) {
-        return fallback;
+        return gi[fallback_slot].xyz;
     }
     let resolved = accumulated / total;
     if (!finite(resolved.x) || !finite(resolved.y) || !finite(resolved.z)) {
-        return fallback;
+        return gi[fallback_slot].xyz;
     }
     return resolved;
 }
@@ -14196,4 +14202,11 @@ mod gi_cell_publish_tests {
 #[cfg(test)]
 mod gi_bilateral_tests {
     include!("../text/unit/gi_bilateral.rs");
+}
+
+// What the cell route's four-tap upsample costs a 1080p frame, measured on the
+// real composite rather than counted from the source.
+#[cfg(test)]
+mod gi_cell_perf_tests {
+    include!("../text/unit/gi_cell_perf.rs");
 }
