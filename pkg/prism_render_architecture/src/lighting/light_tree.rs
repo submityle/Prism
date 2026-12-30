@@ -203,12 +203,6 @@ impl LightTreeSource {
     /// accepted with `f32::MIN_POSITIVE` power (the app's `source_for` does the
     /// same for punctual lights) so a black light stays selectable rather than
     /// disappearing from the tree.
-    ///
-    /// A capsule is measured as its axis segment: [`AreaLightShape`] has no tube
-    /// radius field, so both its bounds and its area ignore the tube (see
-    /// [`AreaLightShape::bounds`]). A caller whose capsule does carry a tube has
-    /// to expand the shape before handing it in; this type cannot express the
-    /// larger sphere.
     #[must_use]
     pub fn for_area(shape: &AreaLightShape, radiance: [f32; 3]) -> Option<Self> {
         let shape = shape.orthonormal()?;
