@@ -139,6 +139,19 @@ pub use scatter_wind_placement::{
     SCATTER_WIND_POSE_FLAG_STILL, SCATTER_WIND_POSE_WORDS,
 };
 
+#[cfg(feature = "gpu")]
+mod terrain_lod_morph;
+
+#[cfg(feature = "gpu")]
+pub use terrain_lod_morph::{
+    GpuTerrainLodMorph, MorphBandShape, MorphLadderWeight, TerrainLodMorphBatch,
+    TerrainLodMorphBudget, TerrainLodMorphError, TerrainLodMorphVertex,
+    TERRAIN_LOD_MORPH_ABI_VERSION, TERRAIN_LOD_MORPH_ENTRY, TERRAIN_LOD_MORPH_MAX_ABS_COORDINATE,
+    TERRAIN_LOD_MORPH_MAX_DELTA, TERRAIN_LOD_MORPH_MAX_RATIO, TERRAIN_LOD_MORPH_MAX_VERTICES,
+    TERRAIN_LOD_MORPH_PARAMS_BYTES, TERRAIN_LOD_MORPH_RECORD_BYTES, TERRAIN_LOD_MORPH_VERTEX_BYTES,
+    TERRAIN_LOD_MORPH_VERTEX_WORDS, TERRAIN_LOD_MORPH_WGSL, TERRAIN_LOD_MORPH_WORKGROUP,
+};
+
 #[cfg(feature = "terrain_scatter")]
 mod planet_placement;
 
