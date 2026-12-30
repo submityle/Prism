@@ -989,3 +989,26 @@ temporal 只做每 cell 的指数滑动平均（`GI_TEMPORAL_SAMPLE_CAP = 8`）�
 - 形状只从 composite 已绑定的 `lights.areas[slot.light_index]` 读，故 `slot.light_index` 必须继续是该表索引（现在是，未来加间接层时要一起改）；
 - 采样仍是固定 8+16 tap 的量级，形状只影响 tap 的**位置**，不改变 tap 的**数量**，所以极细长胶囊的中段仍会有 1/16 的量化阶梯；
 - 没有 GPU timer：`area_taps_per_pixel` 是计数器，不是耗时。
+
+## 31. 2026-12-30 检查点（二十一）：cell 模式的成本分解，与"降采样"这条路的纠正
+
+计划里曾把 `gi-cells-downsample`（1080p K=12 → K=17，cell 14,400 → 约 7,200）写成能把合成端从 +6.5 ms 压到 3 ms 的手段。读完 §27 的实测与 P3 的 shader 后，这个前提是错的，先记账以免下一轮照着做无用功。
+
+### 31.1 成本在哪
+
+P3 的上采样是**逐像素**的（`composite_gi_bilateral`），不是逐 cell 的：
+
+- `composite_gi_world_per_pixel` 每像素 2 个探针 × (1 normal + 3 position) = **8 次 texture load**（`composite_gi_world_per_pixel` 内两轴各一次）；
+- 4 个 tap 里每个存活邻居：1 次 centre normal load + 最多 3 次 position load + 1 次 `gi[cell]` storage read；
+- fallback 读数已惰性化、法线门前移到 position 之前（累计 `b1518adfca`），最坏 29 → 28。
+
+**每个像素的 load 数与 cell 数无关**：cell 变粗只会让 `cells_x/cells_y` 变小，tap 数量、探针数量、门控数量都不变。因此降采样降低的是 **trace 射线数（57,600 → 28,800）与表大小（1 MiB / 2 MiB / 5 MiB 按 `MAX_GI_SURFACES` 定尺，不随分辨率变）**，不是合成端。
+
+### 31.2 结论
+
+- 降采样**不能**把 +6.5 ms 变成 3 ms；要动合成端只能减 tap 或减探针。
+- 真实可选手段（尚未实施，按收益排序）：
+  1. 探针只在**需要切线帽**时才测：`tangent_limit` 只在 `cell_size * world_per_pixel` 超过半 cell 时才有意义，可在 host 侧按相机/分辨率一次性判定，从而在多数帧跳过 8 次 load；
+  2. 开启 denoise 时把 4-tap 双线性降为最近 cell 的单 tap（三级 à-trous 已经做过跨 cell 平滑），代价是低采样帧的边缘略硬——需要 D2 对比"边界严格零光渗"这条既有断言；
+  3. 把 cell 中心的位置/法线**预烘进 cell 记录**（48 B 已有位置；补法线即可省掉 tap 内的 normal load），代价是记录变宽、`SURFACE_BYTES` 涨。
+- 降采样本身仍值得做，但理由是**trace 预算**（`MAX_HOST_TRACE_RAYS = 65,536`）而不是合成耗时：它能把 1 ray/cell 提到 2 ray/cell 而总量不变。
