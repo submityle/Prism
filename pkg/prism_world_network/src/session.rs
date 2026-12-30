@@ -10,11 +10,15 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use crate::residency_delta::ResidencyFrame;
 use crate::wire::{
     decode_packet, encode_packet, ByteFrameDecoder, ByteTransport, FrameDecodeStatus,
     FrameDecoderError, WireCodecError,
 };
-use crate::{AoiSubscription, AuthorityPolicy, DeltaEnvelope, PermissionError, SubscriptionId};
+use crate::{
+    AoiSubscription, AuthorityPolicy, DeltaEnvelope, PermissionError, ReplicationPolicy,
+    SubscriptionId,
+};
 use prism_world_persist::ActorId;
 
 /// Stable identity of one authenticated session.
@@ -53,6 +57,9 @@ pub enum WorldMessage {
     Subscribe(AoiSubscription),
     /// Removes a previously registered AOI subscription.
     Unsubscribe(SubscriptionId),
+    /// A residency replication frame: a chunked resident-set delta or a
+    /// request for a full snapshot.
+    Residency(ResidencyFrame),
 }
 
 /// A packet exchanged through a host-provided transport.
@@ -750,18 +757,49 @@ impl Session {
                     actual: subscription.subscriber(),
                 })
             }
-            WorldMessage::Subscribe(_) | WorldMessage::Unsubscribe(_) => Ok(()),
+            WorldMessage::Subscribe(_)
+            | WorldMessage::Unsubscribe(_)
+            | WorldMessage::Residency(ResidencyFrame::ResyncRequest(_)) => Ok(()),
+            WorldMessage::Residency(ResidencyFrame::DeltaChunk(_)) => {
+                self.authorize_residency_publish()
+            }
         }
     }
 
-    fn validate_incoming(&self, message: &WorldMessage) -> Result<(), SessionError> {
-        if let WorldMessage::Delta(envelope) = message {
-            self.config
-                .authority
-                .authorize_delta(envelope)
-                .map_err(SessionError::Permission)?;
+    /// Checks that this session's actor may publish resident-set deltas.
+    ///
+    /// A residency delta states the server's authoritative resident set, so the
+    /// same actor that owns world authority must be the one publishing it; a
+    /// read-only policy never publishes.
+    fn authorize_residency_publish(&self) -> Result<(), SessionError> {
+        if self.config.authority.replication() == ReplicationPolicy::ReadOnly {
+            return Err(SessionError::Permission(PermissionError::ReadOnly));
+        }
+        let expected = self.config.authority.authority();
+        if self.config.actor != expected {
+            return Err(SessionError::Permission(PermissionError::NotAuthority {
+                expected,
+                actual: self.config.actor,
+            }));
         }
         Ok(())
+    }
+
+    /// Validates an inbound message against this session's local policy.
+    ///
+    /// Inbound residency frames carry no actor field: a `PWN1` frame names only
+    /// the session, so which peer sent it is the host transport's authenticated
+    /// business. The message itself is structurally validated by the residency
+    /// codec, is version-gated on application, and cannot be *answered* without
+    /// [`Self::authorize_residency_publish`] on the send path.
+    fn validate_incoming(&self, message: &WorldMessage) -> Result<(), SessionError> {
+        let WorldMessage::Delta(envelope) = message else {
+            return Ok(());
+        };
+        self.config
+            .authority
+            .authorize_delta(envelope)
+            .map_err(SessionError::Permission)
     }
 
     fn ensure_authenticated(&self) -> Result<(), SessionError> {

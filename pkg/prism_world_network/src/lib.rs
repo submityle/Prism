@@ -16,6 +16,7 @@ extern crate std;
 mod crypto_transport;
 #[cfg(feature = "crypto")]
 mod psk_handshake;
+mod residency_delta;
 mod server_mesh;
 mod session;
 #[cfg(feature = "std")]
@@ -38,6 +39,13 @@ pub use prism_world_stream::{AabbI64, GlobalPos, SectorId};
 #[cfg(feature = "crypto")]
 pub use psk_handshake::{
     ClientHandshake, ClientHello, HandshakeError, SecureSessionConfig, ServerHandshake, ServerHello,
+};
+pub use residency_delta::{
+    decode_frame, encode_frame, ResidencyApplyOutcome, ResidencyAssembly, ResidencyBudget,
+    ResidencyBudgetKind, ResidencyChunkAssembler, ResidencyDelta, ResidencyDeltaChunk,
+    ResidencyDeltaSections, ResidencyError, ResidencyFrame, ResidencyGate, ResidencyKey,
+    ResidencyResyncRequest, ResidencyState, ResidencyVersion, ResidentTree, ResyncCause,
+    TreeRebinding, TreeVariantUpdate, MAX_RESIDENCY_CHUNKS, RESIDENCY_PROTOCOL_VERSION,
 };
 pub use server_mesh::{
     AbortOutcome, AdmissionError, ApplyOutcome, AuthorityEpoch, AuthorityLease, AuthorityLoad,

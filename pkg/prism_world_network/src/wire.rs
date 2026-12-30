@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use prism_world_persist::{decode_transaction, encode_transaction, ActorId, CodecError};
 
+use crate::residency_delta::{decode_frame, encode_frame, ResidencyBudget, ResidencyError};
 use crate::{
     AabbI64, AoiSubscription, DeltaEnvelope, GlobalPos, SectorId, SessionId, SubscriptionId,
     TransportPacket, WorldMessage,
@@ -22,7 +23,8 @@ const KIND_DELTA: u8 = 1;
 const KIND_SUBSCRIBE: u8 = 2;
 const KIND_UNSUBSCRIBE: u8 = 3;
 const KIND_ACK: u8 = 4;
-const HEADER_BYTES: usize = 4 + 1 + 16 + 8 + 1 + 4;
+const KIND_RESIDENCY: u8 = 5;
+pub(crate) const HEADER_BYTES: usize = 4 + 1 + 16 + 8 + 1 + 4;
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
 /// Maximum encoded transport payload accepted by this codec.
@@ -346,6 +348,8 @@ pub enum WireCodecError {
     InvalidSequence(u64),
     /// A persist transaction codec rejected the delta payload.
     Persistence(CodecError),
+    /// The residency delta codec rejected the residency payload.
+    Residency(ResidencyError),
     /// An allocation failed before any output was published.
     AllocationFailed,
 }
@@ -387,6 +391,11 @@ pub fn encode_packet(packet: &TransportPacket) -> Result<Vec<u8>, WireCodecError
                 (KIND_SUBSCRIBE, payload)
             }
             WorldMessage::Unsubscribe(id) => (KIND_UNSUBSCRIBE, id.0.to_le_bytes().to_vec()),
+            WorldMessage::Residency(frame) => (
+                KIND_RESIDENCY,
+                encode_frame(frame, &ResidencyBudget::TRANSPORT_CEILING)
+                    .map_err(WireCodecError::Residency)?,
+            ),
         },
         TransportPacket::Ack { .. } => (KIND_ACK, Vec::new()),
     };
@@ -465,6 +474,10 @@ pub fn decode_packet(bytes: &[u8]) -> Result<TransportPacket, WireCodecError> {
             u128::from_le_bytes(payload.try_into().unwrap()),
         )),
         KIND_UNSUBSCRIBE => return Err(WireCodecError::InvalidLength),
+        KIND_RESIDENCY => WorldMessage::Residency(
+            decode_frame(payload, &ResidencyBudget::TRANSPORT_CEILING)
+                .map_err(WireCodecError::Residency)?,
+        ),
         KIND_ACK if payload.is_empty() => {
             return Ok(TransportPacket::Ack { session, sequence });
         }
