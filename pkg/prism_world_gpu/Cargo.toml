@@ -33,6 +33,16 @@ prism_world_io = { path = "../prism_world_io", default-features = false }
 prism_render_driver_null = { path = "../../os-backends/prism_render_driver_null" }
 wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "vulkan", "dx12"] }
 
+[[test]]
+name = "planet_terrain_render_graph"
+path = "text/integration/planet_terrain_render_graph.rs"
+required-features = ["planet_terrain_rhi"]
+
+[[test]]
+name = "planet_terrain_render_graph_gpu"
+path = "text/integration/planet_terrain_render_graph_gpu.rs"
+required-features = ["planet_terrain_rhi"]
+
 [[bench]]
 name = "resident_visibility"
 harness = false

@@ -4,7 +4,14 @@
 //! extraction or a product renderer. Callers must preserve one publication
 //! lineage between delta applications. A full snapshot can be applied at any
 //! time to resynchronize (including after a missed delta).
+//!
+//! The cache owns the per-tile buffers and the exact indexed draw range; both
+//! [`PlanetTerrainRhiCache::encode_draw`] (a caller-owned pass) and
+//! [`crate::planet_terrain_render_graph`] (an executable render graph) read that
+//! range through [`PlanetTerrainTile::draw_range`], so the two consumers cannot
+//! drift apart.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -44,6 +51,101 @@ pub struct PlanetTerrainRhiStats {
     pub tiles: usize,
     /// Total allocated vertex and index buffer payload bytes.
     pub buffer_bytes: u64,
+}
+
+/// The indexed draw range of one resident planetary tile.
+///
+/// `indices` is the exact range a renderer passes to `draw_indexed`; `vertices`
+/// is the vertex span that range addresses. Both come from the published mesh
+/// and are never recomputed from buffer sizes, so a graph lowering cannot
+/// silently draw a different span than
+/// [`PlanetTerrainRhiCache::encode_draw`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanetTerrainDrawRange {
+    /// Tile identity of the owning mesh.
+    pub key: TileKey,
+    /// Index range inside the tile's `u32` index buffer.
+    pub indices: Range<u32>,
+    /// Vertex range addressed by `indices`.
+    pub vertices: Range<u32>,
+    /// Payload bytes of this tile's vertex and index buffers.
+    pub bytes: u64,
+}
+
+/// A borrowed, read-only view of one resident tile's GPU buffers.
+///
+/// The cache keeps ownership. This view exposes only the identities and the
+/// draw range a renderer needs in order to import the buffers into a render
+/// graph or replay them into a caller-owned pass; it cannot mutate or retire
+/// them.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanetTerrainTile<'a> {
+    key: TileKey,
+    vertex: &'a wgpu::Buffer,
+    index: &'a wgpu::Buffer,
+    vertex_count: u32,
+    index_count: u32,
+    bytes: u64,
+}
+
+impl<'a> PlanetTerrainTile<'a> {
+    fn new(tile: &'a GpuTile) -> Self {
+        Self {
+            key: tile.key,
+            vertex: &tile.vertex,
+            index: &tile.index,
+            vertex_count: tile.vertex_count,
+            index_count: tile.index_count,
+            bytes: tile.bytes,
+        }
+    }
+
+    /// Returns the tile key of this mesh.
+    #[must_use]
+    pub fn key(&self) -> TileKey {
+        self.key
+    }
+
+    /// Returns the packed vertex buffer (`PLANET_TERRAIN_VERTEX_STRIDE` ABI).
+    #[must_use]
+    pub fn vertex_buffer(&self) -> &'a wgpu::Buffer {
+        self.vertex
+    }
+
+    /// Returns the `u32` index buffer.
+    #[must_use]
+    pub fn index_buffer(&self) -> &'a wgpu::Buffer {
+        self.index
+    }
+
+    /// Returns the number of vertices stored in the vertex buffer.
+    #[must_use]
+    pub fn vertex_count(&self) -> u32 {
+        self.vertex_count
+    }
+
+    /// Returns the number of indices stored in the index buffer.
+    #[must_use]
+    pub fn index_count(&self) -> u32 {
+        self.index_count
+    }
+
+    /// Returns the payload bytes of the vertex and index buffers.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Returns this tile's indexed draw range.
+    #[must_use]
+    pub fn draw_range(&self) -> PlanetTerrainDrawRange {
+        PlanetTerrainDrawRange {
+            key: self.key,
+            indices: 0..self.index_count,
+            vertices: 0..self.vertex_count,
+            bytes: self.bytes,
+        }
+    }
 }
 
 /// Validation, sequencing, budget, or resource ownership failure.
@@ -152,6 +254,7 @@ struct GpuTile {
     key: TileKey,
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
+    vertex_count: u32,
     index_count: u32,
     bytes: u64,
 }
@@ -471,21 +574,61 @@ impl PlanetTerrainRhiCache {
     }
 
     /// Encodes one tile's indexed draw into a caller-owned render pass.
+    ///
+    /// The bindings and the indexed range come from [`Self::tile`], which is
+    /// also what [`crate::planet_terrain_render_graph`] lowers into a graph
+    /// pass. Both consumers therefore share one draw-list definition.
     pub fn encode_draw<'pass>(
         &'pass self,
         tile: TileKey,
         pass: &mut wgpu::RenderPass<'pass>,
     ) -> Result<(), PlanetTerrainRhiError> {
-        let gpu_tile = self
-            .tiles
-            .binary_search_by_key(&tile, |entry| entry.key)
-            .ok()
-            .map(|index| &self.tiles[index])
-            .ok_or(PlanetTerrainRhiError::InvalidMesh)?;
-        pass.set_vertex_buffer(0, gpu_tile.vertex.slice(..));
-        pass.set_index_buffer(gpu_tile.index.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..gpu_tile.index_count, 0, 0..1);
+        let resident = self.tile(tile).ok_or(PlanetTerrainRhiError::InvalidMesh)?;
+        pass.set_vertex_buffer(0, resident.vertex_buffer().slice(..));
+        pass.set_index_buffer(resident.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(resident.draw_range().indices, 0, 0..1);
         Ok(())
+    }
+
+    /// Returns the committed publication generation, or `None` while the cache
+    /// still requires a full snapshot.
+    #[must_use]
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    /// Returns the number of resident tile meshes.
+    #[must_use]
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Looks up one resident tile without allocating.
+    #[must_use]
+    pub fn tile(&self, key: TileKey) -> Option<PlanetTerrainTile<'_>> {
+        let index = self
+            .tiles
+            .binary_search_by_key(&key, |entry| entry.key)
+            .ok()?;
+        Some(PlanetTerrainTile::new(&self.tiles[index]))
+    }
+
+    /// Iterates resident tiles in [`TileKey`] order.
+    pub fn tiles(&self) -> impl Iterator<Item = PlanetTerrainTile<'_>> + '_ {
+        self.tiles.iter().map(PlanetTerrainTile::new)
+    }
+
+    /// Returns one tile's indexed draw range.
+    #[must_use]
+    pub fn draw_range(&self, key: TileKey) -> Option<PlanetTerrainDrawRange> {
+        self.tile(key).map(|tile| tile.draw_range())
+    }
+
+    /// Iterates resident indexed draw ranges in [`TileKey`] order.
+    pub fn draw_ranges(&self) -> impl Iterator<Item = PlanetTerrainDrawRange> + '_ {
+        self.tiles
+            .iter()
+            .map(|tile| PlanetTerrainTile::new(tile).draw_range())
     }
 
     /// Returns the current committed cache accounting.
@@ -586,6 +729,8 @@ impl PlanetTerrainRhiCache {
                 });
             next.push(GpuTile {
                 key: tile.key,
+                vertex_count: u32::try_from(tile.vertices.len())
+                    .map_err(|_| PlanetTerrainRhiError::SizeOverflow)?,
                 vertex,
                 index,
                 index_count: tile.index_count,
@@ -602,6 +747,7 @@ impl GpuTile {
             key: self.key,
             vertex: self.vertex.clone(),
             index: self.index.clone(),
+            vertex_count: self.vertex_count,
             index_count: self.index_count,
             bytes: self.bytes,
         }
