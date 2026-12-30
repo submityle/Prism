@@ -6,14 +6,20 @@ use core::fmt;
 use core::mem::size_of;
 use core::ops::Range;
 use core::slice::ChunksExact;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use prism_asset::StableGuid;
 
+use crate::block::{parse_index, BlockDecodeBackend, BlockIndex};
 use crate::format::{
     read_u16, read_u32, read_u64, ChunkInfo, Codec, ContainerError, ContainerInfo, EntryInfo,
     CHUNK_FORMAT_VERSION, CHUNK_HEADER_SIZE, CHUNK_RECORD_SIZE, CHUNK_TABLE_RECORD_SIZE, MAGIC,
 };
-use crate::{CellPayload, ContainerReadBudget, MmapRangeSource, RangeSource};
+use crate::{
+    CellPayload, ContainerReadBudget, MmapRangeSource, PayloadDeliveryStats, RangeSource,
+    SharedChunk,
+};
 
 use super::decode_chunk_source;
 
@@ -31,6 +37,88 @@ pub struct MmapV2DirectoryView {
     chunk_count: usize,
     metadata_bytes: u64,
     budget: ContainerReadBudget,
+    delivery: Arc<DeliveryCache>,
+}
+
+/// Cumulative delivery counters, shared by every clone of a view.
+///
+/// Counters use atomics so the pure-mapping delivery path never takes a lock:
+/// a raw entry still crosses threads exactly as before.
+#[derive(Default)]
+struct DeliveryCounters {
+    mapped_windows: AtomicU64,
+    shared_slices: AtomicU64,
+    chunk_decodes: AtomicU64,
+    chunk_cache_hits: AtomicU64,
+    streamed_entries: AtomicU64,
+}
+
+impl DeliveryCounters {
+    fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> PayloadDeliveryStats {
+        PayloadDeliveryStats {
+            mapped_windows: self.mapped_windows.load(Ordering::Relaxed),
+            shared_slices: self.shared_slices.load(Ordering::Relaxed),
+            chunk_decodes: self.chunk_decodes.load(Ordering::Relaxed),
+            chunk_cache_hits: self.chunk_cache_hits.load(Ordering::Relaxed),
+            streamed_entries: self.streamed_entries.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// One-slot reuse cache for the chunk this view most recently served.
+///
+/// Entries of a chunk are normally delivered in sequence, so a single slot turns
+/// a per-entry decode into one decode plus cheap slices. The slot also retains
+/// the parsed `BlockDeflate` index, which keeps the identity-window
+/// classification independent of delivery order: a raw block is still borrowed
+/// after a peer entry forced that chunk to be decoded.
+///
+/// Both retained values own budget reservations, so the cache is bounded by one
+/// chunk and is released by [`MmapV2DirectoryView::clear_payload_cache`], when a
+/// different chunk displaces it, or when the last clone of the view drops.
+#[derive(Default)]
+struct DeliveryCache {
+    slot: Mutex<Option<CachedChunk>>,
+    stats: DeliveryCounters,
+}
+
+struct CachedChunk {
+    chunk_id: u32,
+    index: Option<Arc<BlockIndex>>,
+    decoded: Option<Arc<SharedChunk>>,
+}
+
+impl CachedChunk {
+    fn new(chunk_id: u32) -> Self {
+        Self {
+            chunk_id,
+            index: None,
+            decoded: None,
+        }
+    }
+}
+
+/// How [`MmapV2DirectoryView::stream_entry_payload`] served one entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryStreamStatus {
+    /// Every byte was handed to the consumer in increasing raw-offset windows.
+    Streamed {
+        /// Total bytes handed over.
+        bytes: u64,
+        /// Number of windows the bytes were delivered in.
+        windows: u64,
+    },
+    /// The chunk codec keeps no block index, so a block-granular borrow is
+    /// impossible and nothing was consumed. Callers fall back to
+    /// [`MmapV2DirectoryView::entry_payload`].
+    NotStreamable {
+        /// Codec of the chunk that owns the entry.
+        codec: Codec,
+    },
 }
 
 pub(crate) struct MmapGuidIter<'a> {
@@ -467,6 +555,7 @@ impl MmapV2DirectoryView {
             chunk_count,
             metadata_bytes,
             budget,
+            delivery: Arc::new(DeliveryCache::default()),
         })
     }
 
@@ -504,13 +593,24 @@ impl MmapV2DirectoryView {
 
     /// Delivers one validated entry as a borrowed window or an owned buffer.
     ///
-    /// A raw chunk is contiguous inside the mapping, so the entry is returned
-    /// as [`CellPayload::Mapped`] after hashing the borrowed bytes in place:
-    /// neither a cell-sized copy nor an intermediate allocation happens. A
-    /// compressed chunk is inflated exactly once, and the entry is moved out of
-    /// that buffer when it spans the whole chunk. Entries sharing a compressed
-    /// chunk with other entries are copied once because decompression results
-    /// cannot alias a per-entry window.
+    /// Classification is decided per entry from the validated layout, and each
+    /// case is counted in [`Self::payload_delivery_stats`]:
+    ///
+    /// 1. A `Raw` chunk stores the entry verbatim, so the payload is
+    ///    [`CellPayload::Mapped`] over `chunk.offset + entry.raw_offset`.
+    /// 2. A `BlockDeflate` chunk borrows the same way when every block covering
+    ///    the entry stores its bytes raw (see [`BlockIndex::identity_window`]):
+    ///    contiguous raw blocks store exactly their decoded bytes, so the entry
+    ///    is a contiguous slice of the mapping and is [`CellPayload::Mapped`]
+    ///    without decoding anything. Incompressible `BlockDeflate` blocks take
+    ///    this path, including blocks that follow a compressed one.
+    /// 3. Any other compressed entry genuinely needs decoding. The chunk is
+    ///    decoded at most once and shared: the entry becomes
+    ///    [`CellPayload::Shared`], one window of that buffer, so peers cost a
+    ///    slice instead of another decode or another cell-sized copy.
+    ///
+    /// Every path re-hashes the delivered bytes against the directory checksum,
+    /// so a wrong classification can only fail closed, never hand out bad bytes.
     ///
     /// # Errors
     ///
@@ -536,40 +636,41 @@ impl MmapV2DirectoryView {
     pub fn entry_payload_with_backend(
         &self,
         guid: StableGuid,
-        block_decode_backend: &dyn crate::block::BlockDecodeBackend,
+        block_decode_backend: &dyn BlockDecodeBackend,
     ) -> Result<CellPayload, ContainerError> {
         let entry = self.entry(guid).ok_or(ContainerError::MissingAsset(guid))?;
         let chunk = self
             .chunk(entry.chunk_id)
             .ok_or(ContainerError::InvalidDirectory)?;
-        let bytes = self.source.mapped_bytes();
         if chunk.codec == Codec::Raw {
             let start = chunk
                 .offset
                 .checked_add(entry.raw_offset)
                 .ok_or(ContainerError::IntegerOverflow)?;
-            let range = checked_range(start, entry.raw_len, bytes.len())?;
-            let borrowed = bytes
-                .get(range.clone())
-                .ok_or(ContainerError::OutOfBounds)?;
-            if blake3::hash(borrowed).as_bytes() != &entry.hash {
-                return Err(ContainerError::HashMismatch);
-            }
+            let range = self.mapped_window(start, &entry)?;
+            DeliveryCounters::bump(&self.delivery.stats.mapped_windows);
             return Ok(CellPayload::Mapped {
                 source: Arc::clone(&self.source),
                 range,
             });
         }
-        let decoded = decode_chunk_source(
-            self.source.as_ref(),
-            chunk,
-            self.metadata_bytes,
-            &self.budget,
-            block_decode_backend,
-        )?;
-        if blake3::hash(&decoded).as_bytes() != &chunk.hash {
-            return Err(ContainerError::HashMismatch);
+        let mut slot = self.lock_slot();
+        if chunk.codec == Codec::BlockDeflate {
+            let index = self.cached_index(&mut slot, chunk)?;
+            if let Some(stored_offset) = index.identity_window(entry.raw_offset, entry.raw_len)? {
+                let start = chunk
+                    .offset
+                    .checked_add(stored_offset)
+                    .ok_or(ContainerError::IntegerOverflow)?;
+                let range = self.mapped_window(start, &entry)?;
+                DeliveryCounters::bump(&self.delivery.stats.mapped_windows);
+                return Ok(CellPayload::Mapped {
+                    source: Arc::clone(&self.source),
+                    range,
+                });
+            }
         }
+        let decoded = self.decoded_chunk(&mut slot, chunk, block_decode_backend)?;
         let start =
             usize::try_from(entry.raw_offset).map_err(|_| ContainerError::IntegerOverflow)?;
         let end = usize::try_from(
@@ -579,19 +680,245 @@ impl MmapV2DirectoryView {
                 .ok_or(ContainerError::IntegerOverflow)?,
         )
         .map_err(|_| ContainerError::IntegerOverflow)?;
-        if start == 0 && end == decoded.len() {
-            if blake3::hash(&decoded).as_bytes() != &entry.hash {
-                return Err(ContainerError::HashMismatch);
-            }
-            return Ok(CellPayload::Owned(decoded.into_vec()));
-        }
-        let slice = decoded.get(start..end).ok_or(ContainerError::OutOfBounds)?;
+        let slice = decoded
+            .bytes()
+            .get(start..end)
+            .ok_or(ContainerError::OutOfBounds)?;
         if blake3::hash(slice).as_bytes() != &entry.hash {
             return Err(ContainerError::HashMismatch);
         }
-        let mut owned = crate::budget::zeroed(entry.raw_len)?;
-        owned.copy_from_slice(slice);
-        Ok(CellPayload::Owned(owned))
+        DeliveryCounters::bump(&self.delivery.stats.shared_slices);
+        Ok(CellPayload::shared(decoded, start..end))
+    }
+
+    /// Streams one validated entry to `consume` without materialising it.
+    ///
+    /// This is the borrowing alternative to [`Self::entry_payload`] for payloads
+    /// larger than the in-flight budget. Raw chunks and identity blocks are
+    /// handed over as one window of the mapping. A `BlockDeflate` chunk that
+    /// must be decoded is walked block by block
+    /// ([`BlockIndex::for_each_decoded_block`]), so peak memory stays near one
+    /// block instead of one chunk.
+    ///
+    /// `consume` receives each piece's offset relative to the start of the entry
+    /// and never more than one block of bytes. Pieces arrive in increasing
+    /// offset order and cover the entry exactly once. A whole-chunk `Deflate`
+    /// chunk has no block index, so it is reported as
+    /// [`EntryStreamStatus::NotStreamable`] without consuming anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerError::MissingAsset`] for an unknown GUID and
+    /// propagates range, hash, budget, backend and consumer errors; the first
+    /// error stops the stream.
+    pub fn stream_entry_payload<F>(
+        &self,
+        guid: StableGuid,
+        block_decode_backend: &dyn BlockDecodeBackend,
+        consume: &mut F,
+    ) -> Result<EntryStreamStatus, ContainerError>
+    where
+        F: FnMut(u64, &[u8]) -> Result<(), ContainerError>,
+    {
+        let entry = self.entry(guid).ok_or(ContainerError::MissingAsset(guid))?;
+        let chunk = self
+            .chunk(entry.chunk_id)
+            .ok_or(ContainerError::InvalidDirectory)?;
+        match chunk.codec {
+            Codec::Raw => {
+                let start = chunk
+                    .offset
+                    .checked_add(entry.raw_offset)
+                    .ok_or(ContainerError::IntegerOverflow)?;
+                let range = self.mapped_window(start, &entry)?;
+                let bytes = self
+                    .source
+                    .mapped_bytes()
+                    .get(range)
+                    .ok_or(ContainerError::OutOfBounds)?;
+                consume(0, bytes)?;
+                DeliveryCounters::bump(&self.delivery.stats.streamed_entries);
+                Ok(EntryStreamStatus::Streamed {
+                    bytes: entry.raw_len,
+                    windows: 1,
+                })
+            }
+            Codec::BlockDeflate => {
+                let index = {
+                    let mut slot = self.lock_slot();
+                    self.cached_index(&mut slot, chunk)?
+                };
+                if let Some(stored_offset) =
+                    index.identity_window(entry.raw_offset, entry.raw_len)?
+                {
+                    let start = chunk
+                        .offset
+                        .checked_add(stored_offset)
+                        .ok_or(ContainerError::IntegerOverflow)?;
+                    let range = self.mapped_window(start, &entry)?;
+                    let bytes = self
+                        .source
+                        .mapped_bytes()
+                        .get(range)
+                        .ok_or(ContainerError::OutOfBounds)?;
+                    consume(0, bytes)?;
+                    DeliveryCounters::bump(&self.delivery.stats.streamed_entries);
+                    return Ok(EntryStreamStatus::Streamed {
+                        bytes: entry.raw_len,
+                        windows: 1,
+                    });
+                }
+                let base = entry.raw_offset;
+                let mut windows = 0_u64;
+                let mut forward = |offset: u64, piece: &[u8]| {
+                    let relative = offset
+                        .checked_sub(base)
+                        .ok_or(ContainerError::InvalidRange)?;
+                    windows = windows.saturating_add(1);
+                    consume(relative, piece)
+                };
+                index.for_each_decoded_block(
+                    self.source.as_ref(),
+                    entry.raw_offset,
+                    entry.raw_len,
+                    &self.budget,
+                    block_decode_backend,
+                    &mut forward,
+                )?;
+                DeliveryCounters::bump(&self.delivery.stats.streamed_entries);
+                Ok(EntryStreamStatus::Streamed {
+                    bytes: entry.raw_len,
+                    windows,
+                })
+            }
+            _ => Ok(EntryStreamStatus::NotStreamable { codec: chunk.codec }),
+        }
+    }
+
+    /// Returns the cumulative delivery counters of this view.
+    ///
+    /// Clones of a view share the counters, so a reader that hands out clones
+    /// still reports one consistent history.
+    #[must_use]
+    pub fn payload_delivery_stats(&self) -> PayloadDeliveryStats {
+        self.delivery.stats.snapshot()
+    }
+
+    /// Drops the cached decoded chunk and its parsed block index.
+    ///
+    /// This releases the in-flight budget reservation held on behalf of the cache
+    /// slot. Payloads already delivered keep their own reference to the decoded
+    /// chunk, and therefore keep its bytes alive and accounted for.
+    pub fn clear_payload_cache(&self) {
+        *self.lock_slot() = None;
+    }
+
+    fn lock_slot(&self) -> MutexGuard<'_, Option<CachedChunk>> {
+        match self.delivery.slot.lock() {
+            Ok(guard) => guard,
+            // A panic in another thread cannot corrupt the cached bytes: the
+            // slot only ever holds owned, validated buffers, so recovering the
+            // guard is safe and keeps this accessor panic-free.
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Validates and returns the mapping window for one entry.
+    fn mapped_window(
+        &self,
+        absolute_start: u64,
+        entry: &EntryInfo,
+    ) -> Result<Range<usize>, ContainerError> {
+        let bytes = self.source.mapped_bytes();
+        let range = checked_range(absolute_start, entry.raw_len, bytes.len())?;
+        let borrowed = bytes
+            .get(range.clone())
+            .ok_or(ContainerError::OutOfBounds)?;
+        if blake3::hash(borrowed).as_bytes() != &entry.hash {
+            return Err(ContainerError::HashMismatch);
+        }
+        Ok(range)
+    }
+
+    /// Points the cache slot at `chunk`, discarding another chunk's leftovers.
+    fn install_slot(slot: &mut Option<CachedChunk>, chunk_id: u32) {
+        if slot
+            .as_ref()
+            .is_none_or(|cached| cached.chunk_id != chunk_id)
+        {
+            *slot = Some(CachedChunk::new(chunk_id));
+        }
+    }
+
+    /// Returns the parsed `BlockDeflate` index of `chunk`, parsing it once.
+    fn cached_index(
+        &self,
+        slot: &mut Option<CachedChunk>,
+        chunk: ChunkInfo,
+    ) -> Result<Arc<BlockIndex>, ContainerError> {
+        Self::install_slot(slot, chunk.id);
+        if let Some(index) = slot.as_ref().and_then(|cached| cached.index.as_ref()) {
+            return Ok(Arc::clone(index));
+        }
+        let index = parse_index(
+            self.source.as_ref(),
+            chunk.offset,
+            chunk.stored_len,
+            self.metadata_bytes,
+            &self.budget,
+        )?;
+        if index.raw_len() != chunk.raw_len || index.wire_len() != chunk.stored_len {
+            return Err(ContainerError::LengthMismatch);
+        }
+        let index = Arc::new(index);
+        if let Some(cached) = slot.as_mut() {
+            cached.index = Some(Arc::clone(&index));
+        }
+        Ok(index)
+    }
+
+    /// Returns the one decoded buffer shared by every entry of `chunk`.
+    fn decoded_chunk(
+        &self,
+        slot: &mut Option<CachedChunk>,
+        chunk: ChunkInfo,
+        block_decode_backend: &dyn BlockDecodeBackend,
+    ) -> Result<Arc<SharedChunk>, ContainerError> {
+        Self::install_slot(slot, chunk.id);
+        if let Some(decoded) = slot.as_ref().and_then(|cached| cached.decoded.as_ref()) {
+            DeliveryCounters::bump(&self.delivery.stats.chunk_cache_hits);
+            return Ok(Arc::clone(decoded));
+        }
+        let decoded = match chunk.codec {
+            Codec::BlockDeflate => {
+                let index = self.cached_index(slot, chunk)?;
+                let mut buffer = self.budget.buffer(chunk.raw_len)?;
+                index.decode_range_with_backend(
+                    self.source.as_ref(),
+                    0,
+                    &mut buffer[..],
+                    &self.budget,
+                    block_decode_backend,
+                )?;
+                buffer
+            }
+            _ => decode_chunk_source(
+                self.source.as_ref(),
+                chunk,
+                self.metadata_bytes,
+                &self.budget,
+                block_decode_backend,
+            )?,
+        };
+        if blake3::hash(&decoded).as_bytes() != &chunk.hash {
+            return Err(ContainerError::HashMismatch);
+        }
+        let decoded = Arc::new(SharedChunk::new(decoded));
+        if let Some(cached) = slot.as_mut() {
+            cached.decoded = Some(Arc::clone(&decoded));
+        }
+        DeliveryCounters::bump(&self.delivery.stats.chunk_decodes);
+        Ok(decoded)
     }
 
     /// Returns validated chunk metadata by its canonical ordinal.

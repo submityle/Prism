@@ -503,6 +503,71 @@ impl BlockIndex {
         self.wire_len
     }
 
+    /// Returns the chunk-relative stored offset that reproduces
+    /// `raw_offset..raw_offset + len` verbatim, when such a window exists.
+    ///
+    /// Decoded bytes can be borrowed straight out of the encoded payload when
+    /// every block intersecting the requested range stores its bytes raw
+    /// (`codec == 0`, `stored_len == raw_len`). Both cursors are contiguous and
+    /// monotonically increasing (enforced by [`parse_index`]), so those blocks
+    /// occupy one contiguous stored range whose bytes are exactly the
+    /// concatenation of their decoded bytes. The window is anchored at the first
+    /// covering block: `data_offset + stored_offset + (raw_offset - block
+    /// raw_offset)`. Bytes of an earlier compressed block shift the stored
+    /// cursor but cannot break the anchoring, because the anchor is taken from
+    /// the covering block itself. A single compressed block inside the range has
+    /// no such window and must be genuinely decoded.
+    ///
+    /// The returned offset is relative to the start of the encoded payload, so a
+    /// caller maps it into the outer container by adding the payload's absolute
+    /// offset. The window length equals `len` and is guaranteed to stay inside
+    /// [`Self::wire_len`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerError::InvalidRange`] when the range is not inside
+    /// [`Self::raw_len`], and integer/record errors when the validated index
+    /// cannot describe the requested bytes.
+    pub fn identity_window(
+        &self,
+        raw_offset: u64,
+        len: u64,
+    ) -> Result<Option<u64>, ContainerError> {
+        let end = raw_offset
+            .checked_add(len)
+            .ok_or(ContainerError::IntegerOverflow)?;
+        if raw_offset > self.raw_len || end > self.raw_len {
+            return Err(ContainerError::InvalidRange);
+        }
+        if len == 0 {
+            return Ok(None);
+        }
+        let first = raw_offset / u64::from(self.block_size);
+        let last = (end - 1) / u64::from(self.block_size);
+        let first = u32::try_from(first).map_err(|_| ContainerError::IntegerOverflow)?;
+        let last = u32::try_from(last).map_err(|_| ContainerError::IntegerOverflow)?;
+        let anchor = self.record(first)?;
+        for block_number in first..=last {
+            let record = self.record(block_number)?;
+            if record.codec != 0 || record.stored_len != record.raw_len {
+                return Ok(None);
+            }
+        }
+        let window_start = self
+            .data_offset
+            .checked_add(anchor.stored_offset)
+            .and_then(|value| value.checked_add(raw_offset))
+            .and_then(|value| value.checked_sub(anchor.raw_offset))
+            .ok_or(ContainerError::IntegerOverflow)?;
+        let window_end = window_start
+            .checked_add(len)
+            .ok_or(ContainerError::IntegerOverflow)?;
+        if window_end > self.wire_len {
+            return Err(ContainerError::OutOfBounds);
+        }
+        Ok(Some(window_start))
+    }
+
     /// Decodes `out.len()` bytes beginning at `raw_offset`.
     ///
     /// Only blocks intersecting the requested range are fetched and decoded.
@@ -601,6 +666,91 @@ impl BlockIndex {
                 .ok_or(ContainerError::IntegerOverflow)?;
         }
         if copied != out.len() {
+            return Err(ContainerError::InvalidDirectory);
+        }
+        Ok(summary)
+    }
+
+    /// Streams `len` decoded bytes beginning at `raw_offset`, block by block.
+    ///
+    /// This is the borrowing counterpart of
+    /// [`Self::decode_range_with_backend`]: instead of filling one contiguous
+    /// output buffer, each intersecting block is decoded into scratch memory
+    /// bounded by that block's raw length, is validated against its stored
+    /// hash, and is then handed to `consume` together with its absolute raw
+    /// offset. Peak memory therefore stays near the largest block rather than
+    /// the requested range, which lets a consumer walk a payload that is larger
+    /// than the in-flight budget without ever materialising it.
+    ///
+    /// The slice passed to `consume` is valid only for that call, and it never
+    /// exceeds [`Self::block_size`] bytes. Blocks are delivered in increasing
+    /// raw-offset order, and the offsets plus lengths of the received pieces
+    /// cover `raw_offset..raw_offset + len` exactly once.
+    ///
+    /// # Errors
+    ///
+    /// Range, stored-length, block-hash and backend failures are reported
+    /// before the affected bytes are handed over, and the first error stops the
+    /// stream.
+    pub fn for_each_decoded_block<F>(
+        &self,
+        source: &dyn RangeSource,
+        raw_offset: u64,
+        len: u64,
+        budget: &ContainerReadBudget,
+        backend: &dyn BlockDecodeBackend,
+        consume: &mut F,
+    ) -> Result<BlockDecodeSummary, ContainerError>
+    where
+        F: FnMut(u64, &[u8]) -> Result<(), ContainerError>,
+    {
+        let end = raw_offset
+            .checked_add(len)
+            .ok_or(ContainerError::IntegerOverflow)?;
+        if raw_offset > self.raw_len || end > self.raw_len {
+            return Err(ContainerError::InvalidRange);
+        }
+        let mut summary = BlockDecodeSummary::default();
+        if len == 0 {
+            return Ok(summary);
+        }
+        let first = raw_offset / u64::from(self.block_size);
+        let last = (end - 1) / u64::from(self.block_size);
+        let first = u32::try_from(first).map_err(|_| ContainerError::IntegerOverflow)?;
+        let last = u32::try_from(last).map_err(|_| ContainerError::IntegerOverflow)?;
+        let mut delivered = 0u64;
+        for block_number in first..=last {
+            let record = self.record(block_number)?;
+            let block_end = record
+                .raw_offset
+                .checked_add(record.raw_len)
+                .ok_or(ContainerError::IntegerOverflow)?;
+            let piece_start = max(raw_offset, record.raw_offset);
+            let piece_end = min(end, block_end);
+            if piece_start >= piece_end {
+                continue;
+            }
+            let (decoded, report) =
+                self.decode_block(source, block_number, &record, budget, backend)?;
+            summary.record(report)?;
+            let skip = usize::try_from(piece_start - record.raw_offset)
+                .map_err(|_| ContainerError::IntegerOverflow)?;
+            let amount = usize::try_from(piece_end - piece_start)
+                .map_err(|_| ContainerError::IntegerOverflow)?;
+            let skip_end = skip
+                .checked_add(amount)
+                .ok_or(ContainerError::IntegerOverflow)?;
+            consume(
+                piece_start,
+                decoded
+                    .get(skip..skip_end)
+                    .ok_or(ContainerError::OutOfBounds)?,
+            )?;
+            delivered = delivered
+                .checked_add(u64::try_from(amount).map_err(|_| ContainerError::IntegerOverflow)?)
+                .ok_or(ContainerError::IntegerOverflow)?;
+        }
+        if delivered != len {
             return Err(ContainerError::InvalidDirectory);
         }
         Ok(summary)

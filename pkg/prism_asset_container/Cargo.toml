@@ -37,6 +37,11 @@ path = "text/integration/payload_view.rs"
 required-features = ["mmap"]
 
 [[test]]
+name = "chunk_payload_copy"
+path = "text/integration/chunk_payload_copy.rs"
+required-features = ["mmap"]
+
+[[test]]
 name = "resident_blocks"
 path = "text/integration/resident_blocks.rs"
 required-features = ["gpu"]

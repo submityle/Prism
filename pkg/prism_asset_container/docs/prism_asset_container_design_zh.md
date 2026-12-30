@@ -25,7 +25,45 @@ entry/chunk 数量、单元 stored/raw 长度、展开比例、输出字节，�
 重复请求的输出分别计费，但同单元只解码一次。Manifest/VFS 的 owned-range
 入口使用同一预算，不允许先分配输出再检查限额。
 
-## 2. 边界与未覆盖项
+## 2. v2 entry 交付的零拷贝分类
+
+`CellPayload` 有三种交付形态，分类**逐 entry** 由校验过的布局决定，而不是按 chunk 的
+codec 一刀切：
+
+| 形态 | 触发条件 | 复制次数 | 计数器 |
+|---|---|---|---|
+| `Mapped` | `Codec::Raw` chunk | 0 | `mapped_windows` |
+| `Mapped` | `BlockDeflate` chunk 中，覆盖该 entry 的**每个** block 都是 raw（`codec == 0 && stored_len == raw_len`） | 0 | `mapped_windows` |
+| `Shared` | 其余 `BlockDeflate` / 整 chunk `Deflate`（覆盖范围内至少一个 deflate block） | 1 次/整 chunk，peer 只切片 | `chunk_decodes` + `chunk_cache_hits` + `shared_slices` |
+| `Owned` | 非映射后端（memory / file / remote range） | 1 次/entry | — |
+
+判据来源：`parse_index` 强制 raw/stored 两个 cursor 连续递增，因此覆盖 entry 的 raw
+block 在 stored 空间同样连续，且其字节与解码结果逐字节相同；窗口锚定在**首个覆盖
+block** 上：`data_offset + anchor.stored_offset + (raw_offset - anchor.raw_offset)`。
+锚点取自覆盖 block 自身，所以前面存在压缩 block 只移动 stored cursor、不破坏借用
+（混合 chunk 中压缩块之后的 raw 块仍可借用）。反之，覆盖范围内只要有一个 deflate
+block，解码结果就不可能落在映射里，必须真解码。
+
+三条路径都对交付字节重新做 `blake3` 与目录 hash 比对，因此分类判断即使有误也只可能
+`HashMismatch` fail-closed，不会交付坏字节。
+
+### 共享解码与预算
+
+每个 `MmapV2DirectoryView` 只保留一个 `Arc<SharedChunk>`（外加其 `BlockIndex`）：
+同 chunk 的 N 个 entry 只解码一次，其余 N-1 次命中缓存并切片，指针按各自
+`raw_offset` 落在同一解码 buffer 内。解码 buffer 的 `ContainerReadBudget` 预留随
+`SharedChunk`/借用它的 payload 存活，`clear_payload_cache()` 显式释放；已交付的
+payload 保留自己的引用，仍然有效。计数器为 `AtomicU64`，raw 借用交付不加锁。
+
+### 流式游标边界
+
+`stream_entry_payload` 按 block 粒度回调（单窗口 ≤ 一个 block），用于大于 in-flight
+预算的 payload；它不写共享解码缓存，峰值内存≈单 block + 一个 block 索引。
+**整 chunk `Deflate` 没有 block 索引，无法增量解码**，此时返回
+`EntryStreamStatus::NotStreamable { codec }` 且不消费任何字节（未实现 inflate 增量
+游标），这是本次交付的明确边界。压缩块本身仍不可借用：deflate 输出天然不在映射内。
+
+## 3. 边界与未覆盖项
 
 返回 `Vec` 之后的驻留、调用方提供的内存、已存在的 memory-backed 文件、
 元数据树节点及解压库内部状态不计入活跃字节缓冲；元数据仍受编码长度和
@@ -36,22 +74,39 @@ entry/chunk 数量、单元 stored/raw 长度、展开比例、输出字节，�
 GPU Huffman/GDeflate、加密、远程发行和 DirectStorage 形态队列仍是 PLANNED；
 BlockDeflate 的 CPU block 索引/范围读取已交付，但不得以本切片的通过替代这些目标的验收。
 
-## 3. 多维质量评估
+## 4. 多维质量评估
 
 | 维度 | 现状与取舍 |
 |---|---|
-| 性能 | 单 Chunk 活跃解码、批次去重、Raw coalescing；尚无规模吞吐基准，挂载完整校验有成本 |
+| 性能 | 单 Chunk 活跃解码、批次去重、Raw coalescing；raw entry 与 raw block entry 零复制交付，压缩 entry 整 chunk 只解码一次；尚无规模吞吐基准，挂载完整校验有成本 |
 | 效果 | 原始字节、hash、输出顺序与短读错误保持严格一致 |
 | 易用性 | 默认限额与显式 shared budget；owned-range 防止桥接错误分配 |
 | 易维护性 | 预算集中在独立模块，不把驻留/渲染逻辑混入容器 |
-| 易拓展性 | RangeSource 隔离后端；可共享预算跨 mount |
+| 易拓展性 | RangeSource 隔离后端；可共享预算跨 mount；新增 codec 只需实现 block 判据或回退 Shared |
 | 易迭代性 | wire v1/v2 不变；资源拒绝为结构化新错误 |
 | 健壮性 | 恶意长度、批次预验证、并发拒绝、源故障及 RAII 回收均有回归 |
 | 安全 | 新代码无 unsafe；哈希不等于认证，明确不可变源与非精确 heap 边界 |
 
-## 4. 验证
+## 5. 验证
 
-2026-10-20：`cargo test -p prism_asset_container --all-targets --all-features` 通过
-75 项单元测试、`text/integration/block_format.rs` 的 8 项 BlockDeflate 回归和
-`text/integration/read_budget.rs` 的 10 项预算/批次回归。
-并发测试通过通道握手验证预留重叠，不使用耗时推断并发。
+2026-12-30（mmap feature，隔离 target，jobs=2）：
+`cargo test -p prism_asset_container --features mmap --offline` 通过 138 项
+（单元 93 + block_format 11 + chunk_payload_copy 7 + optional_dependencies 9 +
+payload_view 8 + read_budget 10），默认 feature 下 118 项通过。
+
+`text/integration/chunk_payload_copy.rs` 的 7 项覆盖本次交付：
+
+- raw chunk entry 的 `range.start == chunk.offset + entry.raw_offset`，指针恰为
+  映射基址 + `range.start`，交付期间源读取次数与字节数均不变。
+- 不可压 `BlockDeflate` chunk（整块 raw）零解码借用：窗口锚在 `data_offset`，
+  只读 header+index，重复交付不再产生读取。
+- 混合 chunk（block0 zero 可压、block1 随机不可压）：先交付可压 entry 强制一次
+  解码，其后 raw block entry 仍 `Mapped`，证明分类与交付顺序无关。
+- 整 chunk `Deflate` 三 entry 同 chunk：`chunk_decodes == 1`、
+  `chunk_cache_hits == 2`、`shared_slices == 3`，源读取恰好 1 次、恰好
+  `chunk.stored_len` 字节，三个 payload 指针按各自 `raw_offset` 间隔。
+- 共享解码在 `in_flight_bytes` 中如实计费，`clear_payload_cache()` 后归零。
+- 流式：4 block entry 回调 4 个窗口（0/65536/131072/196608），拼接等于
+  `read_all`，峰值活跃 < entry 长度，结束后只保留 4×80 字节 block 索引。
+- memory 后端是唯一 `PayloadKind::Owned` 回退，且 `payload_delivery_stats()`
+  返回 `None`。

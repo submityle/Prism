@@ -24,7 +24,7 @@ const VALIDATION_CHUNK_SIZE: usize = 64 * 1024;
 mod mmap_view;
 
 #[cfg(feature = "mmap")]
-pub use mmap_view::MmapV2DirectoryView;
+pub use mmap_view::{EntryStreamStatus, MmapV2DirectoryView};
 
 #[derive(Clone, Debug)]
 enum Backing {
@@ -1258,10 +1258,12 @@ impl ContainerReader {
 
     /// Delivers and verifies the complete entry as a borrowable payload.
     ///
-    /// When this reader was opened from a read-only mapping and the entry is
-    /// stored raw, the payload is a validated window into that mapping: the
-    /// checksum runs over the borrowed bytes and no cell-sized copy is made.
-    /// Every other backing (memory or range source) and every compressed entry
+    /// When this reader was opened from a read-only mapping, the payload borrows
+    /// that mapping instead of copying the cell: a raw entry, and a `BlockDeflate`
+    /// entry whose covering blocks all store raw bytes, become
+    /// [`CellPayload::Mapped`] windows. An entry that genuinely needs decoding
+    /// becomes [`CellPayload::Shared`], one slice of the chunk decoded once and
+    /// shared with its peers. Every other backing (memory or range source)
     /// returns [`CellPayload::Owned`] with the same verification.
     ///
     /// # Errors
@@ -1277,6 +1279,32 @@ impl ContainerReader {
             return view.entry_payload_with_backend(guid, self.block_decode_backend.as_ref());
         }
         self.read_all(guid).map(CellPayload::Owned)
+    }
+
+    /// Returns the delivery counters of the mapped directory, if any.
+    ///
+    /// A reader whose backing is memory, a file range source, or a remote range
+    /// source has no mapping to classify against, so it reports `None` rather
+    /// than a table of zeros.
+    #[must_use]
+    pub fn payload_delivery_stats(&self) -> Option<crate::PayloadDeliveryStats> {
+        #[cfg(feature = "mmap")]
+        if let DirectoryIndex::Mmap(view) = &self.directory {
+            return Some(view.payload_delivery_stats());
+        }
+        None
+    }
+
+    /// Releases the mapped directory's cached decoded chunk, if any.
+    ///
+    /// This drops the chunk-sized in-flight budget reservation that the cache
+    /// slot holds on behalf of later peers. Payloads already handed out keep
+    /// their own reference and stay valid.
+    pub fn clear_payload_cache(&self) {
+        #[cfg(feature = "mmap")]
+        if let DirectoryIndex::Mmap(view) = &self.directory {
+            view.clear_payload_cache();
+        }
     }
 }
 

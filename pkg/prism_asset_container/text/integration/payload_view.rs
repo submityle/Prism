@@ -3,7 +3,9 @@
 //! The mapped path is proved by behaviour the crate itself can observe: the
 //! delivered bytes alias one immutable window, and a budget that denies every
 //! cell-sized in-flight reservation still delivers the payload. A delivery path
-//! that reassembled the entry would have to reserve those bytes first.
+//! that reassembled the entry would have to reserve those bytes first. Compressed
+//! entries are covered in `chunk_payload_copy.rs`, which proves the shared-chunk
+//! and block-anchored borrowing paths.
 
 extern crate alloc;
 
@@ -152,9 +154,10 @@ fn mapped_delivery_needs_no_cell_sized_reservation() {
     assert_eq!(budget.in_flight_bytes(), 0);
 }
 
-/// A compressed entry is inflated exactly once and delivered as owned bytes.
+/// A compressed entry is inflated exactly once and delivered as one window of
+/// that decoded chunk instead of another cell-sized copy.
 #[test]
-fn deflate_entry_is_delivered_as_one_owned_buffer() {
+fn deflate_entry_is_delivered_as_a_shared_chunk_window() {
     let guid = StableGuid::from_path("payload/deflate.bin");
     let expected = payload(ENTRY);
     let file = TempContainer::write(&v2_container(guid, &expected, Codec::Deflate));
@@ -164,11 +167,17 @@ fn deflate_entry_is_delivered_as_one_owned_buffer() {
         prism_asset_container::CHUNK_FORMAT_VERSION
     );
 
-    let delivered = reader.entry_payload(guid).expect("owned delivery");
+    let delivered = reader.entry_payload(guid).expect("shared delivery");
     assert!(!delivered.is_mapped(), "{delivered:?}");
+    assert_eq!(delivered.kind(), prism_asset_container::PayloadKind::Shared);
     assert_eq!(delivered.len(), ENTRY);
     assert_eq!(delivered.as_bytes(), expected.as_slice());
     assert_eq!(delivered.as_bytes(), reader.read_all(guid).unwrap());
+    let stats = reader
+        .payload_delivery_stats()
+        .expect("mapped readers report delivery counters");
+    assert_eq!(stats.chunk_decodes, 1);
+    assert_eq!(stats.shared_slices, 1);
 }
 
 /// A reader without a mapping falls back to one owned, verified buffer.

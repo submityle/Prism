@@ -17,9 +17,14 @@
 //! [`ContainerReader`] instances retain a direct mapped directory/table index
 //! without changing the validated container ABI or the default positional-I/O
 //! path. Validated entries can be delivered as a [`CellPayload`], which either
-//! borrows a validated window of that mapping or owns exactly one buffer, so
-//! callers decode straight from borrowed bytes instead of reassembling a
-//! complete entry first.
+//! borrows a validated window of that mapping, shares one decoded chunk with
+//! its peers, or owns exactly one buffer, so callers decode straight from
+//! borrowed bytes instead of reassembling a complete entry first. A
+//! `BlockDeflate` entry whose covering blocks all store raw bytes is a
+//! contiguous slice of the mapping and is therefore delivered without decoding
+//! at all; the remaining compressed entries share a single decoded chunk, and
+//! [`MmapV2DirectoryView::stream_entry_payload`] walks one entry block by block
+//! for payloads larger than the in-flight budget.
 
 extern crate alloc;
 
@@ -72,7 +77,7 @@ pub use manifest_reader::{GpuResidentAssetRange, GpuResidentManifestAsset};
 pub use manifest_reader::{ManifestRangeRequest, ManifestReadError, ManifestReader};
 pub use overlay::{MountedContainer, OverlaySet};
 pub use patch::{PatchDescriptorError, RuntimePatchDescriptor, PATCH_MAGIC, PATCH_VERSION};
-pub use payload::CellPayload;
+pub use payload::{CellPayload, PayloadDeliveryStats, PayloadKind, SharedChunk};
 pub use range_batch::{RangeBatchPolicy, RangeRequest};
 #[cfg(feature = "mmap")]
 pub use range_source::MmapRangeSource;
@@ -82,7 +87,7 @@ pub use range_source::{
 };
 pub use reader::ContainerReader;
 #[cfg(feature = "mmap")]
-pub use reader::MmapV2DirectoryView;
+pub use reader::{EntryStreamStatus, MmapV2DirectoryView};
 pub use writer::{ContainerWriter, WriteEntry};
 
 /// A strict [`prism_asset::AssetReader`] backed by an owned runtime manifest

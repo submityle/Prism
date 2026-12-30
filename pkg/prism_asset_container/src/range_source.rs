@@ -1,6 +1,8 @@
 use alloc::sync::Arc;
 use core::fmt;
 use core::num::NonZeroUsize;
+#[cfg(feature = "mmap")]
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs::File;
 use std::path::Path;
 
@@ -440,6 +442,20 @@ impl RangeSource for FileRangeSource {
 pub struct MmapRangeSource {
     map: Arc<Mmap>,
     len: u64,
+    range_reads: Arc<RangeReadCounters>,
+}
+
+/// Cumulative `read_range` traffic served by one mapping.
+///
+/// The counters are shared by every clone of a source, which makes them direct
+/// evidence for borrowing: an entry delivered from the mapping must not add to
+/// them, while a chunk that has to be decoded adds exactly the reads its decode
+/// performs.
+#[cfg(feature = "mmap")]
+#[derive(Debug, Default)]
+struct RangeReadCounters {
+    requests: AtomicU64,
+    bytes: AtomicU64,
 }
 
 #[cfg(feature = "mmap")]
@@ -447,6 +463,7 @@ impl fmt::Debug for MmapRangeSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MmapRangeSource")
             .field("len", &self.len)
+            .field("range_reads", &self.range_read_count())
             .finish_non_exhaustive()
     }
 }
@@ -487,6 +504,7 @@ impl MmapRangeSource {
         Ok(Self {
             map: Arc::new(map),
             len,
+            range_reads: Arc::new(RangeReadCounters::default()),
         })
     }
 
@@ -499,6 +517,26 @@ impl MmapRangeSource {
     /// the entry's byte offset.
     pub fn mapped_bytes(&self) -> &[u8] {
         &self.map
+    }
+
+    /// Returns how many [`RangeSource::read_range`] calls this mapping served.
+    ///
+    /// Clones share the counter, so a payload delivered from the mapping leaves
+    /// it unchanged and a decoded chunk adds one call per block (or one for the
+    /// whole chunk).
+    #[must_use]
+    pub fn range_read_count(&self) -> u64 {
+        self.range_reads.requests.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many bytes [`RangeSource::read_range`] copied out of this
+    /// mapping.
+    ///
+    /// Borrowed deliveries contribute nothing, so this stays at zero while
+    /// every payload of a raw chunk is served by slicing the mapping.
+    #[must_use]
+    pub fn range_read_bytes(&self) -> u64 {
+        self.range_reads.bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -516,6 +554,7 @@ impl RangeSource for MmapRangeSource {
         if end > self.len {
             return Err(RangeSourceError::OutOfBounds);
         }
+        let len = u64::try_from(out.len()).map_err(|_| RangeSourceError::OutOfBounds)?;
         let start = usize::try_from(offset).map_err(|_| RangeSourceError::OutOfBounds)?;
         let end = start
             .checked_add(out.len())
@@ -525,6 +564,8 @@ impl RangeSource for MmapRangeSource {
                 .get(start..end)
                 .ok_or(RangeSourceError::OutOfBounds)?,
         );
+        self.range_reads.requests.fetch_add(1, Ordering::Relaxed);
+        self.range_reads.bytes.fetch_add(len, Ordering::Relaxed);
         Ok(())
     }
 }

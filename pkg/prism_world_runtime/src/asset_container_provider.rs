@@ -379,12 +379,15 @@ impl AssetContainerCellProvider {
     /// The request goes through the same admission checks as
     /// [`CellProvider::read_cell`]: declared length, configured bound, route
     /// binding, container identity, entry length, the `PRWC` header, and the
-    /// optional request checksum. The difference is the delivery: a raw entry
-    /// read from a memory-mapped container is returned as
-    /// [`CellPayload::Mapped`], so the checksum and the caller's decode both run
-    /// over the mapped bytes. Memory- and range-backed containers, and
-    /// compressed entries, still return [`CellPayload::Owned`] with identical
-    /// bytes.
+    /// optional request checksum. The difference is the delivery over a
+    /// memory-mapped container: a raw entry, and a `BlockDeflate` entry whose
+    /// covering blocks store raw bytes, come back as [`CellPayload::Mapped`], so
+    /// the checksum and the caller's decode both run over the mapped bytes. An
+    /// entry that genuinely needs decoding comes back as [`CellPayload::Shared`],
+    /// one window of a chunk decoded once for all of its peer entries, so peers
+    /// cost a slice instead of another decode or another cell-sized copy.
+    /// Memory- and range-backed containers still return [`CellPayload::Owned`]
+    /// with identical bytes.
     ///
     /// # Errors
     ///
