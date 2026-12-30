@@ -536,3 +536,33 @@ max(N·L, MIN_FACING) >= body_factor
 - **area 光源不进树**：`incident_lighting.validate()` 的 fail-closed 没放松，区域光仍不进 incident 表，因此也不参与剪枝。
 - **registered body 不能引用 `lt_*`**：`covered_gpu.rs` 会重编 registered body 但不注入 light-tree 文本，任何在 body 里出现的 `lt_*` 符号都会编译失败。遍历计数因此不对外发布（测试改用「枚举 count + light id 求和」观测）。
 - **没有 GPU 计时**：RHI 不给时间戳，剪枝的收益只能用 CPU 侧节点访问数与候选数间接表示。
+
+## 18. 2026-12-30 检查点（八）：AOV 阴影通道收区域光
+
+§14.1 记的是「区域光阴影落进 atlas」，§14.2 的 AOV 七通道里 `shadow_visibility` 当时只累计方向光。本节补上这一半。
+
+### 18.1 通道语义决定了怎么收
+
+`shadow_visibility` 不是「第一盏灯的可见度」，而是**该像素所有被着色的光源的照度加权平均可见度**（`aov_accumulate_shadow_visibility` 按 Rec.709 亮度加权）。所以区域光要进来，只有一种正确写法：`aov_accumulate_shadow_visibility(area_shadow, illuminance)`，其中 `area_shadow` 是该灯共享的逐光标量可见度（`shadow_area_visibility` 的结果），`illuminance` 是该采样点的实际照度。
+
+区域光可见度是**逐灯**而不是逐采样的，所以对 4 个采样各累计一次、每次带该采样的照度，与「一次带 4 个采样照度之和」在数学上等价——这也正是直接光照通道对 `* area_shadow` 的处理方式。
+
+### 18.2 预算内未阴影的灯按 1.0 记账
+
+`SHADOW_AREA_PIXEL_BUDGET` 限制每像素最多 1 盏区域光拿到阴影贴图，其余按标量 `visibility` 走。这些灯的 `area_shadow == 1.0`，进入加权平均后等价于「它没被遮挡」——与直接光照通道对它们的处理完全一致。这不是掩盖，而是**通道如实报告这一帧实际发生的事**；想让它们也有阴影，要抬的是这个像素预算，不是改通道。
+
+### 18.3 证据
+
+真机（Metal）新增用例 `physical_gpu_shadow_plane_weights_area_lights_with_the_directional`：地面法线 +Y，方向光 `visibility = 0.5`，头顶 2 单位一个 2×2 矩形发光体。
+
+- 区域光辐亮度 1.0 ⇒ 通道严格落在 (0.5, 1.0)；辐亮度 4.0 ⇒ 通道更高且仍 < 1.0（权重单调跟随区域光照度）；
+- 直接光照通道 > 0，证明抬升来自真正被着色的光，而不是一个没有辐射在背后的权重；
+- **反向验证**：把两处累计删掉重编译，同一用例失败于 `got 0.5`，所以它不可能空转通过。
+
+`--lib -- aov` = **25 / 0**（含 AOV 求和、bit-identity、baseline 开关、EXR 往返）。
+
+### 18.4 仍然缺的
+
+- 通道仍是**逐像素平均标量**，无法回答「这盏灯被遮挡了多少」——要回答它需要每灯一个通道或一张可见度 AOV，属 ABI 决策。
+- 透射瓣按 `AREA_TRANSMISSION_LOBE_UNSHADOWED` 的既有口径不乘面积阴影，因此也不进这个通道。
+- 区域光阴影仍受 atlas 槽位与 `SHADOW_AREA_PIXEL_BUDGET` 限制，胶囊形发光体依旧不给阴影（§14 已记录理由：线光源的阴影不是一张正交板）。
