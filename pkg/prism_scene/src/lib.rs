@@ -235,6 +235,7 @@ pub mod prelude {
 }
 
 #[cfg(test)]
+#[path = "../text/unit/tests.rs"]
 mod tests;
 
 #[cfg(test)]
@@ -244,3 +245,107 @@ mod template_view_tests;
 #[cfg(test)]
 #[path = "../text/unit/typed_view_spawn.rs"]
 mod typed_view_spawn_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/audio.rs"]
+mod audio_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/cost.rs"]
+mod cost_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/identity.rs"]
+mod identity_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/identity_migration.rs"]
+mod identity_migration_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/instance.rs"]
+mod instance_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/instantiate.rs"]
+mod instantiate_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/layers.rs"]
+mod layers_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/manifest.rs"]
+mod manifest_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/materialize.rs"]
+mod materialize_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/nested_runtime.rs"]
+mod nested_runtime_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/override_replay.rs"]
+mod override_replay_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/overrides.rs"]
+mod overrides_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/path.rs"]
+mod path_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/persistence.rs"]
+mod persistence_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/persistence_codec.rs"]
+mod persistence_codec_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/plan.rs"]
+mod plan_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/plan_codec.rs"]
+mod plan_codec_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/property_apply.rs"]
+mod property_apply_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/reload.rs"]
+mod reload_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/remap.rs"]
+mod remap_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/residency.rs"]
+mod residency_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/runtime.rs"]
+mod runtime_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/schema.rs"]
+mod schema_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/streaming.rs"]
+mod streaming_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/template.rs"]
+mod template_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/template_codec.rs"]
+mod template_codec_tests;

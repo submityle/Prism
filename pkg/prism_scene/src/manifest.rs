@@ -215,36 +215,3 @@ impl<'a> Reader<'a> {
         ))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::SceneTemplate;
-
-    #[test]
-    fn manifest_round_trip_is_deterministic() {
-        let template = SceneTemplate::empty(StableGuid::from_u128(7));
-        let manifest = SceneManifest::from_template(&template).unwrap();
-        let encoded = encode_manifest(&manifest).unwrap();
-        assert_eq!(encoded, encode_manifest(&manifest).unwrap());
-        let decoded = decode_manifest(&encoded, ManifestDecodeLimits::default()).unwrap();
-        assert_eq!(
-            decoded
-                .to_template(TemplateDecodeLimits::default())
-                .unwrap(),
-            template
-        );
-    }
-
-    #[test]
-    fn manifest_rejects_trailing_bytes() {
-        let template = SceneTemplate::empty(StableGuid::from_u128(8));
-        let manifest = SceneManifest::from_template(&template).unwrap();
-        let mut encoded = encode_manifest(&manifest).unwrap();
-        encoded.push(1);
-        assert_eq!(
-            decode_manifest(&encoded, ManifestDecodeLimits::default()),
-            Err(ManifestError::TrailingBytes)
-        );
-    }
-}
