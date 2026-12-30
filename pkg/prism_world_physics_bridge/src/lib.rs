@@ -13,10 +13,12 @@
 mod sdf;
 
 pub use sdf::{
-    box_box_contacts, box_sphere_contacts, sphere_box_contacts, SdfPairBatchLimits,
-    SdfPairBatchReport, SdfPairBox, SdfPairCacheError, SdfPairContactBatch, SdfPairContactError,
-    SdfPairContactKind, SdfPairDescriptor, SdfPairGenerateReport, SdfPairManifold, SdfPairPoint,
-    SdfPairShape, SdfPairSphere, SDF_PAIR_MAX_CENTER_UM, SDF_PAIR_MAX_POINTS,
+    box_box_contacts, box_capsule_contacts, box_sphere_contacts, capsule_box_contacts,
+    capsule_capsule_contacts, capsule_sphere_contacts, endpoint_contacts, sphere_box_contacts,
+    sphere_capsule_contacts, sphere_sphere_contacts, SdfPairBatchLimits, SdfPairBatchReport,
+    SdfPairBox, SdfPairCacheError, SdfPairCapsule, SdfPairContactBatch, SdfPairContactError,
+    SdfPairContactKind, SdfPairDescriptor, SdfPairEndpoint, SdfPairGenerateReport, SdfPairManifold,
+    SdfPairPoint, SdfPairShape, SdfPairSphere, SDF_PAIR_MAX_CENTER_UM, SDF_PAIR_MAX_POINTS,
     SDF_PAIR_TOLERANCE_UM, SDF_PAIR_UM_PER_M, SDF_PAIR_WORK_PER_PAIR, SDF_PAIR_WORK_PER_POINT,
 };
 pub use sdf::{
@@ -24,17 +26,17 @@ pub use sdf::{
     SdfBoxContactBatch, SdfBoxGenerateReport, SdfBridgeError, SdfBroadPhase,
     SdfBroadPhaseCandidate, SdfBroadPhaseCell, SdfBroadPhaseConfig, SdfBroadPhaseError,
     SdfBroadPhaseGenerateReport, SdfBroadPhaseLimits, SdfBroadPhaseReport, SdfBroadPhaseSphere,
-    SdfContactCache, SdfContactCacheError, SdfContactCacheLimits, SdfContactEndTickReport,
-    SdfContactGenerateReport, SdfContactKey, SdfContactMaterial, SdfContactSolveReport,
-    SdfContactSolverConfig, SdfDistanceGradient, SdfFixedBasis, SdfOrientedBox,
-    SdfOrientedContactError, SdfPersistentContact, SdfPhysicsBridgeBudget, SdfPhysicsSnapshot,
-    SdfQueryResult, SdfRebakeError, SdfRebakeLimits, SdfRebakePoint, SdfRebakeRegion,
-    SdfRebakeReport, SdfRebakeResource, SdfRebakeUpdate, SdfRebakeWork, SdfRollingConfig,
-    SdfShapeError, SdfSleepConfig, SdfSleepReport, SdfSolveOrder, SdfSphereBatchError,
-    SdfSphereBatchLimits, SdfSphereBatchReport, SdfSphereBody, SdfSphereContactBatch,
-    WorldSdfPhysicsBridge, WorldSdfSnapshot, WorldSdfTransform, SDF_BOX_QUERIES_PER_BOX,
-    SDF_MAX_HALF_EXTENT_MM, SDF_ORIENTATION_ONE, WORLD_SDF_BRICK_METADATA_BYTES,
-    WORLD_SDF_HEADER_BYTES, WORLD_SDF_SAMPLE_BYTES,
+    SdfCapsuleError, SdfContactCache, SdfContactCacheError, SdfContactCacheLimits,
+    SdfContactEndTickReport, SdfContactGenerateReport, SdfContactKey, SdfContactMaterial,
+    SdfContactSolveReport, SdfContactSolverConfig, SdfDistanceGradient, SdfFixedBasis,
+    SdfOrientedBox, SdfOrientedCapsule, SdfOrientedContactError, SdfPersistentContact,
+    SdfPhysicsBridgeBudget, SdfPhysicsSnapshot, SdfQueryResult, SdfRebakeError, SdfRebakeLimits,
+    SdfRebakePoint, SdfRebakeRegion, SdfRebakeReport, SdfRebakeResource, SdfRebakeUpdate,
+    SdfRebakeWork, SdfRollingConfig, SdfShapeError, SdfSleepConfig, SdfSleepReport, SdfSolveOrder,
+    SdfSphereBatchError, SdfSphereBatchLimits, SdfSphereBatchReport, SdfSphereBody,
+    SdfSphereContactBatch, WorldSdfPhysicsBridge, WorldSdfSnapshot, WorldSdfTransform,
+    SDF_BOX_QUERIES_PER_BOX, SDF_CAPSULE_AXIS, SDF_MAX_HALF_EXTENT_MM, SDF_ORIENTATION_ONE,
+    WORLD_SDF_BRICK_METADATA_BYTES, WORLD_SDF_HEADER_BYTES, WORLD_SDF_SAMPLE_BYTES,
 };
 #[cfg(feature = "tasks")]
 pub use sdf::{SdfRebakeTask, SdfRebakeTaskError};

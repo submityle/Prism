@@ -2978,3 +2978,898 @@ fn pair_budgets_reject_before_any_write() -> Result<(), String> {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Generalised pair shapes: sphere vs sphere and capsule pairs.
+// ---------------------------------------------------------------------------
+
+use prism_world_physics_bridge::{
+    box_capsule_contacts, capsule_box_contacts, capsule_capsule_contacts, capsule_sphere_contacts,
+    endpoint_contacts, sphere_capsule_contacts, sphere_sphere_contacts, SdfPairCapsule,
+    SdfPairEndpoint, SdfPairGenerateReport, SdfPairManifold, SdfPairPoint,
+};
+
+/// Builds one placed capsule from a half segment, a radius and a pose.
+fn pair_capsule(
+    half_segment_mm: u32,
+    radius_mm: u32,
+    position: Vec3,
+    rotation: Quat,
+) -> Result<SdfPairCapsule, String> {
+    let basis = pair_basis(rotation)?;
+    SdfPairCapsule::new(half_segment_mm, radius_mm, basis, pair_point(position))
+        .map_err(|error| format!("pair capsule: {error:?}"))
+}
+
+fn pair_sub(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
+    [left[0] - right[0], left[1] - right[1], left[2] - right[2]]
+}
+
+fn pair_length(vector: [f64; 3]) -> f64 {
+    pair_dot(vector, vector).sqrt()
+}
+
+/// The one point of a single-point manifold, with a readable error when the
+/// kernel returned a different count.
+fn pair_one_point(manifold: &SdfPairManifold, what: &str) -> Result<SdfPairPoint, String> {
+    if manifold.count() != 1 {
+        return Err(format!(
+            "{what}: expected one point, got {}",
+            manifold.count()
+        ));
+    }
+    manifold
+        .points()
+        .first()
+        .copied()
+        .ok_or_else(|| format!("{what}: missing point"))
+}
+
+/// Checks the manifold invariants every kernel must satisfy: a unit normal, a
+/// positive depth and witnesses that satisfy `point_a = point_b + depth * n`
+/// within the micrometre quantisation budget.
+fn pair_consistent(manifold: &SdfPairManifold, what: &str) -> Result<(), String> {
+    let normal = manifold.normal();
+    pair_close(pair_length(normal), 1.0, 1.0e-9, &format!("{what} normal"))?;
+    if manifold.is_empty() {
+        return Err(format!("{what}: empty manifold with a unit normal"));
+    }
+    for (index, point) in manifold.points().iter().take(manifold.count()).enumerate() {
+        if point.penetration_m <= 0.0 || !point.penetration_m.is_finite() {
+            return Err(format!(
+                "{what} point {index}: depth {} is not a positive finite number",
+                point.penetration_m
+            ));
+        }
+        for (axis, ((&witness, &base), &direction)) in point
+            .point_a_m
+            .iter()
+            .zip(point.point_b_m.iter())
+            .zip(normal.iter())
+            .enumerate()
+        {
+            let expected = base + point.penetration_m * direction;
+            pair_close(
+                witness,
+                expected,
+                2.0 * PAIR_QUANTUM_M,
+                &format!("{what} point {index} axis {axis}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Asserts that `mirrored` is the exact reversal of `forward`: normal bits
+/// negated, depth bits identical, witnesses swapped.
+fn pair_mirrored(
+    forward: &SdfPairManifold,
+    mirrored: &SdfPairManifold,
+    what: &str,
+) -> Result<(), String> {
+    // A pair that does not touch has no normal to mirror; the placeholder
+    // normal stays zero and only the emptiness has to agree.
+    if forward.is_empty() || mirrored.is_empty() {
+        if forward.is_empty() && mirrored.is_empty() {
+            return Ok(());
+        }
+        return Err(format!("{what}: one direction reports no contact"));
+    }
+    if forward.count() != mirrored.count() {
+        return Err(format!(
+            "{what}: point counts {} and {} differ",
+            forward.count(),
+            mirrored.count()
+        ));
+    }
+    for axis in 0..3 {
+        let expected = (-forward.normal()[axis]).to_bits();
+        if mirrored.normal()[axis].to_bits() != expected {
+            return Err(format!(
+                "{what}: normal axis {axis} is not the bitwise negation: {} against {}",
+                mirrored.normal()[axis],
+                -forward.normal()[axis]
+            ));
+        }
+    }
+    for (index, (left, right)) in forward
+        .points()
+        .iter()
+        .take(forward.count())
+        .zip(mirrored.points().iter().take(mirrored.count()))
+        .enumerate()
+    {
+        if left.penetration_m.to_bits() != right.penetration_m.to_bits() {
+            return Err(format!(
+                "{what} point {index}: depth bits {} and {} differ",
+                left.penetration_m.to_bits(),
+                right.penetration_m.to_bits()
+            ));
+        }
+        if left.point_a_m != right.point_b_m || left.point_b_m != right.point_a_m {
+            return Err(format!("{what} point {index}: witnesses are not swapped"));
+        }
+    }
+    Ok(())
+}
+
+/// One generalised pair scene: a static ground shape plus dynamic shapes, with
+/// the narrow-phase report kept so warm-start reuse is observable.
+struct ShapeScene {
+    world: PhysicsWorld,
+    cache: SdfContactCache,
+    batch: SdfPairContactBatch,
+    dynamic: Vec<BodyHandle>,
+}
+
+impl ShapeScene {
+    fn new(
+        ground: (SdfPairShape, Vec3, Quat),
+        bodies: &[(SdfPairShape, Vec3, Quat, MassProperties)],
+        points_per_pair: usize,
+        per_tick: usize,
+        capacity: usize,
+    ) -> Result<Self, String> {
+        let mut world = empty_world();
+        let ground_handle =
+            world.spawn(BodyDesc::static_at(ground.1).with_material(PhysicsMaterial::DEFAULT));
+        if !world.bodies.set_orientation(ground_handle, ground.2) {
+            return Err("ground orientation rejected".to_owned());
+        }
+        let mut dynamic = Vec::new();
+        let mut descriptors = Vec::new();
+        for (shape, position, rotation, mass) in bodies {
+            let handle = world.spawn(
+                BodyDesc::dynamic_at(*position)
+                    .with_mass_properties(*mass)
+                    .with_material(PhysicsMaterial::DEFAULT),
+            );
+            if !world.bodies.set_orientation(handle, *rotation) {
+                return Err("body orientation rejected".to_owned());
+            }
+            dynamic.push(handle);
+            descriptors.push(SdfPairDescriptor {
+                body_a: ground_handle,
+                body_b: handle,
+                shape_a: ground.0,
+                shape_b: *shape,
+            });
+        }
+        let pairs = descriptors.len();
+        let worst_contacts = pairs * points_per_pair;
+        let worst_work = worst_contacts * SDF_PAIR_WORK_PER_POINT + pairs * SDF_PAIR_WORK_PER_PAIR;
+        let batch = SdfPairContactBatch::new(
+            &descriptors,
+            None,
+            SdfPairBatchLimits::new(pairs, points_per_pair, worst_contacts, worst_work),
+        )
+        .map_err(|error| format!("pair batch: {error:?}"))?;
+        let mut cache = SdfContactCache::new(
+            SdfContactCacheLimits::new(capacity, per_tick, 8, 8),
+            stacking_solver(8),
+            SdfContactMaterial::default(),
+        )
+        .map_err(|error| format!("cache: {error:?}"))?;
+        cache
+            .set_sleep_config(SdfSleepConfig::disabled())
+            .map_err(|error| format!("sleep config: {error:?}"))?;
+        Ok(Self {
+            world,
+            cache,
+            batch,
+            dynamic,
+        })
+    }
+
+    fn step(&mut self) -> Result<SdfPairGenerateReport, String> {
+        for &body in &self.dynamic {
+            let velocity = self
+                .world
+                .bodies
+                .linear_velocity(body)
+                .ok_or_else(|| "missing velocity".to_owned())?;
+            if !self
+                .world
+                .bodies
+                .set_linear_velocity(body, velocity - Vec3::Y * 9.81 * DT)
+            {
+                return Err("velocity write rejected".to_owned());
+            }
+        }
+        self.cache
+            .begin_tick()
+            .map_err(|error| format!("begin: {error:?}"))?;
+        let report = self
+            .cache
+            .generate_pairs(&mut self.batch, &self.world)
+            .map_err(|error| format!("generate: {error:?}"))?;
+        self.cache
+            .solve(&mut self.world, DT)
+            .map_err(|error| format!("solve: {error:?}"))?;
+        for &body in &self.dynamic {
+            integrate_pose(&mut self.world, body);
+        }
+        self.cache
+            .end_tick()
+            .map_err(|error| format!("end: {error:?}"))?;
+        Ok(report)
+    }
+
+    fn height(&self, entry: usize) -> Result<f32, String> {
+        let body = self
+            .dynamic
+            .get(entry)
+            .copied()
+            .ok_or_else(|| format!("entry {entry} missing"))?;
+        Ok(self
+            .world
+            .bodies
+            .position(body)
+            .ok_or_else(|| "missing position".to_owned())?
+            .y)
+    }
+
+    fn fingerprint(&self) -> Vec<u64> {
+        pair_fingerprint(&self.world, &self.cache, &self.dynamic)
+    }
+}
+
+/// The contact cache rejects a capsule scene with a budget one below the
+/// admitted envelope, leaving the world and cache fingerprint untouched.
+#[test]
+fn pair_capsule_budgets_reject_before_any_write() -> Result<(), String> {
+    let capsule = pair_capsule(100, 20, Vec3::ZERO, Quat::IDENTITY)?;
+    let other = pair_capsule(100, 20, Vec3::new(0.0, 0.03, 0.0), Quat::IDENTITY)?;
+    let mut world = empty_world();
+    let first_body = world.spawn(BodyDesc::static_at(Vec3::ZERO));
+    let second_body = world.spawn(BodyDesc::static_at(Vec3::ZERO));
+    let descriptors = [SdfPairDescriptor {
+        body_a: first_body,
+        body_b: second_body,
+        shape_a: SdfPairShape::Capsule {
+            half_segment_mm: capsule.half_segment_mm(),
+            radius_mm: capsule.radius_mm(),
+        },
+        shape_b: SdfPairShape::Capsule {
+            half_segment_mm: other.half_segment_mm(),
+            radius_mm: other.radius_mm(),
+        },
+    }];
+    // One pair, two points: 2 contacts and 2 * 1 + 1 * 32 = 34 work units.
+    let build = |limits: SdfPairBatchLimits| SdfPairContactBatch::new(&descriptors, None, limits);
+    if build(SdfPairBatchLimits::new(1, 2, 2, 34)).is_err() {
+        return Err("the admitted capsule envelope was rejected".to_owned());
+    }
+    match build(SdfPairBatchLimits::new(0, 2, 2, 34)) {
+        Err(SdfPairContactError::PairLimitExceeded { required, limit }) => {
+            if (required, limit) != (1, 0) {
+                return Err(format!("pair limit reported {required} against {limit}"));
+            }
+        }
+        other => return Err(format!("pair limit: {:?}", other.err())),
+    }
+    match build(SdfPairBatchLimits::new(1, 2, 1, 34)) {
+        Err(SdfPairContactError::ContactLimitExceeded { required, limit }) => {
+            if (required, limit) != (2, 1) {
+                return Err(format!("contact limit reported {required} against {limit}"));
+            }
+        }
+        other => return Err(format!("contact limit: {:?}", other.err())),
+    }
+    match build(SdfPairBatchLimits::new(1, 2, 2, 33)) {
+        Err(SdfPairContactError::WorkLimitExceeded { required, limit }) => {
+            if (required, limit) != (34, 33) {
+                return Err(format!("work limit reported {required} against {limit}"));
+            }
+        }
+        other => return Err(format!("work limit: {:?}", other.err())),
+    }
+
+    // Per-tick budget: one point below the worst case is refused before staging.
+    let ground = (
+        SdfPairShape::Capsule {
+            half_segment_mm: 200,
+            radius_mm: 50,
+        },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let body = (
+        SdfPairShape::Capsule {
+            half_segment_mm: 200,
+            radius_mm: 50,
+        },
+        Vec3::new(0.0, 0.09, 0.0),
+        Quat::IDENTITY,
+        UNIT_MASS,
+    );
+    let mut tight = ShapeScene::new(ground, &[body], 2, 1, 8)?;
+    let before = tight.fingerprint();
+    tight
+        .cache
+        .begin_tick()
+        .map_err(|error| format!("begin: {error:?}"))?;
+    match tight.cache.generate_pairs(&mut tight.batch, &tight.world) {
+        Err(SdfPairCacheError::ContactBudgetExceeded { required, limit }) => {
+            if (required, limit) != (2, 1) {
+                return Err(format!(
+                    "per-tick budget reported {required} against {limit}"
+                ));
+            }
+        }
+        other => return Err(format!("per-tick budget: {:?}", other.err())),
+    }
+    if tight.fingerprint() != before {
+        return Err("a rejected capsule generation mutated the cache or the world".to_owned());
+    }
+    if !tight.cache.is_tick_open() {
+        return Err("a rejected capsule generation closed the tick".to_owned());
+    }
+    tight
+        .cache
+        .end_tick()
+        .map_err(|error| format!("end: {error:?}"))?;
+    Ok(())
+}
+
+/// Sphere vs sphere is closed form: a head-on pair and an oblique pair are
+/// checked against the analytic normal, depth and witnesses.
+#[test]
+fn pair_sphere_sphere_contact_is_closed_form() -> Result<(), String> {
+    let lower = pair_sphere(200, Vec3::ZERO)?;
+    let upper = pair_sphere(200, Vec3::new(0.3, 0.0, 0.0))?;
+    let manifold =
+        sphere_sphere_contacts(&lower, &upper).map_err(|error| format!("kernel: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::SphereSphere {
+        return Err(format!("kind {:?}", manifold.kind()));
+    }
+    pair_consistent(&manifold, "head on")?;
+    let point = pair_one_point(&manifold, "head on")?;
+    pair_close(manifold.normal()[0], 1.0, 1.0e-9, "head on normal x")?;
+    pair_close(manifold.normal()[1], 0.0, 1.0e-9, "head on normal y")?;
+    pair_close(point.penetration_m, 0.1, PAIR_WITNESS_M, "head on depth")?;
+    pair_close(point.point_a_m[0], 0.2, PAIR_QUANTUM_M, "head on witness a")?;
+    pair_close(point.point_b_m[0], 0.1, PAIR_QUANTUM_M, "head on witness b")?;
+
+    // Oblique: centres 0.12/0.16 apart, radii 0.15 and 0.10, so the depth is
+    // 0.25 - 0.20 = 0.05 and the normal is the 3-4-5 unit vector.
+    let left = pair_sphere(150, Vec3::ZERO)?;
+    let right = pair_sphere(100, Vec3::new(0.12, 0.16, 0.0))?;
+    let oblique =
+        sphere_sphere_contacts(&left, &right).map_err(|error| format!("kernel: {error:?}"))?;
+    pair_consistent(&oblique, "oblique")?;
+    let point = pair_one_point(&oblique, "oblique")?;
+    pair_close(oblique.normal()[0], 0.6, 1.0e-9, "oblique normal x")?;
+    pair_close(oblique.normal()[1], 0.8, 1.0e-9, "oblique normal y")?;
+    pair_close(point.penetration_m, 0.05, PAIR_WITNESS_M, "oblique depth")?;
+    pair_close(
+        point.point_a_m[0],
+        0.09,
+        PAIR_QUANTUM_M,
+        "oblique witness a x",
+    )?;
+    pair_close(
+        point.point_a_m[1],
+        0.12,
+        PAIR_QUANTUM_M,
+        "oblique witness a y",
+    )?;
+    pair_close(
+        point.point_b_m[0],
+        0.06,
+        PAIR_QUANTUM_M,
+        "oblique witness b x",
+    )?;
+    pair_close(
+        point.point_b_m[1],
+        0.08,
+        PAIR_QUANTUM_M,
+        "oblique witness b y",
+    )?;
+
+    // Separated spheres report no contact at all.
+    let far = pair_sphere(100, Vec3::new(0.4, 0.0, 0.0))?;
+    let empty =
+        sphere_sphere_contacts(&lower, &far).map_err(|error| format!("kernel: {error:?}"))?;
+    if !empty.is_empty() {
+        return Err("separated spheres produced a contact".to_owned());
+    }
+    Ok(())
+}
+
+/// Concentric spheres are the documented degenerate case: a finite `+X` normal
+/// with the summed depth, and the mirrored call negates every normal bit.
+#[test]
+fn pair_sphere_sphere_concentric_is_finite_and_mirrors_bitwise() -> Result<(), String> {
+    let small = pair_sphere(150, Vec3::new(0.25, -0.5, 1.0))?;
+    let large = pair_sphere(200, Vec3::new(0.25, -0.5, 1.0))?;
+    let forward =
+        sphere_sphere_contacts(&small, &large).map_err(|error| format!("kernel: {error:?}"))?;
+    pair_consistent(&forward, "concentric")?;
+    let point = pair_one_point(&forward, "concentric")?;
+    pair_close(
+        point.penetration_m,
+        0.35,
+        PAIR_WITNESS_M,
+        "concentric depth",
+    )?;
+    for axis in 0..3 {
+        if !forward.normal()[axis].is_finite() {
+            return Err(format!("concentric normal axis {axis} is not finite"));
+        }
+    }
+    let mirrored =
+        sphere_sphere_contacts(&large, &small).map_err(|error| format!("kernel: {error:?}"))?;
+    pair_mirrored(&forward, &mirrored, "concentric")?;
+    pair_consistent(&mirrored, "concentric reversed")?;
+    Ok(())
+}
+
+/// A sphere dropped onto a static sphere settles: the contact survives every
+/// tick, the depth stays small and the second tick re-uses the resident contact
+/// instead of inserting a fresh one.
+#[test]
+fn pair_sphere_sphere_rest_holds_depth_for_240_ticks() -> Result<(), String> {
+    let ground = (
+        SdfPairShape::Sphere { radius_mm: 500 },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let body = (
+        SdfPairShape::Sphere { radius_mm: 100 },
+        Vec3::new(0.0, 0.599, 0.0),
+        Quat::IDENTITY,
+        sphere_mass(0.1),
+    );
+    let mut scene = ShapeScene::new(ground, &[body], 2, 2, 8)?;
+    let mut worst_depth = 0.0f32;
+    let mut first = None;
+    let mut second = None;
+    for tick in 0..240 {
+        let report = scene.step()?;
+        if tick == 0 {
+            first = Some(report);
+        }
+        if tick == 1 {
+            second = Some(report);
+        }
+        if report.contacts == 0 {
+            return Err(format!("tick {tick}: the resting sphere lost its contact"));
+        }
+        worst_depth = worst_depth.max(report.max_penetration_m.max(0.0));
+        let height = scene.height(0)?;
+        if (height - 0.6).abs() > 0.005 {
+            return Err(format!(
+                "tick {tick}: centre height {height} drifted from the 0.6 m rest height"
+            ));
+        }
+    }
+    let first = first.ok_or_else(|| "no first report".to_owned())?;
+    let second = second.ok_or_else(|| "no second report".to_owned())?;
+    if first.matched != 0 {
+        return Err(format!("first tick matched {} residents", first.matched));
+    }
+    if second.matched == 0 {
+        return Err("second tick did not re-use the resident contact".to_owned());
+    }
+    if worst_depth > 0.02 {
+        return Err(format!("worst resting depth {worst_depth} exceeds 2 cm"));
+    }
+    Ok(())
+}
+
+/// Capsule vs sphere: the side wall and the end cap are both the clamp of the
+/// sphere centre onto the segment, and a centre exactly on the axis falls back
+/// to the capsule's radial column instead of dividing by zero.
+#[test]
+fn pair_capsule_sphere_side_cap_and_axis_contacts() -> Result<(), String> {
+    let capsule = pair_capsule(200, 50, Vec3::ZERO, Quat::IDENTITY)?;
+
+    let side = pair_sphere(50, Vec3::new(0.0, 0.09, 0.0))?;
+    let manifold =
+        capsule_sphere_contacts(&capsule, &side).map_err(|error| format!("kernel: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::CapsuleSphere {
+        return Err(format!("side kind {:?}", manifold.kind()));
+    }
+    pair_consistent(&manifold, "side")?;
+    let point = pair_one_point(&manifold, "side")?;
+    pair_close(manifold.normal()[1], 1.0, 1.0e-9, "side normal y")?;
+    pair_close(point.penetration_m, 0.01, PAIR_WITNESS_M, "side depth")?;
+    pair_close(
+        point.point_a_m[1],
+        0.05,
+        PAIR_QUANTUM_M,
+        "side capsule witness",
+    )?;
+    pair_close(
+        point.point_b_m[1],
+        0.04,
+        PAIR_QUANTUM_M,
+        "side sphere witness",
+    )?;
+
+    let cap = pair_sphere(50, Vec3::new(0.24, 0.0, 0.0))?;
+    let manifold =
+        capsule_sphere_contacts(&capsule, &cap).map_err(|error| format!("kernel: {error:?}"))?;
+    pair_consistent(&manifold, "cap")?;
+    let point = pair_one_point(&manifold, "cap")?;
+    pair_close(manifold.normal()[0], 1.0, 1.0e-9, "cap normal x")?;
+    pair_close(point.penetration_m, 0.06, PAIR_WITNESS_M, "cap depth")?;
+    pair_close(
+        point.point_a_m[0],
+        0.25,
+        PAIR_QUANTUM_M,
+        "cap capsule witness",
+    )?;
+    pair_close(
+        point.point_b_m[0],
+        0.19,
+        PAIR_QUANTUM_M,
+        "cap sphere witness",
+    )?;
+
+    // The sphere centre lies on the capsule axis: the radial offset vanishes.
+    let axis = pair_sphere(50, Vec3::new(0.1, 0.0, 0.0))?;
+    let manifold =
+        capsule_sphere_contacts(&capsule, &axis).map_err(|error| format!("kernel: {error:?}"))?;
+    pair_consistent(&manifold, "axis")?;
+    let point = pair_one_point(&manifold, "axis")?;
+    pair_close(point.penetration_m, 0.1, PAIR_WITNESS_M, "axis depth")?;
+    if !manifold.normal().iter().all(|value| value.is_finite()) {
+        return Err("the on-axis normal is not finite".to_owned());
+    }
+
+    // The mirrored entry point is the same kernel reversed, bit for bit.
+    let mirrored =
+        sphere_capsule_contacts(&side, &capsule).map_err(|error| format!("kernel: {error:?}"))?;
+    let forward =
+        capsule_sphere_contacts(&capsule, &side).map_err(|error| format!("kernel: {error:?}"))?;
+    pair_mirrored(&forward, &mirrored, "capsule sphere")?;
+    Ok(())
+}
+
+/// Capsule vs box: a segment lying flat on a face produces the two-point
+/// manifold, and a cap pressing into a box corner produces the corner normal.
+#[test]
+fn pair_capsule_box_face_and_corner_contacts() -> Result<(), String> {
+    let shape = pair_box([100, 100, 100], Vec3::ZERO, Quat::IDENTITY)?;
+
+    // 0.11 m centre, 0.02 m radius, 0.1 m half extent: 1 cm of penetration and
+    // both segment ends at the same gap, so the flat pair is emitted.
+    let flat = pair_capsule(100, 20, Vec3::new(0.0, 0.11, 0.0), Quat::IDENTITY)?;
+    let manifold =
+        box_capsule_contacts(&shape, &flat).map_err(|error| format!("kernel: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::CapsuleFace {
+        return Err(format!("flat kind {:?}", manifold.kind()));
+    }
+    if manifold.count() != 2 {
+        return Err(format!("flat manifold has {} points", manifold.count()));
+    }
+    pair_consistent(&manifold, "flat")?;
+    pair_close(manifold.normal()[1], 1.0, 1.0e-9, "flat normal y")?;
+    let first = manifold
+        .points()
+        .first()
+        .copied()
+        .ok_or_else(|| "flat: missing first point".to_owned())?;
+    let last = manifold
+        .points()
+        .get(1)
+        .copied()
+        .ok_or_else(|| "flat: missing second point".to_owned())?;
+    pair_close(
+        first.penetration_m,
+        0.01,
+        PAIR_WITNESS_M,
+        "flat first depth",
+    )?;
+    pair_close(last.penetration_m, 0.01, PAIR_WITNESS_M, "flat last depth")?;
+    pair_close(
+        first.point_a_m[0],
+        -0.1,
+        PAIR_QUANTUM_M,
+        "flat first witness x",
+    )?;
+    pair_close(
+        last.point_a_m[0],
+        0.1,
+        PAIR_QUANTUM_M,
+        "flat last witness x",
+    )?;
+    for point in [first, last] {
+        pair_close(point.point_a_m[1], 0.1, PAIR_QUANTUM_M, "flat face height")?;
+    }
+
+    // Cap into the +X+Y+Z box corner: the segment sits just outside all three
+    // slabs, so the analytic normal is the normalised corner offset.
+    let corner = pair_capsule(1, 60, Vec3::new(0.13, 0.13, 0.13), Quat::IDENTITY)?;
+    let manifold =
+        box_capsule_contacts(&shape, &corner).map_err(|error| format!("kernel: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::CapsuleCorner {
+        return Err(format!("corner kind {:?}", manifold.kind()));
+    }
+    pair_consistent(&manifold, "corner")?;
+    let point = pair_one_point(&manifold, "corner")?;
+    let offset = [0.029, 0.03, 0.03];
+    let length = pair_length(offset);
+    pair_close(point.penetration_m, 0.06 - length, 1.0e-9, "corner depth")?;
+    for (axis, ((&actual, &expected), &witness)) in manifold
+        .normal()
+        .iter()
+        .zip(offset.iter())
+        .zip(point.point_a_m.iter())
+        .enumerate()
+    {
+        pair_close(
+            actual,
+            expected / length,
+            1.0e-9,
+            &format!("corner normal axis {axis}"),
+        )?;
+        pair_close(witness, 0.1, PAIR_QUANTUM_M, "corner box witness")?;
+    }
+
+    // Reversing the arguments negates the normal bit for bit.
+    let mirrored =
+        capsule_box_contacts(&corner, &shape).map_err(|error| format!("kernel: {error:?}"))?;
+    let forward =
+        box_capsule_contacts(&shape, &corner).map_err(|error| format!("kernel: {error:?}"))?;
+    pair_mirrored(&forward, &mirrored, "capsule box corner")?;
+    Ok(())
+}
+
+/// Capsule vs capsule: parallel and perpendicular segments both reduce to the
+/// closest point pair, whose distance and position are checked analytically.
+#[test]
+fn pair_capsule_capsule_parallel_and_perpendicular_contacts() -> Result<(), String> {
+    let along_x = pair_capsule(200, 50, Vec3::ZERO, Quat::IDENTITY)?;
+
+    // Parallel, offset 9 cm laterally: 1 cm of penetration, lateral normal.
+    let parallel = pair_capsule(200, 50, Vec3::new(0.05, 0.09, 0.0), Quat::IDENTITY)?;
+    let manifold = capsule_capsule_contacts(&along_x, &parallel)
+        .map_err(|error| format!("kernel: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::CapsuleCapsule {
+        return Err(format!("parallel kind {:?}", manifold.kind()));
+    }
+    pair_consistent(&manifold, "parallel")?;
+    let point = pair_one_point(&manifold, "parallel")?;
+    pair_close(point.penetration_m, 0.01, PAIR_WITNESS_M, "parallel depth")?;
+    pair_close(manifold.normal()[1], 1.0, 1.0e-9, "parallel normal y")?;
+    // Both witnesses sit on their own surface (5 cm and 4 cm from the shared
+    // centre line) and stay on their segment, 9 cm apart.
+    pair_close(
+        point.point_a_m[1],
+        0.05,
+        PAIR_QUANTUM_M,
+        "parallel witness a",
+    )?;
+    pair_close(
+        point.point_b_m[1],
+        0.04,
+        PAIR_QUANTUM_M,
+        "parallel witness b",
+    )?;
+    for witness in [point.point_a_m, point.point_b_m] {
+        if witness[0].abs() > 0.2 + PAIR_QUANTUM_M {
+            return Err(format!(
+                "parallel witness x {} is off the segment",
+                witness[0]
+            ));
+        }
+    }
+    // Removing the two radii recovers the segment closest pair; that distance
+    // is the analytic 9 cm lateral offset.
+    let normal = manifold.normal();
+    let on_first = [
+        point.point_a_m[0] - normal[0] * 0.05,
+        point.point_a_m[1] - normal[1] * 0.05,
+        point.point_a_m[2] - normal[2] * 0.05,
+    ];
+    let on_second = [
+        point.point_b_m[0] + normal[0] * 0.05,
+        point.point_b_m[1] + normal[1] * 0.05,
+        point.point_b_m[2] + normal[2] * 0.05,
+    ];
+    pair_close(
+        pair_length(pair_sub(on_first, on_second)),
+        0.09,
+        2.0 * PAIR_QUANTUM_M,
+        "parallel closest distance",
+    )?;
+
+    // Perpendicular: the second segment runs along Z at 9 cm above the first,
+    // so the unique closest pair is the two centres.
+    let perpendicular = pair_capsule(
+        200,
+        50,
+        Vec3::new(0.0, 0.09, 0.0),
+        Quat::from_rotation_y(-core::f32::consts::FRAC_PI_2),
+    )?;
+    let manifold = capsule_capsule_contacts(&along_x, &perpendicular)
+        .map_err(|error| format!("kernel: {error:?}"))?;
+    pair_consistent(&manifold, "perpendicular")?;
+    let point = pair_one_point(&manifold, "perpendicular")?;
+    pair_close(
+        point.penetration_m,
+        0.01,
+        PAIR_WITNESS_M,
+        "perpendicular depth",
+    )?;
+    pair_close(manifold.normal()[1], 1.0, 1.0e-9, "perpendicular normal y")?;
+    pair_close(
+        point.point_a_m[1],
+        0.05,
+        PAIR_QUANTUM_M,
+        "perpendicular witness a",
+    )?;
+    pair_close(
+        point.point_b_m[1],
+        0.04,
+        PAIR_QUANTUM_M,
+        "perpendicular witness b",
+    )?;
+
+    // Crossing segments put the closest pair at zero distance; the degenerate
+    // normal is the cross product of the axes, never a NaN.
+    let crossing = pair_capsule(
+        200,
+        50,
+        Vec3::ZERO,
+        Quat::from_rotation_y(-core::f32::consts::FRAC_PI_2),
+    )?;
+    let manifold = capsule_capsule_contacts(&along_x, &crossing)
+        .map_err(|error| format!("kernel: {error:?}"))?;
+    pair_consistent(&manifold, "crossing")?;
+    let point = pair_one_point(&manifold, "crossing")?;
+    pair_close(point.penetration_m, 0.1, 1.0e-9, "crossing depth")?;
+    if !manifold.normal().iter().all(|value| value.is_finite()) {
+        return Err("the crossing normal is not finite".to_owned());
+    }
+    Ok(())
+}
+
+/// The unified dispatch table returns exactly what each public kernel returns,
+/// in both argument orders.
+#[test]
+fn pair_endpoint_dispatch_matches_direct_kernels() -> Result<(), String> {
+    let solid = pair_box([100, 100, 100], Vec3::ZERO, Quat::IDENTITY)?;
+    let sphere = pair_sphere(50, Vec3::new(0.0, 0.14, 0.0))?;
+    let capsule = pair_capsule(150, 30, Vec3::new(0.0, 0.1, 0.0), Quat::IDENTITY)?;
+    let other = pair_capsule(
+        150,
+        30,
+        Vec3::new(0.05, 0.04, 0.0),
+        Quat::from_rotation_y(-core::f32::consts::FRAC_PI_2),
+    )?;
+    let endpoints = [
+        SdfPairEndpoint::from(solid),
+        SdfPairEndpoint::from(sphere),
+        SdfPairEndpoint::from(capsule),
+        SdfPairEndpoint::from(other),
+    ];
+    for (index, first) in endpoints.iter().enumerate() {
+        for (second_index, second) in endpoints.iter().enumerate() {
+            let dispatched = endpoint_contacts(first, second)
+                .map_err(|error| format!("dispatch {index}/{second_index}: {error:?}"))?;
+            let direct = match (first, second) {
+                (SdfPairEndpoint::Box(a), SdfPairEndpoint::Box(b)) => box_box_contacts(a, b),
+                (SdfPairEndpoint::Box(a), SdfPairEndpoint::Sphere(b)) => box_sphere_contacts(a, b),
+                (SdfPairEndpoint::Sphere(a), SdfPairEndpoint::Box(b)) => sphere_box_contacts(a, b),
+                (SdfPairEndpoint::Box(a), SdfPairEndpoint::Capsule(b)) => {
+                    box_capsule_contacts(a, b)
+                }
+                (SdfPairEndpoint::Capsule(a), SdfPairEndpoint::Box(b)) => {
+                    capsule_box_contacts(a, b)
+                }
+                (SdfPairEndpoint::Sphere(a), SdfPairEndpoint::Sphere(b)) => {
+                    sphere_sphere_contacts(a, b)
+                }
+                (SdfPairEndpoint::Sphere(a), SdfPairEndpoint::Capsule(b)) => {
+                    sphere_capsule_contacts(a, b)
+                }
+                (SdfPairEndpoint::Capsule(a), SdfPairEndpoint::Sphere(b)) => {
+                    capsule_sphere_contacts(a, b)
+                }
+                (SdfPairEndpoint::Capsule(a), SdfPairEndpoint::Capsule(b)) => {
+                    capsule_capsule_contacts(a, b)
+                }
+            }
+            .map_err(|error| format!("kernel {index}/{second_index}: {error:?}"))?;
+            if dispatched.count() != direct.count()
+                || dispatched.kind() != direct.kind()
+                || dispatched.normal() != direct.normal()
+            {
+                return Err(format!(
+                    "dispatch {index}/{second_index} differs from the direct kernel"
+                ));
+            }
+            // Two endpoints with the same canonical key cannot be told apart by
+            // the kernel, so only distinct endpoints must mirror bit for bit;
+            // the contact cache re-orients on body order for those.
+            if index == second_index {
+                if !direct.normal().iter().all(|value| value.is_finite()) {
+                    return Err(format!(
+                        "dispatch {index}/{second_index}: non-finite normal"
+                    ));
+                }
+                continue;
+            }
+            let mirrored = endpoint_contacts(second, first)
+                .map_err(|error| format!("mirrored dispatch: {error:?}"))?;
+            pair_mirrored(&direct, &mirrored, "dispatch mirror")?;
+        }
+    }
+    Ok(())
+}
+
+/// A capsule lying on a static box runs through the whole contact stack (key,
+/// warm start, friction, sleeping policy and budget) and replays bit for bit.
+#[test]
+fn pair_capsule_ticks_are_bitwise_reproducible() -> Result<(), String> {
+    let ground = (
+        SdfPairShape::Box {
+            half_extents_mm: [400, 100, 400],
+        },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let body = (
+        SdfPairShape::Capsule {
+            half_segment_mm: 100,
+            radius_mm: 20,
+        },
+        Vec3::new(0.0, 0.119, 0.0),
+        Quat::IDENTITY,
+        UNIT_MASS,
+    );
+    let run = || -> Result<(Vec<u64>, usize, f32), String> {
+        let mut scene = ShapeScene::new(ground, &[body], 2, 2, 8)?;
+        let mut encounters = 0usize;
+        let mut depth = 0.0f32;
+        for _ in 0..120 {
+            let report = scene.step()?;
+            if report.contacts > 0 {
+                encounters += 1;
+            }
+            depth = depth.max(report.max_penetration_m.max(0.0));
+        }
+        Ok((scene.fingerprint(), encounters, depth))
+    };
+    let (first, first_ticks, first_depth) = run()?;
+    let (second, second_ticks, second_depth) = run()?;
+    if first != second {
+        return Err("two identical capsule runs produced different fingerprints".to_owned());
+    }
+    if first_ticks != 120 || second_ticks != 120 {
+        return Err(format!(
+            "the resting capsule lost contact on {} and {first_ticks} ticks",
+            second_ticks
+        ));
+    }
+    if first_depth > 0.01 || second_depth > 0.01 {
+        return Err(format!(
+            "resting depth {first_depth} / {second_depth} exceeds 1 cm"
+        ));
+    }
+    Ok(())
+}

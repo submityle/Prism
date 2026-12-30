@@ -1,5 +1,11 @@
-//! Rigid body pair narrow phase: oriented box vs oriented box, and oriented
-//! box vs sphere.
+//! Rigid body pair narrow phase over an explicit shape description: sphere,
+//! oriented box and oriented capsule.
+//!
+//! The box kernels live in this module (`box_box_contacts` and
+//! `box_sphere_contacts`, both re-used unchanged by the generalised path); the
+//! sphere-sphere and capsule kernels live in [`super::pair_shape`], whose
+//! `endpoint_contacts` is the single dispatch table. A new shape therefore
+//! cannot quietly take a private path that the batch wrapper never sees.
 //!
 //! Everything above the batch wrapper is a *pure geometry* kernel: it never
 //! reads or writes a [`PhysicsWorld`]. Only the batch at the bottom touches
@@ -113,8 +119,10 @@ use prism_physics_core::{
     BodyHandle, ContactManifold, ContactPoint, PhysicsWorld, MAX_MANIFOLD_POINTS,
 };
 
+use super::pair_shape::SdfPairEndpoint;
 use super::{
-    SdfFixedBasis, SdfOrientedBox, SdfShapeError, SDF_MAX_HALF_EXTENT_MM, SDF_ORIENTATION_ONE,
+    SdfFixedBasis, SdfOrientedBox, SdfOrientedCapsule, SdfShapeError, SDF_MAX_HALF_EXTENT_MM,
+    SDF_ORIENTATION_ONE,
 };
 
 /// Micrometres in one metre; the integer length unit of this module.
@@ -142,11 +150,11 @@ pub const SDF_PAIR_MAX_CENTER_UM: i64 = 1_000_000_000;
 const AXIS_ONE: i64 = SDF_ORIENTATION_ONE as i64;
 
 /// Smallest `|cross|` worth normalising, as a real sine.
-const MIN_CROSS_SINE: f64 = 1.0e-3;
+pub(crate) const MIN_CROSS_SINE: f64 = 1.0e-3;
 
-/// Distance below which a sphere centre counts as coincident with the box, in
+/// Distance below which two centres or witnesses count as coincident, in
 /// micrometres.
-const COINCIDENT_UM: f64 = 1.0e-9;
+pub(crate) const COINCIDENT_UM: f64 = 1.0e-9;
 
 /// Largest vertex count of a quad clipped by four side planes.
 const MAX_POLYGON: usize = 8;
@@ -171,6 +179,23 @@ pub enum SdfPairContactKind {
     /// Box vs sphere with the sphere centre inside, on, or on the boundary of
     /// the box.
     SphereInterior,
+    /// Two spheres; one point. Coincident centres are the documented
+    /// degenerate case and use the `+X` normal.
+    SphereSphere,
+    /// Capsule vs sphere against the side wall or a cap; one point.
+    CapsuleSphere,
+    /// Capsule vs box whose closest box feature is a face; one point, or two
+    /// when the whole segment lies against the face.
+    CapsuleFace,
+    /// Capsule vs box whose closest box feature is an edge; one point.
+    CapsuleEdge,
+    /// Capsule vs box whose closest box feature is a corner; one point.
+    CapsuleCorner,
+    /// Capsule vs box whose segment enters the box; the deepest face of the
+    /// box decides the normal, one point.
+    CapsuleInterior,
+    /// Capsule vs capsule; one point.
+    CapsuleCapsule,
 }
 
 /// One contact point of a pair manifold, in metres.
@@ -303,7 +328,7 @@ impl SdfPairManifold {
     }
 
     /// Empty manifold of the given classification.
-    const fn empty(kind: SdfPairContactKind) -> Self {
+    pub(crate) const fn empty(kind: SdfPairContactKind) -> Self {
         Self {
             normal: [0.0; 3],
             points: [SdfPairPoint::EMPTY; SDF_PAIR_MAX_POINTS],
@@ -313,13 +338,35 @@ impl SdfPairManifold {
     }
 
     /// Manifold holding exactly one contact point.
-    const fn single(normal: [f64; 3], point: SdfPairPoint, kind: SdfPairContactKind) -> Self {
+    pub(crate) const fn single(
+        normal: [f64; 3],
+        point: SdfPairPoint,
+        kind: SdfPairContactKind,
+    ) -> Self {
         let mut points = [SdfPairPoint::EMPTY; SDF_PAIR_MAX_POINTS];
         points[0] = point;
         Self {
             normal,
             points,
             count: 1,
+            kind,
+        }
+    }
+
+    /// Manifold holding exactly two contact points, in the given order.
+    pub(crate) const fn pair(
+        normal: [f64; 3],
+        first: SdfPairPoint,
+        second: SdfPairPoint,
+        kind: SdfPairContactKind,
+    ) -> Self {
+        let mut points = [SdfPairPoint::EMPTY; SDF_PAIR_MAX_POINTS];
+        points[0] = first;
+        points[1] = second;
+        Self {
+            normal,
+            points,
+            count: 2,
             kind,
         }
     }
@@ -336,6 +383,14 @@ pub enum SdfPairShape {
     /// Sphere centred on the body origin.
     Sphere {
         /// Sphere radius in millimetres.
+        radius_mm: u32,
+    },
+    /// Capsule swept around a segment on local `X`.
+    Capsule {
+        /// Half length of the segment along local `X`, in millimetres;
+        /// non-zero.
+        half_segment_mm: u32,
+        /// Sweep radius in millimetres; non-zero.
         radius_mm: u32,
     },
 }
@@ -355,6 +410,14 @@ impl SdfPairShape {
                         limit_mm: SDF_MAX_HALF_EXTENT_MM,
                     });
                 }
+                Ok(())
+            }
+            Self::Capsule {
+                half_segment_mm,
+                radius_mm,
+            } => {
+                SdfOrientedCapsule::new(half_segment_mm, radius_mm, SdfFixedBasis::IDENTITY)
+                    .map_err(SdfShapeError::from)?;
                 Ok(())
             }
         }
@@ -453,7 +516,7 @@ impl SdfPairBox {
     }
 
     /// Column `axis` as a unit vector in `f64`.
-    fn axis_f64(&self, axis: usize) -> [f64; 3] {
+    pub(crate) fn axis_f64(&self, axis: usize) -> [f64; 3] {
         let column = self.basis.columns()[axis % 3];
         [
             f64::from(column[0]) / AXIS_ONE as f64,
@@ -520,6 +583,125 @@ impl SdfPairSphere {
     }
 }
 
+/// A capsule placed in the world: shape, orientation and centre.
+///
+/// The centre is the midpoint of the segment, so the two cap centres are
+/// `center ± half_segment * axis` and the solid is their Minkowski sum with the
+/// ball of `radius_mm`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SdfPairCapsule {
+    half_segment_mm: u32,
+    radius_mm: u32,
+    basis: SdfFixedBasis,
+    center_um: [i64; 3],
+}
+
+impl SdfPairCapsule {
+    /// Builds a placed capsule and validates its shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdfPairContactError::Shape`] for a zero or oversized half
+    /// segment or radius, or a non-orthonormal basis, and
+    /// [`SdfPairContactError::NonFiniteCentre`] /
+    /// [`SdfPairContactError::CentreOutOfRange`] for an unusable centre.
+    pub fn new(
+        half_segment_mm: u32,
+        radius_mm: u32,
+        basis: SdfFixedBasis,
+        center_m: [f64; 3],
+    ) -> Result<Self, SdfPairContactError> {
+        SdfPairShape::Capsule {
+            half_segment_mm,
+            radius_mm,
+        }
+        .validate()?;
+        Ok(Self {
+            half_segment_mm,
+            radius_mm,
+            basis,
+            center_um: quantise_centre(center_m)?,
+        })
+    }
+
+    /// Builds a placed capsule from an authored shape and a live centre.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn from_shape(
+        shape: &SdfOrientedCapsule,
+        center_m: [f64; 3],
+    ) -> Result<Self, SdfPairContactError> {
+        Self::new(
+            shape.half_segment_mm(),
+            shape.radius_mm(),
+            shape.basis(),
+            center_m,
+        )
+    }
+
+    /// Half length of the segment along local `X`, in millimetres.
+    #[must_use]
+    pub const fn half_segment_mm(&self) -> u32 {
+        self.half_segment_mm
+    }
+
+    /// Sweep radius, in millimetres.
+    #[must_use]
+    pub const fn radius_mm(&self) -> u32 {
+        self.radius_mm
+    }
+
+    /// Orientation columns as the shared `Q16.16` basis.
+    #[must_use]
+    pub const fn basis(&self) -> SdfFixedBasis {
+        self.basis
+    }
+
+    /// Half length of the segment in integer micrometres.
+    #[must_use]
+    pub const fn half_segment_um(&self) -> i64 {
+        self.half_segment_mm as i64 * 1_000
+    }
+
+    /// Sweep radius in integer micrometres.
+    #[must_use]
+    pub const fn radius_um(&self) -> i64 {
+        self.radius_mm as i64 * 1_000
+    }
+
+    /// Centre in metres, re-read from the micrometre grid.
+    #[must_use]
+    pub fn center_m(&self) -> [f64; 3] {
+        [
+            self.center_um[0] as f64 / SDF_PAIR_UM_PER_M as f64,
+            self.center_um[1] as f64 / SDF_PAIR_UM_PER_M as f64,
+            self.center_um[2] as f64 / SDF_PAIR_UM_PER_M as f64,
+        ]
+    }
+
+    /// Centre in integer micrometres from the physics origin.
+    #[must_use]
+    pub const fn center_um(&self) -> [i64; 3] {
+        self.center_um
+    }
+
+    /// Unit direction of the segment in the world, as `f64`.
+    #[must_use]
+    pub fn axis_f64(&self) -> [f64; 3] {
+        self.basis.rotate([1.0, 0.0, 0.0])
+    }
+
+    /// Unit direction perpendicular to the segment in the world, as `f64`.
+    ///
+    /// Used as the documented fallback normal when a contact is degenerate.
+    #[must_use]
+    pub fn radial_f64(&self) -> [f64; 3] {
+        self.basis.rotate([0.0, 1.0, 0.0])
+    }
+}
+
 /// Failure of the pair narrow phase or of its batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SdfPairContactError {
@@ -552,8 +734,6 @@ pub enum SdfPairContactError {
     PairIsWorldBody(BodyHandle),
     /// The SDF world body handle is the sentinel.
     InvalidWorldBody,
-    /// A sphere-sphere pair was requested.
-    UnsupportedShapePair,
     /// The descriptor count exceeds its configured maximum.
     PairLimitExceeded {
         /// Configured pairs.
@@ -632,7 +812,7 @@ fn quantise_centre(center_m: [f64; 3]) -> Result<[i64; 3], SdfPairContactError> 
 
 /// Rounds a scalar onto the micrometre grid, saturating at the coordinate
 /// limit so an arithmetic accident can never teleport a point to the origin.
-fn quantise_um(value_um: f64) -> f64 {
+pub(crate) fn quantise_um(value_um: f64) -> f64 {
     if !value_um.is_finite() {
         return 0.0;
     }
@@ -851,7 +1031,7 @@ fn face_corners_um(box_shape: &SdfPairBox, axis: usize, sign: i64) -> [[f64; 3];
 }
 
 /// Dot product of two `f64` vectors.
-fn dot3(first: [f64; 3], second: [f64; 3]) -> f64 {
+pub(crate) fn dot3(first: [f64; 3], second: [f64; 3]) -> f64 {
     first[0] * second[0] + first[1] * second[1] + first[2] * second[2]
 }
 
@@ -913,7 +1093,7 @@ fn clip_polygon(
 
 /// Closest points between two segments given by centre, unit direction and half
 /// length, clamped to both segments.
-fn closest_points_on_segments(
+pub(crate) fn closest_points_on_segments(
     center_a: [f64; 3],
     direction_a: [f64; 3],
     half_a: f64,
@@ -974,7 +1154,7 @@ const EMPTY_CANDIDATE: Candidate = Candidate {
 };
 
 /// Converts an integer micrometre triple into metres.
-fn from_um(point_um: [f64; 3]) -> [f64; 3] {
+pub(crate) fn from_um(point_um: [f64; 3]) -> [f64; 3] {
     [
         point_um[0] / SDF_PAIR_UM_PER_M as f64,
         point_um[1] / SDF_PAIR_UM_PER_M as f64,
@@ -1529,12 +1709,6 @@ impl SdfPairContactBatch {
             }
             pair.shape_a.validate()?;
             pair.shape_b.validate()?;
-            if matches!(
-                (pair.shape_a, pair.shape_b),
-                (SdfPairShape::Sphere { .. }, SdfPairShape::Sphere { .. })
-            ) {
-                return Err(SdfPairContactError::UnsupportedShapePair);
-            }
             sorted.push(*pair);
         }
         sorted.sort_unstable_by_key(SdfPairDescriptor::pair_key);
@@ -1678,13 +1852,6 @@ impl SdfPairContactBatch {
     }
 }
 
-/// A pair endpoint resolved against the live world.
-#[derive(Clone, Copy, Debug)]
-enum Endpoint {
-    Box(SdfPairBox),
-    Sphere(SdfPairSphere),
-}
-
 /// Resolves one descriptor against the live world and runs the kernel.
 fn resolve_pair(
     pair: &SdfPairDescriptor,
@@ -1692,14 +1859,7 @@ fn resolve_pair(
 ) -> Result<SdfPairManifold, SdfPairContactError> {
     let first = resolve_endpoint(pair.body_a, pair.shape_a, world)?;
     let second = resolve_endpoint(pair.body_b, pair.shape_b, world)?;
-    match (first, second) {
-        (Endpoint::Box(left), Endpoint::Box(right)) => box_box_contacts(&left, &right),
-        (Endpoint::Box(left), Endpoint::Sphere(right)) => box_sphere_contacts(&left, &right),
-        (Endpoint::Sphere(left), Endpoint::Box(right)) => sphere_box_contacts(&left, &right),
-        (Endpoint::Sphere(_), Endpoint::Sphere(_)) => {
-            Err(SdfPairContactError::UnsupportedShapePair)
-        }
-    }
+    super::pair_shape::endpoint_contacts(&first, &second)
 }
 
 /// Reads one endpoint from the world and places its shape.
@@ -1707,7 +1867,7 @@ fn resolve_endpoint(
     body: BodyHandle,
     shape: SdfPairShape,
     world: &PhysicsWorld,
-) -> Result<Endpoint, SdfPairContactError> {
+) -> Result<SdfPairEndpoint, SdfPairContactError> {
     let position = world
         .bodies
         .position(body)
@@ -1722,24 +1882,44 @@ fn resolve_endpoint(
     ];
     match shape {
         SdfPairShape::Box { half_extents_mm } => {
-            let orientation = world
-                .bodies
-                .orientation(body)
-                .ok_or(SdfPairContactError::UnknownBody(body))?;
-            if !orientation.is_finite() {
-                return Err(SdfPairContactError::NonFiniteBodyState(body));
-            }
-            let basis = SdfFixedBasis::from_quat(orientation)?;
-            Ok(Endpoint::Box(SdfPairBox::new(
+            let basis = read_basis(body, world)?;
+            Ok(SdfPairEndpoint::Box(SdfPairBox::new(
                 half_extents_mm,
                 basis,
                 center,
             )?))
         }
-        SdfPairShape::Sphere { radius_mm } => {
-            Ok(Endpoint::Sphere(SdfPairSphere::new(radius_mm, center)?))
+        SdfPairShape::Sphere { radius_mm } => Ok(SdfPairEndpoint::Sphere(SdfPairSphere::new(
+            radius_mm, center,
+        )?)),
+        SdfPairShape::Capsule {
+            half_segment_mm,
+            radius_mm,
+        } => {
+            let basis = read_basis(body, world)?;
+            Ok(SdfPairEndpoint::Capsule(SdfPairCapsule::new(
+                half_segment_mm,
+                radius_mm,
+                basis,
+                center,
+            )?))
         }
     }
+}
+
+/// Reads one body orientation as a validated `Q16.16` basis.
+fn read_basis(
+    body: BodyHandle,
+    world: &PhysicsWorld,
+) -> Result<SdfFixedBasis, SdfPairContactError> {
+    let orientation = world
+        .bodies
+        .orientation(body)
+        .ok_or(SdfPairContactError::UnknownBody(body))?;
+    if !orientation.is_finite() {
+        return Err(SdfPairContactError::NonFiniteBodyState(body));
+    }
+    Ok(SdfFixedBasis::from_quat(orientation)?)
 }
 
 /// Failure of the pair path through [`super::SdfContactCache`].

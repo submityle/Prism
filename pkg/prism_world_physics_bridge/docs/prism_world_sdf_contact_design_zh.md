@@ -575,3 +575,192 @@ fail-closed 的五个维度：`max_pairs`、`max_contacts`（最坏点数，窄�
    与每 tick 点数仍在窄相位之前 fail-closed，安全性没有让步。
 5. **键复用 `sphere` 槽放 pair ordinal**：新增字段会改 `SdfContactKey` 的布局与所有既有键，且
    「一端必是世界体」的互斥性已经足够强；ordinal 走 `(body 对)` 查表，与描述符顺序解耦。
+
+## 17. 显式形状描述：球-球与胶囊
+
+### 17.1 问题
+
+§16 的配对路径只有两个特例：盒-盒与盒-球，`SdfPairShape` 里也只有 `Box` 与 `Sphere` 两个变体，
+`(Sphere, Sphere)` 直接在批构造期返回 `UnsupportedShapePair`。这带来两个结构问题：
+
+* 每加一个形状就要在批、端点解析、`resolve_pair` 三处加分支，第四个形状（胶囊）会让分派表变成
+  4×4 的手写 match；
+* 「形状描述」和「已放置的形状」混在一起：`SdfPairShape` 是作者描述（毫米、基），`SdfPairBox`
+  是放置后的对象（微米中心 + 基），但端点解析只认后两者，没有统一类型可传。
+
+本轮把输入收敛为一个显式形状描述，并补上球-球与胶囊三类接触（球、盒、胶囊），所有新形状走同一条
+`SdfContactKey` / 暖启动 / 摩擦 / 休眠 / 预算路径。写集：`sdf/contract_pair.rs`、`sdf/oriented_shape.rs`
+（未改内容，仅复核）、新增 `sdf/capsule_shape.rs` 与 `sdf/pair_shape.rs`、`sdf/contact_cache.rs`
+（零改动，见 §17.8）、`lib.rs`/`sdf.rs` 的 `pub use` 追加、`text/unit/sdf_contact_cache.rs`、本文与
+`docs/version/v0.1.0.md`、`docs/prism_world_system_implementation_zh.md` M7 一条。
+
+### 17.2 形状描述与分派
+
+| 类型 | 角色 |
+| --- | --- |
+| `SdfPairShape::{Sphere { radius_mm }, Box { half_extents_mm }, Capsule { half_segment_mm, radius_mm }}` | 作者侧描述；`validate()` 在批构造期拒绝零/越界尺寸 |
+| `SdfPairEndpoint::{Box(SdfPairBox), Sphere(SdfPairSphere), Capsule(SdfPairCapsule)}` | 已放置的端点（微米中心 + `SdfFixedBasis`），`shape()`/`center_um()` 反查 |
+| `endpoint_contacts(&a, &b) -> Result<SdfPairManifold, SdfPairContactError>` | 唯一分派表，9 行 match |
+| `SdfOrientedCapsule { half_segment_mm, radius_mm, basis }` | 与 `SdfOrientedBox` 平行的描述型（段沿局部 X，`SDF_CAPSULE_AXIS = 0`） |
+
+分派表每行都调用一个**已存在的公开内核**，没有第二份实现：
+
+| A \ B | Box | Sphere | Capsule |
+| --- | --- | --- | --- |
+| Box | `box_box_contacts`（§16，复用） | `box_sphere_contacts`（复用） | `box_capsule_contacts`（新） |
+| Sphere | `sphere_box_contacts`（复用，`reversed`） | `sphere_sphere_contacts`（新） | `sphere_capsule_contacts`（新） |
+| Capsule | `capsule_box_contacts`（新，`reversed`） | `capsule_sphere_contacts`（新） | `capsule_capsule_contacts`（新） |
+
+`resolve_endpoint` 现在同时处理三种形状（胶囊从 `SdfFixedBasis::from_quat` 读基，与盒共用
+`read_basis` 错误映射），`SdfPairContactBatch` 只多了一次 `SdfPairShape::Capsule` 的构造期校验。
+`UnsupportedShapePair` 变体与它的批内检查一并删除（破坏性变更，引擎未发布）。
+
+### 17.3 球-球：闭合形式与同心退化
+
+规范化键 `(center_um, radius_mm)`，`Greater` 时算 `ordered(b, a).reversed()`。深度与法线：
+
+```
+d      = c_b − c_a
+depth  = r_a + r_b − |d|
+n      = d / |d|            (|d| > 1 µm)
+n      = (1, 0, 0)          (|d| ≤ 1 µm，同心)
+```
+
+witness：`p_a = c_a + n·r_a`，`p_b = c_b − n·r_b`。同心时深度为 `r_a + r_b`，法线取 `+X`——这是一个
+明确写进文档的规则，而不是「除零得到 NaN 后被缓存拒绝」。同心的两种半径在测试里都验证了 `+X` 与
+逐位取反。
+
+### 17.4 胶囊几何与最近点对
+
+胶囊是「线段 + 半径」：世界段端点 `c ± h·u`，`u` 是基矩阵第 0 列（Q16.16 定点，`f64` 只在计算域），
+`radial` 是第 1 列。
+
+两个可复用的最近点原语：
+
+1. `closest_points_on_segments`（§16 已有，线段-线段，闭式 + 夹紧）——胶囊-胶囊直接用。
+2. `segment_box_closest`（新增，`capsule_shape.rs`）：线段到轴对齐盒的**精确**最小距离。把线段参数化
+   `p(t) = c + t·u`（`t ∈ [−h, h]`），到盒的平方距离是分段二次函数，分段点只可能是
+   （a）端点 `±h`、（b）与各 slab 的交点 `(±half_extent − c_axis)/u_axis`。在每段内「哪几个轴在
+   盒外」是固定的，于是曲率 `Σu_k²` 与梯度都是常数，极小点就是 `clamp(−gradient/curvature, lo, hi)`；
+   段内取较小者，全段再取最小。**无迭代、无容差参数**，因此结果天然确定，也与起点无关。
+   `segment_box_distance` 是同一公式的求值（`sqrt Σ max(|p_k| − h_k, 0)²`）。
+
+### 17.5 胶囊-球与胶囊-盒
+
+**胶囊-球**：把球心夹到线段上，`along = clamp((c_s − c_c)·u, −h, h)`，`q = c_c + along·u`，
+`depth = r_c + r_s − |c_s − q|`，`n = (c_s − q)/|c_s − q|`。侧壁与端帽是同一公式的两种夹紧结果
+（严格内点 / 端点），不需要分支。球心正好落在轴上时 `|c_s − q| = 0`，法线退化为胶囊的径向列
+（基第 1 列），深度 `r_c + r_s`，有限且可复现。
+
+**胶囊-盒**：把段变换到盒局部系（`basis.inverse_rotate`），先解 `segment_box_closest`：
+
+* 最小值 > 0（段整体在盒外）：在最近点处夹紧到盒得 `offset`，`depth = r − |offset|`，
+  法线是 `offset` 的单位化；按 `offset` 非零的轴数分 `CapsuleFace`(1)、`CapsuleEdge`(2)、
+  `CapsuleCorner`(3)。**两点升级**：只有当段两个端点的间隙都与最小值相差 ≤ `SDF_PAIR_TOLERANCE_UM`、
+  且端点方向与法线同向（点积 ≥ 0.9999）时才升级为 2 点——也就是「段整条贴在同一个面/棱上」。
+  这条判据基于「沿段平方距离是凸函数，两端都取到最小值则整段都取到」，因此在端帽顶角这种只在一端
+  接触的场景不会伪造第二点。
+* 最小值 = 0（段穿进盒）：六个面各算「把段推出该 slab 所需的行程」
+  `half_k − (c_k + h·|u_k|)`（正向）与 `half_k + (c_k − h·|u_k|)`（负向），取最大值即最浅推出方向；
+  深度 = 该行程 + 半径，接触点落在获胜面上，胶囊 witness 沿法线回退一个深度，类型 `CapsuleInterior`。
+
+### 17.6 胶囊-胶囊
+
+规范化键 `(center_um, half_segment_mm, radius_mm, basis.columns())`。段最近点对用
+`closest_points_on_segments`，`depth = r_a + r_b − |q_b − q_a|`，`n = (q_b − q_a)/|q_b − q_a|`。
+退化（两段相交或重合，`|q_b − q_a| ≤ 1 µm`）分两级：
+
+1. 轴不平行（`|u_a × u_b| > 1e-3`）：法线 = 归一化叉积，用中心差定向（`n·(c_b − c_a) < 0` 时取反），
+   这是两段相交时几何上唯一合理的方向；
+2. 轴平行：用第一个胶囊的径向列，同样按中心差定向。
+
+平行、垂直、相交三种情形都不需要额外特判：夹紧求解自然给出最近点；平行时最近点对不唯一，但只要
+距离与法线一致，任意一对都在声明误差界内等价。
+
+### 17.7 定点与误差界
+
+中心、半段长、半径都是整数微米（`SDF_PAIR_UM_PER_M = 1_000_000`），轴向基是 Q16.16
+（`SDF_ORIENTATION_ONE = 65_536`）。逐项误差：
+
+| 来源 | 上界 |
+| --- | --- |
+| 中心/半径量化（入口一次） | 0.5 µm / 轴 |
+| Q16.16 轴向步长 | 1.33e-5 rad；在 1 km 最大尺度上 ≈ 13.3 µm，米级场景 < 1 µm |
+| `f64` 计算与 witness 量化 | < 1 µm |
+
+单点穿透误差 ≤ 2 µm，远小于 `τ = 100 µm` 与缓存 `-1e-4` 的穿透门限。`f32` 只在 `ContactManifold`
+边界出现（与既有球路径一致）。胶囊的段长上限复用 `SDF_MAX_HALF_EXTENT_MM = 1_000_000`。
+
+### 17.8 键、生命周期与预算
+
+`contact_cache.rs` **一行未改**：`generate_pairs` 只依赖 `worst_case_contacts()` 与
+`batch.generate()`，形状无关。于是新形状自动获得：
+
+* `SdfContactKey { body_a, body_b, sphere: pair ordinal, feature: 点序 }`——同一个键空间，不与场接触
+  alias（§16.5 的互斥论证不变）；
+* 暖启动、库仑摩擦、岛级休眠、位置修正、`max_contacts_per_tick` 预检与常驻容量 fail-closed；
+* 缓存侧的 `stage_manifold` 仍是唯一的规范化点：法线长度必须 0.5..=2.0，穿透 `< -1e-4` 拒绝，
+  因此核壳给出的任何异常都会在写入世界之前暴露。
+
+错误类型独立、不扩既有枚举：`SdfCapsuleError { ZeroHalfSegment, ZeroRadius, HalfSegmentOutOfRange,
+RadiusOutOfRange, Basis }`，`From<SdfCapsuleError> for SdfShapeError`（零 → `ZeroHalfExtent{axis}`，
+越界 → `HalfExtentOutOfRange{axis}`），于是 `SdfPairContactError` 与 `SdfShapeError` 的签名都没动。
+
+### 17.9 验证证据（真实执行，2026-12-30）
+
+`cargo test -p prism_world_physics_bridge --offline`：9 个 suite 共 **112 项 + 1 doctest** 全绿
+（`sdf_contact_cache` 33 → **42** 项，新增 9 项），1 项既有 wall-clock 基准仍 `ignore`。
+`cargo fmt -p prism_world_physics_bridge -- --check` 干净。下面数字均来自测试真实断言
+（`dt = 1/60 s`，`stacking_solver(8)`，休眠关闭，单位 m）：
+
+| 场景 | 观测 |
+| --- | --- |
+| 球-球头碰（r 0.2 / 0.2，中心距 0.3） | 1 点、法线 `(1,0,0)`、穿透 **0.1**、witness `0.2` / `0.1`（1e-9 / 1e-4） |
+| 球-球斜碰（r 0.15 / 0.10，中心 `(0.12,0.16,0)`） | 1 点、法线 `(0.6,0.8,0)`、穿透 **0.05**、witness `(0.09,0.12,0)` / `(0.06,0.08,0)` |
+| 球-球同心（r 0.15 / 0.20，同中心） | 穿透 **0.35**、法线 `+X`（规范序）、换序后法线逐位取反、深度 `to_bits()` 相同、全字段有限 |
+| 球-球静止落球 240 tick（静态 r 0.5，动态 r 0.1 @ y = 0.599） | 每 tick ≥ 1 点、最大穿透 **1.0e-3 m**、中心高度恒定 **0.599**；首 tick `matched = 0`，次 tick `matched = 1`（暖启动复用） |
+| 胶囊-球侧壁（胶囊 half 0.2 / r 0.05，球 r 0.05 @ `(0,0.09,0)`） | 1 点、`CapsuleSphere`、法线 `(0,1,0)`、穿透 **0.01**、witness y `0.05` / `0.04` |
+| 胶囊-球端帽（球 @ `(0.24,0,0)`） | 1 点、最近点在段端点 `(0.2,0,0)`、法线 `(1,0,0)`、穿透 **0.06**、witness x `0.25` / `0.19` |
+| 胶囊-球球心在轴上（球 @ `(0.1,0,0)`） | 穿透 **0.1**、法线 = 胶囊径向列、有限非 NaN |
+| 胶囊-盒平行贴面（盒 half 0.1，胶囊 half 0.1 / r 0.02 @ y = 0.11） | **2 点**、`CapsuleFace`、法线 `(0,1,0)`、穿透各 **0.01**、盒 witness x `−0.1` / `+0.1`、y = 0.1 |
+| 胶囊-盒端帽顶角（盒 half 0.1，胶囊 half 0.001 / r 0.06 @ `(0.13,0.13,0.13)`） | 1 点、`CapsuleCorner`、偏移 `(0.029,0.03,0.03)`、段距 **0.0513876**、穿透 **0.0086124**、法线 = 归一化偏移（1e-9）、盒 witness `(0.1,0.1,0.1)`；换序法线逐位取反、深度 `to_bits()` 相同 |
+| 胶囊-胶囊平行（half 0.2 / r 0.05，B @ `(0.05,0.09,0)`） | 1 点、法线 `(0,1,0)`、穿透 **0.01**、witness y `0.05` / `0.04`；减掉两半径后段间最近距离 **0.09**（2e-4 内） |
+| 胶囊-胶囊垂直（B 沿 Z @ `(0,0.09,0)`） | 1 点、法线 `(0,1,0)`、穿透 **0.01**、最近点对 = 两段中点 |
+| 胶囊-胶囊相交（两段过同一点） | 段距 **0**、穿透 **0.1**、法线 = 轴叉积 `(0,−1,0)`（单位、有限） |
+| 统一分派 | 4 个端点 × 4 个端点共 16 组：`endpoint_contacts` 与直接内核逐字段相等；不同端点换序法线逐位取反、深度 `to_bits()` 相同 |
+| 确定性 | 胶囊贴面 120 tick 两遍，逐 tick 位姿/速度/法线/切向/滚动冲量 `to_bits()` 全等；120/120 tick 都有接触、最大穿透 **1.0e-3 m** |
+| 预算 fail-closed | 胶囊批次准入 `(1, 2, 2, 34)`；`max_pairs 1→0` → `PairLimitExceeded{1,0}`、`max_contacts 2→1` → `ContactLimitExceeded{2,1}`、`max_work 34→33` → `WorkLimitExceeded{34,33}`；每 tick 接触 `2→1` → `ContactBudgetExceeded{2,1}`，世界 fingerprint 不变且 tick 仍 open |
+
+`cargo clippy -p prism_world_physics_bridge --all-targets --no-deps --offline -- -D warnings`：
+本轮新增/改动文件 **0 条**；crate 既有 7 条未修——4×`std_instead_of_alloc`（`sphere_batch.rs:4`、
+`sphere_batch.rs:376`、`sdf.rs:506`、`lib.rs:44`）与 3×`collapsible_if`（`sdf.rs:487`、`lib.rs:334`、
+`lib.rs:449`）；测试目标另有 3 条既有告警（`sdf_contact_cache.rs:838` 未用方法、`:995` 的
+`contains()` 建议、`:1316` 未读字段），同样不在本轮改动范围内。
+
+### 17.10 未覆盖项与决策
+
+未覆盖：凸多面体一般化（仍只有盒/球/胶囊）、圆柱与圆锥、胶囊-盒的内部多点（穿入时只给 1 点）、
+胶囊的转动惯量/包围体注册（调用方仍自备 `MassProperties`）、ECS 自动注册、GPU physics。
+球-球的滚动接触有间接覆盖（静止落球 240 tick），但没有单独的「球在球上滚动」解析对照。
+
+决策点：
+
+1. **显式端点枚举而非 trait 对象**：9 行 `match` 编译期穷尽、零分配、可内联；trait 对象会让
+   `endpoint_contacts` 变成虚调用，也让「哪些组合有内核」不再被编译器检查。
+2. **新内核只放 `pair_shape.rs`，盒的内核不动**：盒-盒 SAT 与盒-球闭合形式被直接调用，没有复制
+   一份；胶囊-盒复用盒的基与半长，不重新实现盒的几何。
+3. **规范化用整数键**（`(center_um, radius_mm)`、`(center_um, half_segment, radius, columns)`）：
+   与 §16 的 `order_key` 一致，描述符重排后仍逐位一致。两个端点 key 完全相同时内核无法区分主客，
+   此时法线由缓存按 body 序重整（`stage_manifold` 的 `flip`），引擎语义不受影响；这条边界写进了
+   测试注释。
+4. **`segment_box_closest` 用分段二次精确极小而非迭代**：没有容差参数、没有初值依赖，因此确定性
+   是构造性的，也便于把误差界写成闭式（只剩量化与 `f64` 舍入）。
+5. **两点升级只在「整段贴同一特征」时发生**：判据是两端间隙与最小值之差 ≤ `τ` 且方向一致。放宽到
+   「两点都接触」会在端帽顶角处产生一个几何上并不存在的第二点，正是 §16 决策 1 里角点采样丢点的
+   反面教训。
+6. **退化法线三条规则写死**（同心 `+X`、轴上用径向列、相交用叉积并定向）：它们都是单位向量、
+   有限、可复现，且不依赖任何浮点比较的容差选择；比「拒绝接触」更能保持堆叠稳定。
+7. **胶囊段沿局部 X、用 Q16.16 基**：与 `SdfOrientedBox` 的单位和旋转约定一致，调用方不需要学第二套
+   约定；`SDF_CAPSULE_AXIS = 0` 把这件事显式化。
+8. **删除 `UnsupportedShapePair`**：现在 9 种组合都有内核，保留它会留下一条永远不会命中的错误分支；
+   引擎未发布，允许破坏性变更。
