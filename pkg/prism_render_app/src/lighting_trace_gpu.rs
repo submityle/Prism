@@ -2904,9 +2904,17 @@ impl LightingTraceGpu {
         if self.evaluator_link_source.as_ref() == requested.as_ref() {
             return;
         }
-        let source = light_tree_upload::with_light_tree(
-            native_registered_evaluator_shader_source(&normalized_link, self.bindless),
-        );
+        // The tree is only bound when the adapter can pay for its extra
+        // storage buffer, so the linked pipeline must be compiled from the
+        // same variant as the layout it binds to. Injecting the hooks
+        // unconditionally declares `@group(2) @binding(1)` against a layout
+        // that does not have it, and pipeline creation fails.
+        let linked_source = native_registered_evaluator_shader_source(&normalized_link, self.bindless);
+        let source = if self.evaluator_light_tree_admitted {
+            light_tree_upload::with_light_tree(linked_source)
+        } else {
+            linked_source
+        };
         let shader = self
             .device
             .create_shader_module(&rhi::ShaderModuleDescriptor {
