@@ -491,7 +491,13 @@ impl MmapRangeSource {
     }
 
     /// Borrows the complete immutable mapping without copying it.
-    pub(crate) fn mapped_bytes(&self) -> &[u8] {
+    ///
+    /// The returned slice is the whole mapping, so its address is the base of
+    /// every borrowed cell payload served from this source. Callers use it to
+    /// prove a payload was handed out as a sub-slice of the mapping instead of
+    /// a copy: `payload.as_ptr() - source.mapped_bytes().as_ptr()` is exactly
+    /// the entry's byte offset.
+    pub fn mapped_bytes(&self) -> &[u8] {
         &self.map
     }
 }

@@ -1358,10 +1358,15 @@ fn a_mapped_cell_payload_is_borrowed_from_the_mapping() -> Result<(), TestError>
             return Err(TestError::Read);
         };
         assert!(retained.is_mapped());
-        let crate::CellPayload::Mapped { range, .. } = retained else {
+        let crate::CellPayload::Mapped { source, range } = retained else {
             return Err(TestError::Read);
         };
         let window = range.clone();
+        // The mapping is the anchor every window is measured against, and it
+        // has to cover the whole window for the borrow to be a sub-slice.
+        let mapping = source.mapped_bytes();
+        assert!(mapping.len() >= window.end, "window outside the mapping");
+        assert!(!window.is_empty());
         let whole_len = retained.len();
         // A raw entry is one uncompressed window, so the retained payload covers
         // the complete cell stream.
@@ -1372,6 +1377,10 @@ fn a_mapped_cell_payload_is_borrowed_from_the_mapping() -> Result<(), TestError>
         // exactly at the window, and the window inside the mapping is the whole
         // cell stream.
         let pointer = payload.as_bytes().as_ptr() as usize;
+        // A reassembled copy would land anywhere on the heap; a borrow lands
+        // exactly at the mapping base plus the entry's window start.
+        assert_eq!(pointer, mapping.as_ptr() as usize + window.start);
+        assert!(pointer + payload.len() <= mapping.as_ptr() as usize + mapping.len());
         let mut expected = crate::ManifestHeader::from_manifest(manifest).encode();
         expected.extend_from_slice(expected_body);
         assert_eq!(payload.as_bytes(), expected.as_slice());
