@@ -318,8 +318,20 @@ CPU 树用 `[f32; 3]` 存包围盒与中心。WGSL 把聚合体对齐到 16 字�
 - draw 序列：确定性、落在 `[0, 1)`、4096 次 draw 的 8 个分箱偏离期望值均小于 25%。
 - 数字：`cargo test -p prism_render_architecture --lib -- light_tree` = **29 / 0**；`--lib` 全量 **11946 / 0**（42.65s）。
 
-### 13.4 仍然缺的那一半
+### 13.4 D2 证据与一条必须记住的数值事实
+
+`2a76a1429f` 把遍历放到真机（Apple M2 / Metal）上跑，与 Rust 镜像逐项对拍，四组配置共 1213 个候选（48 灯 / cap=1 候选溢出 / budget=2 访问溢出 / 3072 灯 191 节点 + 3072 leaf = 107472 B）：
+
+- **结构逐位相等**：`count`、`visited`、`candidate_overflow`、`visit_overflow`、每个候选的 `light` 索引与顺序，1213/1213 全部 bit-for-bit 一致。这是遍历契约，必须严格。
+- **权重不逐位**：`importance` 相差 0~19 ULP（相对最大 1.25e-6），测试用 1e-5 相对预算（8× 余量）而不是等值断言。
+
+根因已用探针坐实，两条都要记住：
+
+1. **Metal 后端默认 fast math**。`wgpu-hal` 30.0.1 对每条 pipeline 都用裸 `MTLCompileOptions::new()`（`wgpu-hal-30.0.1/src/metal/device.rs:272`），Apple 默认 `fastMathEnabled=YES`，`/` 与 `sqrt` 被编成 `div.approx` / `sqrt.approx`。**同样的输入、同样的 shader 文本，单次 `power / falloff` 就可能差 1 ULP**。因此任何「GPU 与 CPU 逐位相等」的期待，在没有关闭 fast math 之前都不成立——这条对后续所有 D2 对拍都适用，写断言时要么给 ULP 预算，要么只要求结构相等。
+2. **镜像必须与 shader 同序**。初版镜像用 `center_dot / distance`，shader 用 `dot(normal, delta / distance)`：实数域等价，f32 不等价，三项相消时误差被放大到 19 ULP。镜像已改成逐分量先除再点积（与 shader 同序），偏差回落到 1~2 ULP 量级。这条的教训是：**"数学等价"不是"数值等价"，镜像要照抄运算序列，不是照抄公式**。
+
+### 13.5 仍然缺的那一半
 
 - **没有接进 GI**：`lighting_trace_gpu` 的 bind group 0 已经是 8~9 个 storage buffer（`rays`/`hits`/`triangles`/`attributes`/`outgoing`/`surfaces`/`candidates`/`evaluations`/`nodes`），`max_storage_buffers_per_shader_stage` 的可移植下限是 8。twin 要进 GI 必须先决定是复用 `attributes` 的打包槽，还是走能力门控（像 `composite_bindless_admissible` 那样按适配器 limit 决定）。
-- **没有 GPU 对拍**：目前只有 CPU 侧镜像；真正的 D2（同一棵树、同一 draw 序列，GPU 选出的候选集与权重与 CPU 逐位一致）要等上一条落地。
+- **D2 只覆盖候选收集**：同一棵树、同一查询点的候选集与权重已对拍（§13.4），但「采样 + 重采样后最终选中的光源」还没有对拍。
 - **没有和 forward+ 合并**：tile 剔除解决「每像素遍历多少光源」，light tree 解决「数千光源里选哪些」，两者今天互不知情；合并点是「tile 剔除后的超预算 tile 用 tree 采样」，不是简单叠加。

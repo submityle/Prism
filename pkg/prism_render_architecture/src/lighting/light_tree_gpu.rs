@@ -491,7 +491,18 @@ pub fn gpu_light_importance(
     }
     let distance = distance_sq.sqrt();
     let facing = if distance > 0.0 {
-        let cosine = center_dot / distance;
+        // Divide each component first, then dot, exactly like the shader's
+        // `dot(normal, delta / distance)`. Folding this into `center_dot /
+        // distance` is equal in real arithmetic but not in f32 (up to ~19 ULP
+        // apart when the three terms cancel), and the GPU/CPU parity test is
+        // only meaningful if both sides evaluate the same sequence.
+        let direction = [
+            delta[0] / distance,
+            delta[1] / distance,
+            delta[2] / distance,
+        ];
+        let cosine =
+            normal[0] * direction[0] + normal[1] * direction[1] + normal[2] * direction[2];
         cosine.max(1.0e-3)
     } else {
         1.0
