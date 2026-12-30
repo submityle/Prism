@@ -43,6 +43,15 @@ use crate::hlod_provider::{
     HlodProviderError, HlodProxyProvider, HlodResidencyError,
 };
 
+/// Whether a host frame drains the loads a driver already admitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmittedPass {
+    /// Only untouched pending entries are loaded, the hand-driven contract.
+    Skip,
+    /// Admitted in-flight entries are loaded too, the composed contract.
+    Drain,
+}
+
 /// Retry policy of the tick host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HlodHostConfig {
@@ -246,13 +255,56 @@ impl<P: HlodProxyProvider> HlodTickHost<P> {
         tick: u64,
         clusters: &[HlodStreamingCluster],
     ) -> Result<HlodHostFrame, HlodResidencyError> {
+        self.run_frame(section, tick, clusters, AdmittedPass::Skip)
+    }
+
+    /// Applies one host frame to a section whose loads were *admitted by a
+    /// [`prism_world::StreamingTickDriver`]*.
+    ///
+    /// The driver's phase ② hands every cluster load it admitted to the
+    /// section's queue already marked [`HlodLoadState::InFlight`], because the
+    /// hand-off is the cluster twin of `io.submit`: the driver owns the
+    /// admission decision, the host owns the read. [`Self::frame`] deliberately
+    /// skips those entries — for a hand-driven section they belong to another
+    /// loader — so a composed session needs this pass to turn an admitted
+    /// level into a resident one.
+    ///
+    /// Adoption and release are identical to [`Self::frame`]: the levels the
+    /// section publishes as displayed are installed in the no-gap ledger.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HlodResidencyError`] only if the ledger would have to display
+    /// a level without a resident handle; every other failure is reported inside
+    /// [`HlodHostFrame`].
+    pub fn frame_admitted(
+        &mut self,
+        section: &mut HlodTickSection,
+        tick: u64,
+        clusters: &[HlodStreamingCluster],
+    ) -> Result<HlodHostFrame, HlodResidencyError> {
+        self.run_frame(section, tick, clusters, AdmittedPass::Drain)
+    }
+
+    /// The shared body of [`Self::frame`] and [`Self::frame_admitted`].
+    fn run_frame(
+        &mut self,
+        section: &mut HlodTickSection,
+        tick: u64,
+        clusters: &[HlodStreamingCluster],
+        admitted: AdmittedPass,
+    ) -> Result<HlodHostFrame, HlodResidencyError> {
         let mut loads: Vec<HlodHostLoad> = Vec::new();
         let mut failures: Vec<HlodHostFailure> = Vec::new();
         let mut skipped: Vec<HlodAssetKey> = Vec::new();
         let mut stopped_by_budget = false;
 
         for entry in section.queue() {
-            if entry.state != HlodLoadState::Pending {
+            let wanted = match entry.state {
+                HlodLoadState::Pending => true,
+                HlodLoadState::InFlight => admitted == AdmittedPass::Drain,
+            };
+            if !wanted {
                 continue;
             }
             let key = HlodAssetKey::new(entry.cluster_id, entry.level);

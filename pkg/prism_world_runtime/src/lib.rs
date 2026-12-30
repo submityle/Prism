@@ -173,6 +173,8 @@ mod scheduled_io;
 pub use hlod_tick_host::{
     HlodHostConfig, HlodHostError, HlodHostFailure, HlodHostFrame, HlodHostLoad, HlodTickHost,
 };
+#[cfg(all(feature = "streaming_tick", feature = "scene_templates"))]
+mod session;
 #[cfg(feature = "streaming_tick")]
 mod streaming_io_adapter;
 #[cfg(feature = "tasks")]
@@ -217,6 +219,18 @@ mod scene_template_borrow_tests;
 mod scene_template_mmap_borrow_tests;
 #[cfg(all(test, feature = "std"))]
 mod scheduled_io_tests;
+#[cfg(all(test, feature = "streaming_tick", feature = "scene_templates"))]
+#[path = "../text/unit/session_budgets.rs"]
+mod session_budgets_tests;
+#[cfg(all(test, feature = "streaming_tick", feature = "scene_templates"))]
+#[path = "../text/unit/session_errors.rs"]
+mod session_errors_tests;
+#[cfg(all(test, feature = "streaming_tick", feature = "scene_templates"))]
+#[path = "../text/unit/session_fixture.rs"]
+mod session_fixture;
+#[cfg(all(test, feature = "streaming_tick", feature = "scene_templates"))]
+#[path = "../text/unit/session_lifecycle.rs"]
+mod session_lifecycle_tests;
 #[cfg(all(test, feature = "streaming_tick"))]
 #[path = "../text/unit/streaming_io_adapter.rs"]
 mod streaming_io_adapter_tests;
@@ -259,6 +273,14 @@ pub use reactor_cell_io::ReactorCellIo;
 pub use residency_proxy_host::{ResidencyProxySceneHost, ResidencyProxySceneHostError};
 #[cfg(feature = "std")]
 pub use scheduled_io::ScheduledCellIo;
+#[cfg(all(feature = "streaming_tick", feature = "scene_templates"))]
+pub use session::{
+    SessionBudgetDemand, SessionBudgetDenial, SessionBudgetKind, SessionBudgets, SessionCellIo,
+    SessionCloseReport, SessionConfig, SessionDeferrals, SessionDisposition, SessionError,
+    SessionFrameReport, SessionHlodFault, SessionHostFault, SessionHostFrontier, SessionLeak,
+    SessionMount, SessionOpenReport, SessionSubsystem, SessionTemplateCause, SessionTemplateFacts,
+    SessionTemplateFault, SessionTemplates, WorldSession, DEFAULT_SESSION_TEMPLATE_PAYLOAD_BYTES,
+};
 #[cfg(all(feature = "asset_container", feature = "streaming_tick"))]
 pub use streaming_io_adapter::{AssetContainerStreamingError, AssetContainerStreamingIo};
 #[cfg(feature = "streaming_tick")]
