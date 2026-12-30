@@ -56,6 +56,10 @@ mod stream_adapter;
 mod surface;
 #[cfg(test)]
 mod surface_tests;
+mod terrain_representation_transition;
+#[cfg(test)]
+#[path = "../text/unit/terrain_representation_transition_tests.rs"]
+mod terrain_representation_transition_tests;
 mod tile;
 mod volume_bake;
 mod voxel;
@@ -159,6 +163,11 @@ pub use scatter_placement::{
 };
 pub use stream_adapter::{TerrainStreamAdapter, TerrainStreamConfig, TerrainStreamError};
 pub use surface::{SdfSurfaceMesh, SurfaceCost, SurfaceError, SurfaceGeometry, SurfaceLimits};
+pub use terrain_representation_transition::{
+    predict_transition, switch_representation, RegionRepresentation, RegionSurface,
+    RepresentationSwitchReceipt, RepresentationSwitchState, RepresentationTransitionError,
+    TransitionBandPolicy, TransitionBuffers, TransitionForecast, TransitionStitch,
+};
 pub use tile::{TileEdge, TileError, TileKey, TileQuadrant, MAX_TILE_LEVEL};
 pub use volume_bake::{
     quantize_sdf_mm, SdfField, SdfGrid, SdfGridChange, VolumeBakeCost, VolumeBakeError,
