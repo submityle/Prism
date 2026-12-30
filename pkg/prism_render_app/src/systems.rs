@@ -95,6 +95,9 @@ pub(crate) struct FrameExecutionResources<'w> {
     /// Opt-in for screen-cell GI receivers; absent on every frame that did not
     /// ask for the cell route.
     gi_cells: Option<Res<'w, crate::lighting_gpu::GiCellOptIn>>,
+    /// Opt-in for the à-trous GI denoise; layered on top of the cell route, so a
+    /// world that asks for denoise without cells still records no chain.
+    gi_denoise: Option<Res<'w, crate::lighting_gpu::GiDenoiseOptIn>>,
 }
 
 fn composite_material_buffers(
@@ -483,6 +486,12 @@ pub(crate) fn execute_frame<I>(
     // the material table and records no cell pass, i.e. the path this system had
     // before the cell route existed.
     let gi_cells_enabled = execution.gi_cells.is_some_and(|admission| admission.0);
+    // Denoise filters *cell* radiance, so it only means something when the cell
+    // route is on: the switch is read unconditionally and then folded, which
+    // keeps "denoise without cells" from being a silent no-op with a stale
+    // reading in the composite.
+    let gi_denoise_enabled =
+        gi_cells_enabled && execution.gi_denoise.is_some_and(|admission| admission.0);
     native_frame.begin(record.frame_index);
     native_frame.observe_completion(runtime.runtime().completed_value());
     let material_admission = composite_material_buffers_with_vt(
@@ -707,6 +716,7 @@ pub(crate) fn execute_frame<I>(
             &plan.plan,
             &inputs,
             Some(cells),
+            gi_denoise_enabled,
             record.frame_index,
             runtime,
         ),

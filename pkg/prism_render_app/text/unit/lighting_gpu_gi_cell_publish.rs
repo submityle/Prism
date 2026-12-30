@@ -533,7 +533,7 @@ fn the_cell_frame_publishes_its_cells_and_the_material_frame_is_bit_identical() 
     };
     fixture
         .lighting
-        .prepare_with_gi_cells(&plan(), &cell_inputs, Some(&cells), 2, &fixture.runtime)
+        .prepare_with_gi_cells(&plan(), &cell_inputs, Some(&cells), false, 2, &fixture.runtime)
         .expect("the cell frame prepares");
     assert_eq!(
         fixture.gi_word(),
@@ -661,7 +661,7 @@ fn the_cell_pass_is_recorded_only_for_a_cell_frame() {
     };
     fixture
         .lighting
-        .prepare_with_gi_cells(&plan(), &cell_inputs, Some(&cells), 2, &fixture.runtime)
+        .prepare_with_gi_cells(&plan(), &cell_inputs, Some(&cells), false, 2, &fixture.runtime)
         .expect("the cell frame prepares");
     let dispatch = fixture
         .lighting
@@ -717,7 +717,7 @@ fn a_cell_keeps_its_history_until_its_world_point_moves() {
         };
         fixture
             .lighting
-            .prepare_with_gi_cells(&plan(), &inputs, Some(&cells), frame, &fixture.runtime)
+            .prepare_with_gi_cells(&plan(), &inputs, Some(&cells), false, frame, &fixture.runtime)
             .expect("the cell frame prepares");
         // Production order: the lanes are reconciled against the bundle the
         // frame just published, so a bundle swap cannot leave a lane bound to
@@ -757,7 +757,7 @@ fn a_cell_keeps_its_history_until_its_world_point_moves() {
     };
     fixture
         .lighting
-        .prepare_with_gi_cells(&plan(), &inputs, Some(&moved), 4, &fixture.runtime)
+        .prepare_with_gi_cells(&plan(), &inputs, Some(&moved), false, 4, &fixture.runtime)
         .expect("the moved cell frame prepares");
     fixture.lighting.prepare_view_lanes(&[view], &fixture.runtime);
     let output = fixture

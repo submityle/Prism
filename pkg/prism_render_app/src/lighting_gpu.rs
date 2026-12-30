@@ -9076,6 +9076,21 @@ pub(crate) struct LightingGpuPass {
     /// did not run has no fresh radiance to accumulate, and blending the zeroed
     /// output into history would fade the image instead of reusing it.
     pub gi_temporal: Option<GiTemporalPass>,
+    /// This view's three à-trous denoise dispatches, in level order.
+    ///
+    /// `None` unless the frame admitted denoise *and* the view owns a lane: the
+    /// chain writes a scratch table that only exists per lane, so a partially
+    /// resolved chain would leave an unpublished intermediate in the composite.
+    /// A caller that composites [`Self::gi_denoise_output`] must have recorded
+    /// all three levels first.
+    pub gi_denoise: Option<[GiDenoisePass; GI_DENOISE_LEVELS]>,
+    /// The scratch table the denoise chain leaves its result in.
+    ///
+    /// `Some` exactly when [`Self::gi_denoise`] is: the composite binds this
+    /// instead of [`Self::gi_output`] for a denoised view, and binds the traced
+    /// table otherwise. Publishing it here keeps the frame graph from having to
+    /// know the lane's identity.
+    pub gi_denoise_output: Option<BufferId>,
     /// Target-specific group-1 binding. It is populated only by the
     /// canonical material-aware target pass.
     pub composite_target_bind_group: Option<BindGroupId>,
@@ -10359,6 +10374,14 @@ struct PreparedLightingFrame {
     /// `prism-lighting-gi-cell-build` dispatch; `None` is the material frame and
     /// records no such pass.
     gi_cells: Option<GiCellGrid>,
+    /// Whether this frame admitted the optional à-trous denoise.
+    ///
+    /// Denoise is layered on top of the cell grid and only meaningful with one:
+    /// the pass filters *cell* radiance, so a material frame that turns the
+    /// switch on still records nothing. The target pass reads this to decide
+    /// whether to resolve the three level dispatches for a view; frame recording
+    /// then either runs all three or none, never a partial chain.
+    gi_denoise: bool,
 }
 
 #[derive(Default)]
@@ -10835,7 +10858,7 @@ where
     where
         I::Queue: FrameSync,
     {
-        self.prepare_with_gi_cells(plan, inputs, None, frame_index, runtime)
+        self.prepare_with_gi_cells(plan, inputs, None, false, frame_index, runtime)
     }
 
     /// Uploads a frame whose GI receivers are screen cells.
@@ -10850,6 +10873,7 @@ where
         plan: &LightingPlan,
         inputs: &ExtractedLightingInputs,
         cells: Option<&GiCellSurfaces>,
+        denoise: bool,
         frame_index: u64,
         runtime: &RenderRuntime<I>,
     ) -> Result<(), LightingGpuPrepareError>
@@ -11019,6 +11043,7 @@ where
             punctual_count: punctual_count as u32,
             area_count: area_count as u32,
             gi_cells: cells.map(|cells| cells.grid),
+            gi_denoise: denoise && cells.is_some(),
         };
         Ok(())
     }
@@ -11234,6 +11259,8 @@ where
             reflection: bundle.reflection.bindings,
             reflection_fallback: None,
             gi_temporal: None,
+            gi_denoise: None,
+            gi_denoise_output: None,
             composite_target_bind_group: None,
             response_output: BufferId::from_parts(0, 0),
             response_output_size_bytes: 0,
@@ -11835,6 +11862,24 @@ where
         pass.shadow_texture = shadow.texture;
         pass.shadow_resolution = shadow.resolution;
         pass.shadow_layer_views = shadow.layer_views;
+
+        // The à-trous chain is resolved last: it needs the view's lane and the
+        // grid the frame published, and a frame that admitted either of them
+        // only partially must record no chain at all.
+        let (denoise_enabled, admitted_grid) = {
+            let prepared = self
+                .prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (prepared.gi_denoise, prepared.gi_cells)
+        };
+        if denoise_enabled
+            && let (Some(view), Some(grid)) = (view, admitted_grid)
+        {
+            pass.gi_denoise = self.denoise_passes_for_view(view, grid, runtime);
+            let chain = pass.gi_denoise;
+            pass.gi_denoise_output = chain.and_then(|_| self.denoise_output(view));
+        }
         Some(pass)
     }
 
@@ -12378,6 +12423,20 @@ where
             .map(|denoise| denoise.scratch)
     }
 
+    /// Whether the frame that just prepared admitted the denoise chain.
+    ///
+    /// This is the fold the frame recording relies on: `with_gi_denoise()` alone
+    /// is not enough, because the filter reads *cell* radiance and a material
+    /// frame publishes no cells. Reported for tests so the rule can be asserted
+    /// without a full frame graph.
+    #[cfg(test)]
+    pub(crate) fn gi_denoise_admitted(&self) -> bool {
+        self.prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .gi_denoise
+    }
+
     /// Prepares this view's three à-trous dispatches, in level order.
     ///
     /// Returns `None` when the frame has nothing to filter (a grid with no cells)
@@ -12525,6 +12584,7 @@ impl GiTemporalPass {
 }
 
 /// One à-trous level of the GI spatial filter, for one view.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct GiDenoisePass {
     /// Pipeline shared by every lane and level.
     pub pipeline: prism_render_driver::ComputePipelineId,

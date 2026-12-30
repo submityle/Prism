@@ -627,3 +627,129 @@ fn physical_gpu_gi_denoise_off_path_is_bit_identical() {
     assert_eq!(GI_DENOISE_PARAM_BYTES, 32, "two vec4 records");
     assert_eq!(OUTPUT_BYTES, u64::from(MAX_GI_SURFACES as u32) * 16);
 }
+
+// The frame grid is what binds the chain to a view: `frame.rs` records the three
+// levels it gets here and then composites `denoise_output`, so the two accessors
+// have to agree on the lane, the level count and where the result lands. That
+// contract is what this case pins, on hardware, without building a frame graph.
+#[test]
+fn the_chain_resolves_per_view_and_its_result_lands_in_the_scratch() {
+    let Some(runtime) = headless() else {
+        return;
+    };
+    let mut runtime = runtime;
+    let lighting = LightingGpuState::new(&mut runtime).unwrap();
+    let grid = grid(16, 16);
+    let view = GiViewKey::new(camera(1), 5);
+    lighting.prepare_view_lanes(&[view], &runtime);
+    let output = lighting
+        .gi_view_output(view)
+        .expect("the view owns a radiance lane");
+
+    // A flat receiver plane so every gate opens: this case is about the chain's
+    // plumbing, not about the kernel (the D2 case above measures that).
+    let mut records = Vec::new();
+    for y in 0..grid.cells_y {
+        for x in 0..grid.cells_x {
+            let cell = y * grid.cells_x + x;
+            let position = [f32::from(x as u16) * 0.05, f32::from(y as u16) * 0.05, 4.0];
+            records.extend_from_slice(&surface_record(position, [0.0, 0.0, 1.0], cell + 1));
+        }
+    }
+    publish(&lighting, &records, &runtime);
+
+    let passes = lighting
+        .denoise_passes_for_view(view, grid, &runtime)
+        .expect("a view with a lane resolves the chain");
+    assert_eq!(
+        passes.len(),
+        GI_DENOISE_LEVELS,
+        "three à-trous levels, all or nothing"
+    );
+    assert!(
+        passes.iter().all(|pass| pass.pipeline == passes[0].pipeline),
+        "one pipeline serves every level; only the binding changes"
+    );
+    let workgroups = grid.cell_count.div_ceil(GI_DENOISE_WORKGROUP_X);
+    assert!(
+        passes.iter().all(|pass| pass.workgroups == workgroups),
+        "one invocation per cell at every level"
+    );
+    // Level 0 reads the traced table and level 1 reads the scratch, so the two
+    // must not share a binding; checking the endpoints is enough to catch a chain
+    // that collapsed to one group.
+    assert_ne!(
+        passes[0].bind_group, passes[1].bind_group,
+        "even levels read the traced table and odd levels read the scratch"
+    );
+
+    // Re-resolving in the same frame must reuse the lane rather than allocate a
+    // second scratch: `frame.rs` resolves once per output graph, and a second
+    // table would be a leak the retire path never sees.
+    let again = lighting
+        .denoise_passes_for_view(view, grid, &runtime)
+        .expect("the second resolution reuses the lane");
+    assert!(again
+        .iter()
+        .zip(passes.iter())
+        .all(|(left, right)| left.bind_group == right.bind_group));
+
+    // A view without a lane cannot resolve a chain, and a grid with no cells
+    // cannot either: both are the cases `frame.rs` must skip, not half-record.
+    assert!(
+        lighting
+            .denoise_passes_for_view(GiViewKey::new(camera(9), 0), grid, &runtime)
+            .is_none(),
+        "a view with no lane resolves nothing"
+    );
+    assert!(
+        lighting
+            .denoise_passes_for_view(view, GiCellGrid::for_extent(0, 0), &runtime)
+            .is_none(),
+        "an empty grid resolves nothing"
+    );
+
+    // Noise that no tap pair cancels, so the filter has something to remove.
+    let noised = radiance_table(
+        |x, y| {
+            let mut state = (y * grid.cells_x + x).wrapping_mul(2_654_435_761) | 1;
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let value = if state & 1 == 0 { 1.5 } else { 0.5 };
+            [value, value, value]
+        },
+        grid,
+    );
+    runtime.queue().write_buffer(output, 0, &noised);
+    let before = runtime
+        .queue()
+        .read_buffer(output, u64::from(grid.cell_count) * 16)
+        .expect("the traced table is readable");
+
+    let scratch = dispatch_denoise(&lighting, view, grid, &runtime)
+        .expect("the chain dispatches and reports its scratch");
+    assert_eq!(
+        Some(scratch),
+        lighting.denoise_output(view),
+        "the accessor the composite uses must be the table the chain wrote"
+    );
+    let after = runtime
+        .queue()
+        .read_buffer(scratch, u64::from(grid.cell_count) * 16)
+        .expect("the scratch table is readable");
+
+    let (before_mean, before_variance) = moments(&before, grid, 0, 0, grid.cells_x);
+    let (after_mean, after_variance) = moments(&after, grid, 0, 0, grid.cells_x);
+    eprintln!(
+        "GI denoise chain: variance {before_variance:.6} -> {after_variance:.6}, mean {before_mean:.6} -> {after_mean:.6}"
+    );
+    assert!(
+        after_variance * 3.0 < before_variance,
+        "the chain that `frame.rs` records has to remove noise: {before_variance} -> {after_variance}"
+    );
+    assert!(
+        (after_mean - before_mean).abs() <= 0.02 * before_mean,
+        "filtering must not move the mean: {before_mean} -> {after_mean}"
+    );
+}

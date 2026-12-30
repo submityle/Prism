@@ -2379,7 +2379,51 @@ fn append_target_graph(
         );
     }
 
-    buffers.publish(lighting.gi_output, gi_output);
+    // Optional à-trous denoise: three levels, all or nothing.
+    //
+    // The chain ping-pongs between the traced table and the lane's scratch, so
+    // with three levels the result lands back in the scratch table; the publish
+    // below is what tells the composite which of the two holds this frame's
+    // reading. Gated on `run_gi` for the same reason the blend is: a frame that
+    // did not trace leaves the traced table zeroed, and filtering zeros would
+    // publish a black table that looks like a legitimate reading.
+    let mut published = gi_output;
+    if lighting.run_gi
+        && let (Some(levels), Some(scratch)) = (lighting.gi_denoise, lighting.gi_denoise_output)
+    {
+        // The publish below assumes the chain ends on the scratch table: level
+        // parity alternates the destination, so an even level count would leave
+        // the result in `gi_output` while we hand the composite the scratch.
+        const _: () = assert!(crate::lighting_gpu::GI_DENOISE_LEVELS % 2 == 1);
+        let denoise_scratch = buffers.import(
+            graph,
+            "prism-lighting-gi-denoise-scratch",
+            BufferDesc::new(crate::lighting_gpu::OUTPUT_BYTES, BufferUsages::STORAGE),
+            scratch,
+        );
+        let tables = [gi_output, denoise_scratch];
+        for (level, dispatch) in levels.iter().copied().enumerate() {
+            let source = tables[level % 2];
+            let destination = tables[(level + 1) % 2];
+            graph.add_compute_pass(
+                "prism-lighting-gi-denoise",
+                PassFlags::SIDE_EFFECT,
+                |builder| {
+                    let _previous = builder.read_storage_buffer(source);
+                    let _written = builder.write_storage_buffer(destination);
+                    move |context| {
+                        context
+                            .set_compute_pipeline(dispatch.pipeline)
+                            .set_compute_bind_group(0, dispatch.bind_group, Vec::new())
+                            .dispatch(dispatch.workgroups, 1, 1);
+                    }
+                },
+            );
+        }
+        published = denoise_scratch;
+    }
+
+    buffers.publish(lighting.gi_output, published);
 
     // Shadow casters, recorded immediately before the composite that samples
     // them.
