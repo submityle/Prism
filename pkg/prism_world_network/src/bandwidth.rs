@@ -1217,7 +1217,7 @@ fn select(
 }
 
 /// Returns a copy of `state` with every retracted subject removed.
-fn retract_scene(
+pub(crate) fn retract_scene(
     state: &SceneTreeState,
     retractions: &BTreeSet<AoiRetraction>,
 ) -> Result<SceneTreeState, ReplicationError> {
@@ -1248,7 +1248,7 @@ fn retract_scene(
 }
 
 /// Returns a copy of `state` with every retracted tree removed.
-fn retract_residency(
+pub(crate) fn retract_residency(
     state: &ResidencyState,
     retractions: &BTreeSet<AoiRetraction>,
 ) -> Result<ResidencyState, ReplicationError> {

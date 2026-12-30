@@ -23,6 +23,8 @@ mod residency_delta;
 mod scene_tree_delta;
 mod server_mesh;
 mod session;
+mod session_driver;
+mod transport_sim;
 #[cfg(feature = "std")]
 mod udp_transport;
 mod wire;
@@ -85,6 +87,15 @@ pub use session::{
     FlushError, FlushReport, MemoryTransport, MemoryTransportError, ReceiveError, ReceiveOutcome,
     Session, SessionConfig, SessionConfigError, SessionError, SessionId, SessionState, Transport,
     TransportPacket, WorldMessage,
+};
+pub use session_driver::{
+    ChunkOutcome, ClientReplica, DriverBudget, DriverBudgetKind, DriverError, ReceiveReport,
+    RetractionBatch, SessionDriver, TickOutcome, TickReport, VersionTransition,
+    FRAME_TAG_RESIDENCY, FRAME_TAG_RETRACTION, FRAME_TAG_SCENE_TREE, STALL_TICKS,
+};
+pub use transport_sim::{
+    DeliveryOutcome, DeterministicRng, ImpairmentProfile, PacketSimulator, SimCounters, SimPacket,
+    TransportSimError, BASIS_POINTS,
 };
 #[cfg(feature = "std")]
 pub use udp_transport::{UdpByteTransport, UdpByteTransportConfig, UdpByteTransportError};
