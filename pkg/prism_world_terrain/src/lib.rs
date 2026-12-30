@@ -69,6 +69,10 @@ mod surface_query_tests;
 #[cfg(test)]
 mod surface_tests;
 mod terrain_collision;
+mod terrain_collision_lod;
+#[cfg(test)]
+#[path = "../text/unit/terrain_collision_lod_tests.rs"]
+mod terrain_collision_lod_tests;
 #[cfg(test)]
 #[path = "../text/unit/terrain_collision_tests.rs"]
 mod terrain_collision_tests;
@@ -204,6 +208,13 @@ pub use terrain_collision::{
     CollisionHeightSample, CollisionHeightSource, CollisionHeightfieldPatch, CollisionRange,
     CollisionRayHit, CollisionSeam, CollisionSeamKind, CollisionSeamReceipt, TerrainCollision,
     TerrainCollisionError, TERRAIN_COLLISION_VERSION,
+};
+pub use terrain_collision_lod::{
+    build_collision_lod, CollisionLodBand, CollisionLodClosestPoint, CollisionLodError,
+    CollisionLodLimits, CollisionLodReceipt, CollisionLodRepresentation, CollisionLodState,
+    CollisionLodStats, CollisionMorphMode, MorphSample, MorphWeight,
+    COLLISION_LOD_DEVICE_RELATIVE_ERROR, COLLISION_LOD_MAX_DELTA, COLLISION_LOD_SAMPLE_BYTES,
+    TERRAIN_COLLISION_LOD_VERSION,
 };
 pub use terrain_material::{
     HeightBand, MaterialBatch, MaterialBudget, MaterialError, MaterialLayer, MaterialLayerRule,

@@ -37,3 +37,7 @@ required-features = ["scatter"]
 name = "heightfield_placement"
 harness = false
 required-features = ["scatter"]
+
+[[test]]
+name = "terrain_collision_lod_integration"
+path = "text/integration/terrain_collision_lod_integration_tests.rs"
