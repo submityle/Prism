@@ -1,7 +1,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::hydrology::HydrologyField;
+use crate::hydrology::{HydrologyField, NutrientDelta};
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
 
@@ -119,6 +119,34 @@ impl EcologyField {
             .collect()
     }
 
+    /// Returns the vegetation cover of a cell as a `0..=65535` fraction.
+    ///
+    /// Cover is derived from stored biomass and capacity, so it is a pure
+    /// function of the ecological state rather than an extra field. A missing
+    /// cell, or a cell whose capacity is zero, reports zero cover.
+    pub fn cover_at(&self, coord: CellCoord) -> u16 {
+        match self.cells.get(&coord) {
+            Some(cell) if cell.capacity > 0 => {
+                (u64::from(cell.biomass) * 65_535 / u64::from(cell.capacity)).min(65_535) as u16
+            }
+            _ => 0,
+        }
+    }
+
+    /// Applies erosion and deposition fertility adjustments to stored cells.
+    ///
+    /// Cells without ecology are skipped, matching the moisture rule used by
+    /// [`EcologyField::update`]: only existing ecological state reacts to the
+    /// water-borne material of the tick.
+    pub(crate) fn apply_nutrients(&mut self, deltas: &[NutrientDelta]) {
+        for delta in deltas {
+            let Some(cell) = self.cells.get_mut(&delta.coord) else {
+                continue;
+            };
+            cell.fertility = nutrient_after(cell.fertility, delta.removed, delta.added);
+        }
+    }
+
     pub(crate) fn update(
         &mut self,
         config: EcologyConfig,
@@ -187,4 +215,32 @@ impl EcologyField {
             });
         }
     }
+}
+
+/// Applies one erosion and deposition adjustment to a fertility value.
+///
+/// The adjustment is exact integer arithmetic clamped to the documented
+/// `0..=65535` fertility window:
+///
+/// ```text
+/// after = clamp(before - removed + added, 0, 65535)
+/// ```
+///
+/// Sand and organic matter move mass exactly; fertility is a bounded index, so
+/// a saturated cell loses the excess instead of leaving the window.
+pub(crate) fn nutrient_after(before: u16, removed: u32, added: u32) -> u16 {
+    let value = i64::from(before) - i64::from(removed) + i64::from(added);
+    value.clamp(0, 65_535) as u16
+}
+
+/// Recovers the fertility a cell held before one transport adjustment.
+///
+/// Returns `None` when no in-window value reproduces `after`, which means the
+/// forward tick saturated the fertility clamp and the pre-tick value is no
+/// longer recoverable. Reverse and replay refuse that case instead of silently
+/// restoring a wrong nutrient level.
+pub(crate) fn nutrient_before(after: u16, removed: u32, added: u32) -> Option<u16> {
+    let value = i64::from(after) + i64::from(removed) - i64::from(added);
+    let candidate = u16::try_from(value).ok()?;
+    (nutrient_after(candidate, removed, added) == after).then_some(candidate)
 }

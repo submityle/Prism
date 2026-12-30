@@ -1,8 +1,11 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use crate::ecology::{EcologyConfig, EcologyDelta, EcologyField};
-use crate::hydrology::{FlowDelta, HydrologyField};
+use crate::ecology::{nutrient_after, nutrient_before, EcologyConfig, EcologyDelta, EcologyField};
+use crate::hydrology::{
+    plan_transport, retained_water, FlowDelta, HydrologyField, RouteCoupling, SedimentConfig,
+    SedimentTransport,
+};
 use crate::types::{CellCoord, DirtyRegion, DirtyRegions, Region};
 use crate::voxel::{
     stable_fragment_key, FragmentDelta, FragmentField, VoxelCell, VoxelDelta, VoxelField,
@@ -17,15 +20,40 @@ pub struct TickBudget {
     pub output_records: u32,
     /// Maximum number of disjoint dirty regions returned.
     pub dirty_regions: u32,
+    /// Maximum admission units for the water-borne transport phase.
+    ///
+    /// The phase is admitted as a whole or rejected as a whole: when the
+    /// deterministic plan needs more units than remain, [`WorldSim::step`]
+    /// fails and restores the pre-tick state instead of publishing a partially
+    /// transported world. [`TickBudget::new`] derives this dimension from
+    /// `work_units`, while [`TickBudget::with_sediment_units`] admits the phase
+    /// explicitly.
+    pub sediment_units: u32,
 }
 
 impl TickBudget {
-    /// Creates a tick budget.
+    /// Creates a tick budget whose transport admission matches `work_units`.
     pub const fn new(work_units: u32, output_records: u32, dirty_regions: u32) -> Self {
         Self {
             work_units,
             output_records,
             dirty_regions,
+            sediment_units: work_units,
+        }
+    }
+
+    /// Creates a tick budget with an explicit transport admission limit.
+    pub const fn with_sediment_units(
+        work_units: u32,
+        output_records: u32,
+        dirty_regions: u32,
+        sediment_units: u32,
+    ) -> Self {
+        Self {
+            work_units,
+            output_records,
+            dirty_regions,
+            sediment_units,
         }
     }
 }
@@ -37,6 +65,8 @@ pub struct BudgetUsage {
     pub work_units: u32,
     /// Delta records emitted.
     pub output_records: u32,
+    /// Admission units consumed by the water-borne transport phase.
+    pub sediment_units: u32,
 }
 
 pub(crate) struct BudgetLedger {
@@ -51,6 +81,7 @@ impl BudgetLedger {
             usage: BudgetUsage {
                 work_units: 0,
                 output_records: 0,
+                sediment_units: 0,
             },
         }
     }
@@ -67,6 +98,18 @@ impl BudgetLedger {
 
     pub(crate) const fn usage(&self) -> BudgetUsage {
         self.usage
+    }
+
+    /// Returns the transport admission units still available in this tick.
+    pub(crate) const fn sediment_remaining(&self) -> u32 {
+        self.limit
+            .sediment_units
+            .saturating_sub(self.usage.sediment_units)
+    }
+
+    /// Records transport admission units for the current tick.
+    pub(crate) fn take_sediment(&mut self, units: u32) {
+        self.usage.sediment_units = self.usage.sediment_units.saturating_add(units);
     }
 }
 
@@ -94,6 +137,13 @@ pub struct TickReport {
     pub dirty_regions: Vec<DirtyRegion>,
     /// Actual shared budget usage.
     pub budget: BudgetUsage,
+    /// Water-borne transport result, or `None` when coupling is not configured.
+    ///
+    /// Erosion mass released by this tick, the mass that settled or left the
+    /// modeled surface, and every per-cell fertility adjustment are observable
+    /// here. The record is not part of [`SimulationDelta`], so replay derives it
+    /// again from the flow and voxel records instead of trusting a second copy.
+    pub coupling: Option<SedimentTransport>,
 }
 
 /// Configuration for the simulation owner.
@@ -107,6 +157,11 @@ pub struct WorldSimConfig {
     pub max_erosion_mass: u32,
     /// Ecological fixed-point parameters.
     pub ecology: EcologyConfig,
+    /// Optional erosion, transport, and runoff coupling parameters.
+    ///
+    /// `None` disables the coupling, which keeps hydrology, erosion, and
+    /// ecology exactly as they were before the coupling existed.
+    pub coupling: Option<SedimentConfig>,
 }
 
 impl WorldSimConfig {
@@ -125,8 +180,15 @@ impl WorldSimConfig {
                 water_cost_per_mass,
                 max_erosion_mass,
                 ecology,
+                coupling: None,
             })
         }
+    }
+
+    /// Enables the erosion, transport, and runoff coupling.
+    pub const fn with_coupling(mut self, coupling: SedimentConfig) -> Self {
+        self.coupling = Some(coupling);
+        self
     }
 }
 
@@ -137,6 +199,7 @@ impl Default for WorldSimConfig {
             water_cost_per_mass: 8,
             max_erosion_mass: 8,
             ecology: EcologyConfig::default(),
+            coupling: None,
         }
     }
 }
@@ -150,8 +213,20 @@ pub enum SimulationError {
     ZeroErosionLimit,
     /// The ecology configuration contained a zero divisor.
     InvalidEcologyConfig,
+    /// The coupling configuration contained a zero settle fraction or hop limit.
+    InvalidCouplingConfig,
     /// The simulation tick would wrap past the largest representable value.
     TickOverflow,
+    /// The transport phase needed more admission units than the tick allows.
+    ///
+    /// The tick is rejected before any field changes, so a caller that retries
+    /// with a larger [`TickBudget::sediment_units`] observes the same state.
+    SedimentBudgetExceeded {
+        /// Admission units the deterministic transport plan requires.
+        required: u32,
+        /// Admission units the tick budget provides.
+        limit: u32,
+    },
 }
 
 /// Failure while applying one persisted simulation delta.
@@ -327,6 +402,15 @@ pub enum SimulationApplyError {
     },
     /// Internal checked arithmetic could not represent a replay adjustment.
     ArithmeticOverflow,
+    /// A reversed transport adjustment saturated the fertility clamp.
+    ///
+    /// Fertility is a bounded `0..=65535` index, so a tick whose erosion or
+    /// deposition saturated that window no longer determines the pre-tick
+    /// value. Reverse refuses instead of restoring a wrong nutrient level.
+    NutrientReversalSaturated {
+        /// Ecology coordinate whose fertility cannot be restored.
+        coord: CellCoord,
+    },
 }
 
 /// Deterministic engine-neutral world simulation owner.
@@ -356,6 +440,11 @@ impl WorldSim {
         if config.ecology.growth_divisor == 0 || config.ecology.stress_divisor == 0 {
             return Err(SimulationError::InvalidEcologyConfig);
         }
+        if let Some(coupling) = config.coupling
+            && (coupling.settle_ratio == 0 || coupling.max_hops == 0)
+        {
+            return Err(SimulationError::InvalidCouplingConfig);
+        }
         Ok(Self {
             voxels: VoxelField::new(),
             hydrology: HydrologyField::new(),
@@ -379,8 +468,32 @@ impl WorldSim {
         self.tick
     }
 
-    /// Runs hydrology, local erosion, and ecology in stable phase order.
+    /// Runs hydrology, local erosion, transport, and ecology in stable order.
+    ///
+    /// The coupling is resolved in the documented causal order. Routing reads
+    /// the vegetation cover stored at the end of the previous tick, erosion
+    /// releases voxel mass, transport settles part of that mass downstream and
+    /// adjusts fertility, and the ecology phase then grows against the updated
+    /// fertility. Routing therefore never reads a cover produced in the same
+    /// tick, so `water -> erosion -> nutrients -> cover -> runoff` closes over
+    /// one tick and cannot oscillate within a tick.
+    ///
+    /// A transport plan that does not fit [`TickBudget::sediment_units`] rejects
+    /// the whole tick: the pre-tick state is restored before the error returns.
     pub fn step(&mut self, budget: TickBudget) -> Result<TickReport, SimulationError> {
+        let rollback = self.config.coupling.map(|_| self.clone());
+        match self.run_tick(budget) {
+            Ok(report) => Ok(report),
+            Err(error) => {
+                if let Some(snapshot) = rollback {
+                    *self = snapshot;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn run_tick(&mut self, budget: TickBudget) -> Result<TickReport, SimulationError> {
         self.tick = self.next_tick()?;
         let mut ledger = BudgetLedger::new(budget);
         let mut dirty = DirtyRegions::new(budget.dirty_regions);
@@ -388,7 +501,13 @@ impl WorldSim {
             tick: self.tick,
             ..SimulationDelta::default()
         };
+        let mut retained_water = 0u64;
         self.hydrology.route(
+            RouteCoupling {
+                ecology: &self.ecology,
+                config: self.config.coupling,
+                retained_water: &mut retained_water,
+            },
             self.config.active_region,
             &mut ledger,
             &mut dirty,
@@ -401,6 +520,22 @@ impl WorldSim {
             &mut delta.voxel_deltas,
             &mut delta.fragment_deltas,
         );
+        let coupling = match self.config.coupling {
+            Some(config) => {
+                let mut transport = plan_transport(&delta.flow_deltas, &delta.voxel_deltas, config);
+                transport.retained_water = retained_water;
+                if transport.required_units > ledger.sediment_remaining() {
+                    return Err(SimulationError::SedimentBudgetExceeded {
+                        required: transport.required_units,
+                        limit: budget.sediment_units,
+                    });
+                }
+                ledger.take_sediment(transport.required_units);
+                self.apply_coupling(&transport, &mut dirty);
+                Some(transport)
+            }
+            None => None,
+        };
         self.ecology.update(
             self.config.ecology,
             &self.hydrology,
@@ -413,7 +548,26 @@ impl WorldSim {
             delta,
             dirty_regions: dirty.into_vec(),
             budget: ledger.usage(),
+            coupling,
         })
+    }
+
+    /// Applies planned deposition and wash-out fertility to the ecology field.
+    fn apply_coupling(&mut self, transport: &SedimentTransport, dirty: &mut DirtyRegions) {
+        let mut touched: Option<Region> = None;
+        for deposit in &transport.deposits {
+            touch(&mut touched, deposit.coord);
+        }
+        for export in &transport.exports {
+            touch(&mut touched, export.coord);
+        }
+        for nutrient in &transport.nutrients {
+            touch(&mut touched, nutrient.coord);
+        }
+        if let Some(region) = touched {
+            let _ = dirty.try_insert(region.expand(1));
+        }
+        self.ecology.apply_nutrients(&transport.nutrients);
     }
 
     /// Applies one previously emitted delta without re-running simulation.
@@ -497,6 +651,15 @@ impl WorldSim {
             }
             let available = u32::try_from(source_water)
                 .map_err(|_| SimulationApplyError::ArithmeticOverflow)?;
+            let retained = match self.config.coupling {
+                Some(config) => retained_water(
+                    available,
+                    self.ecology.cover_at(flow.from),
+                    config.retention_ratio,
+                ),
+                None => 0,
+            };
+            let available = available.saturating_sub(retained);
             let downhill = u32::try_from(
                 i64::from(source.elevation) - i64::from(expected_destination_cell.elevation),
             )
@@ -622,6 +785,22 @@ impl WorldSim {
             }
         }
 
+        // Transport is a pure function of the records validated above, so replay
+        // reproduces the fertility adjustments without a second copy in the
+        // delta. The ecology phase of the sender grew against these values.
+        let mut nutrient_after_values = BTreeMap::<CellCoord, u16>::new();
+        if let Some(config) = self.config.coupling {
+            let transport = plan_transport(&delta.flow_deltas, &delta.voxel_deltas, config);
+            for nutrient in &transport.nutrients {
+                if let Some(cell) = self.ecology.get(nutrient.coord) {
+                    nutrient_after_values.insert(
+                        nutrient.coord,
+                        nutrient_after(cell.fertility, nutrient.removed, nutrient.added),
+                    );
+                }
+            }
+        }
+
         let mut ecology_coordinates = BTreeSet::new();
         for ecology in &delta.ecology_deltas {
             if !ecology_coordinates.insert(ecology.coord) {
@@ -691,7 +870,11 @@ impl WorldSim {
                 })
                 .sum();
             let neighbor_average = (neighbor_sum / 4).min(u64::from(current.capacity)) as u32;
-            let potential = (u64::from(current.fertility) * u64::from(moisture) / 65_535) as u32
+            let fertility = nutrient_after_values
+                .get(&ecology.coord)
+                .copied()
+                .unwrap_or(current.fertility);
+            let potential = (u64::from(fertility) * u64::from(moisture) / 65_535) as u32
                 / u32::from(self.config.ecology.growth_divisor);
             let crowding_loss = neighbor_average.saturating_sub(current.biomass) / 32;
             let stress_loss = u32::from(stress) / u32::from(self.config.ecology.stress_divisor);
@@ -745,6 +928,19 @@ impl WorldSim {
                 ecology.coord,
                 crate::ecology::EcologyCell {
                     biomass: ecology.after_biomass,
+                    ..current
+                },
+            );
+        }
+        for (coord, fertility) in nutrient_after_values {
+            let current = self
+                .ecology
+                .get(coord)
+                .ok_or(SimulationApplyError::MissingEcologyCell(coord))?;
+            self.ecology.set(
+                coord,
+                crate::ecology::EcologyCell {
+                    fertility,
                     ..current
                 },
             );
@@ -905,6 +1101,21 @@ impl WorldSim {
             }
         }
 
+        let mut nutrient_before_values = BTreeMap::<CellCoord, u16>::new();
+        if let Some(config) = self.config.coupling {
+            let transport = plan_transport(&delta.flow_deltas, &delta.voxel_deltas, config);
+            for nutrient in &transport.nutrients {
+                let Some(cell) = self.ecology.get(nutrient.coord) else {
+                    continue;
+                };
+                let before = nutrient_before(cell.fertility, nutrient.removed, nutrient.added)
+                    .ok_or(SimulationApplyError::NutrientReversalSaturated {
+                        coord: nutrient.coord,
+                    })?;
+                nutrient_before_values.insert(nutrient.coord, before);
+            }
+        }
+
         for (coord, adjustment) in &water_adjustments {
             let cell = self
                 .hydrology
@@ -949,6 +1160,19 @@ impl WorldSim {
                 ecology.coord,
                 crate::ecology::EcologyCell {
                     biomass: ecology.before_biomass,
+                    ..current
+                },
+            );
+        }
+        for (coord, fertility) in nutrient_before_values {
+            let current = self
+                .ecology
+                .get(coord)
+                .ok_or(SimulationApplyError::MissingEcologyCell(coord))?;
+            self.ecology.set(
+                coord,
+                crate::ecology::EcologyCell {
+                    fertility,
                     ..current
                 },
             );
@@ -1034,6 +1258,13 @@ fn adjusted_water(base: u32, adjustment: i64) -> Result<i64, SimulationApplyErro
         .checked_add(adjustment)
         .filter(|water| *water >= 0 && *water <= i64::from(u32::MAX))
         .ok_or(SimulationApplyError::ArithmeticOverflow)
+}
+
+fn touch(touched: &mut Option<Region>, coord: CellCoord) {
+    *touched = Some(match *touched {
+        Some(region) => region.merge(Region::cell(coord)),
+        None => Region::cell(coord),
+    });
 }
 
 fn adjust_water(

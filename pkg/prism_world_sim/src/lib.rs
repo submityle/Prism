@@ -5,11 +5,23 @@
 //! hydrology. It does not model complete rigid-body, fluid, terrain, or
 //! material physics. Every step is finite, deterministic, and returns the
 //! changes and dirty regions needed by an external world owner.
+//!
+//! The three fields are coupled inside one tick in a fixed order: routing reads
+//! the vegetation cover of the previous tick, erosion consumes water and voxel
+//! mass, the transported mass settles along the flow field of that same tick,
+//! the settled and washed mass moves nutrient into the ecological cells, and
+//! the ecological transfer then closes the tick. The feedback from cover back
+//! to runoff is therefore delayed by exactly one tick, which keeps the causal
+//! graph of a tick acyclic and makes the coupling replayable and bounded.
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 extern crate alloc;
+
+#[cfg(test)]
+#[path = "../text/unit/coupling.rs"]
+mod coupling_evidence;
 
 mod codec;
 mod ecology;
@@ -25,9 +37,10 @@ pub use codec::{
 };
 pub use ecology::{EcologyCell, EcologyConfig, EcologyDelta, EcologyField};
 pub use hydrology::{
-    FlowDelta, HydrologyAnalysis, HydrologyAnalysisBudget, HydrologyAnalysisCell,
-    HydrologyAnalysisError, HydrologyCell, HydrologyDirection, HydrologyField,
-    HydrologyRiverSegment,
+    plan_transport, retained_water, FlowDelta, HydrologyAnalysis, HydrologyAnalysisBudget,
+    HydrologyAnalysisCell, HydrologyAnalysisError, HydrologyCell, HydrologyDirection,
+    HydrologyField, HydrologyRiverSegment, NutrientDelta, SedimentConfig, SedimentDeposit,
+    SedimentExport, SedimentTransport,
 };
 #[cfg(feature = "persist")]
 pub use persist::{

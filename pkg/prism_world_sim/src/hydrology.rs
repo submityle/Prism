@@ -1,8 +1,10 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+use crate::ecology::EcologyField;
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
+use crate::voxel::VoxelDelta;
 
 const D8_OFFSETS: [(HydrologyDirection, i32, i32); 8] = [
     (HydrologyDirection::North, 0, -1),
@@ -202,6 +204,288 @@ pub struct FlowDelta {
     pub to: CellCoord,
     /// Transferred water volume.
     pub amount: u32,
+}
+
+/// Fixed-point parameters for the erosion, transport, and runoff coupling.
+///
+/// Every field is an integer so that the whole coupling chain stays
+/// deterministic and free of floating-point rounding. Fractions use the
+/// `0..=65535` fixed-point window shared with permeability and fertility.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SedimentConfig {
+    /// Maximum fraction of the available water that vegetation cover may retain
+    /// at a source cell instead of routing it downslope, in `0..=65535`.
+    ///
+    /// A value of zero disables the vegetation-to-runoff feedback.
+    pub retention_ratio: u16,
+    /// Fraction of the carried load that settles at every hop, in `0..=65535`.
+    pub settle_ratio: u16,
+    /// Maximum number of downhill hops one eroded parcel may travel per tick.
+    ///
+    /// A parcel that still has a downstream edge after this many hops settles at
+    /// the cell it reached, which bounds transport work per tick.
+    pub max_hops: u32,
+    /// Fertility points added per deposited mass unit and removed per eroded unit.
+    pub nutrient_per_mass: u16,
+}
+
+impl SedimentConfig {
+    /// Creates transport parameters, rejecting a zero settle fraction or hop limit.
+    pub const fn new(
+        retention_ratio: u16,
+        settle_ratio: u16,
+        max_hops: u32,
+        nutrient_per_mass: u16,
+    ) -> Option<Self> {
+        if settle_ratio == 0 || max_hops == 0 {
+            None
+        } else {
+            Some(Self {
+                retention_ratio,
+                settle_ratio,
+                max_hops,
+                nutrient_per_mass,
+            })
+        }
+    }
+}
+
+impl Default for SedimentConfig {
+    fn default() -> Self {
+        Self {
+            retention_ratio: 32_768,
+            settle_ratio: 16_384,
+            max_hops: 4,
+            nutrient_per_mass: 1,
+        }
+    }
+}
+
+/// Aggregated deposition of eroded material at one receiving cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SedimentDeposit {
+    /// Receiving cell.
+    pub coord: CellCoord,
+    /// Deposited mass in the same integer units as [`crate::VoxelCell::mass`].
+    pub mass: u32,
+    /// Fertility points this deposition adds to the receiving cell.
+    pub nutrient: u32,
+}
+
+/// Aggregated material that left the modeled surface at a terminal sink.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SedimentExport {
+    /// Terminal sink where the material left the model.
+    pub coord: CellCoord,
+    /// Exported mass in voxel mass units.
+    pub mass: u32,
+}
+
+/// Aggregated fertility adjustment for one cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NutrientDelta {
+    /// Adjusted cell.
+    pub coord: CellCoord,
+    /// Fertility points removed by erosion at this cell.
+    pub removed: u32,
+    /// Fertility points added by deposition at this cell.
+    pub added: u32,
+}
+
+/// Deterministic result of one water-borne transport phase.
+///
+/// The record is a pure function of the flow and voxel records emitted earlier
+/// in the same tick plus the [`SedimentConfig`], so replay can reproduce it
+/// without the sender's tick budget. Totals are wide integers because many
+/// cells contribute to one tick.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SedimentTransport {
+    /// Mass released by erosion during the tick.
+    pub eroded_mass: u64,
+    /// Mass that settled inside the modeled surface.
+    pub deposited_mass: u64,
+    /// Mass that left the modeled surface at terminal sinks.
+    pub exported_mass: u64,
+    /// Mass that crossed at least one downhill edge, i.e. the phase inflow.
+    pub routed_mass: u64,
+    /// Downhill edges traversed in total, a deterministic work measure.
+    pub hops: u32,
+    /// Surface water retained at source cells by vegetation cover.
+    pub retained_water: u64,
+    /// Admission units the phase needs to run atomically.
+    pub required_units: u32,
+    /// Per-cell deposition totals in canonical coordinate order.
+    pub deposits: Vec<SedimentDeposit>,
+    /// Per-cell export totals in canonical coordinate order.
+    pub exports: Vec<SedimentExport>,
+    /// Per-cell fertility adjustments in canonical coordinate order.
+    pub nutrients: Vec<NutrientDelta>,
+}
+
+/// Returns the water a source cell retains instead of routing it downslope.
+///
+/// The reduction is the documented integer form of the vegetation-to-runoff
+/// feedback:
+///
+/// ```text
+/// covered  = available * cover / 65535
+/// retained = covered   * ratio / 65535
+/// ```
+///
+/// Both divisions floor, so the result is monotone non-decreasing in `cover`
+/// and never exceeds `available`. Retained water stays in the source cell, so
+/// total water is unchanged and only the routed amount shrinks.
+pub const fn retained_water(available: u32, cover: u16, ratio: u16) -> u32 {
+    let covered = available as u64 * cover as u64 / 65_535;
+    (covered * ratio as u64 / 65_535) as u32
+}
+
+/// Borrowed coupling inputs that routing reads and writes for one tick.
+///
+/// Routing needs the ecological state to derive the cover of a source cell and
+/// the transport parameters that scale the retained water, so both travel with
+/// the accumulator that reports the retained total back to the caller.
+pub(crate) struct RouteCoupling<'a> {
+    /// Ecological field read for the cover of a routed source cell.
+    pub ecology: &'a EcologyField,
+    /// Transport parameters, or `None` when the coupling is disabled.
+    pub config: Option<SedimentConfig>,
+    /// Running total of the water retained by vegetation in this tick.
+    pub retained_water: &'a mut u64,
+}
+
+/// Plans one water-borne transport phase without mutating any field.
+///
+/// The walk uses only the records emitted earlier in the tick: the flow records
+/// define the downhill edge set and the voxel records define the mass released
+/// at each eroded cell. Because the plan never reads the tick budget, a receiver
+/// that replays the same records always derives the same plan.
+///
+/// Rounding and conservation rules:
+///
+/// * A parcel settles `carry * settle_ratio / 65535` (floor) at every hop and
+///   keeps `carry - settled`, so the split is exact in the integer domain.
+/// * A parcel that reaches a cell without a downhill edge leaves the modeled
+///   surface and is reported as an export.
+/// * A parcel still travelling after `max_hops` hops settles at the cell it
+///   reached, which bounds transport work per tick.
+///
+/// Consequently `eroded_mass == deposited_mass + exported_mass` and, per cell,
+/// `eroded + inflow == deposited + outflow`, because every carried amount is
+/// split into exactly one settlement plus one remainder.
+pub fn plan_transport(
+    flow_deltas: &[FlowDelta],
+    voxel_deltas: &[VoxelDelta],
+    config: SedimentConfig,
+) -> SedimentTransport {
+    let mut edges = BTreeMap::<CellCoord, CellCoord>::new();
+    for flow in flow_deltas {
+        edges.insert(flow.from, flow.to);
+    }
+
+    let mut deposits = BTreeMap::<CellCoord, u64>::new();
+    let mut exports = BTreeMap::<CellCoord, u64>::new();
+    let mut washed = BTreeMap::<CellCoord, u64>::new();
+    let mut eroded_mass = 0u64;
+    let mut deposited_mass = 0u64;
+    let mut exported_mass = 0u64;
+    let mut routed_mass = 0u64;
+    let mut hops = 0u32;
+    let mut work = 0u32;
+
+    for voxel in voxel_deltas {
+        let mut carried = u64::from(voxel.removed_mass);
+        if carried == 0 {
+            continue;
+        }
+        work = work.saturating_add(1);
+        eroded_mass = eroded_mass.saturating_add(carried);
+        *washed.entry(voxel.coord).or_insert(0) += carried;
+        let mut current = voxel.coord;
+        let mut travelled = 0u32;
+        loop {
+            let Some(destination) = edges.get(&current).copied() else {
+                *exports.entry(current).or_insert(0) += carried;
+                exported_mass = exported_mass.saturating_add(carried);
+                break;
+            };
+            if travelled >= config.max_hops {
+                *deposits.entry(current).or_insert(0) += carried;
+                deposited_mass = deposited_mass.saturating_add(carried);
+                break;
+            }
+            let settled = carried * u64::from(config.settle_ratio) / 65_535;
+            if settled > 0 {
+                *deposits.entry(destination).or_insert(0) += settled;
+                deposited_mass = deposited_mass.saturating_add(settled);
+            }
+            carried -= settled;
+            hops = hops.saturating_add(1);
+            travelled = travelled.saturating_add(1);
+            work = work.saturating_add(1);
+            if carried == 0 {
+                break;
+            }
+            routed_mass = routed_mass.saturating_add(carried);
+            current = destination;
+        }
+    }
+
+    let mut nutrients = BTreeMap::<CellCoord, (u32, u32)>::new();
+    let per_mass = u64::from(config.nutrient_per_mass);
+    for (coord, mass) in &washed {
+        let removed = saturate_u32(mass.saturating_mul(per_mass));
+        nutrients.entry(*coord).or_insert((0, 0)).0 = removed;
+    }
+    for (coord, mass) in &deposits {
+        let added = saturate_u32(mass.saturating_mul(per_mass));
+        nutrients.entry(*coord).or_insert((0, 0)).1 = added;
+    }
+
+    let deposits: Vec<SedimentDeposit> = deposits
+        .into_iter()
+        .filter(|(_, mass)| *mass > 0)
+        .map(|(coord, mass)| SedimentDeposit {
+            coord,
+            mass: saturate_u32(mass),
+            nutrient: saturate_u32(mass.saturating_mul(per_mass)),
+        })
+        .collect();
+    let exports: Vec<SedimentExport> = exports
+        .into_iter()
+        .filter(|(_, mass)| *mass > 0)
+        .map(|(coord, mass)| SedimentExport {
+            coord,
+            mass: saturate_u32(mass),
+        })
+        .collect();
+    let nutrients: Vec<NutrientDelta> = nutrients
+        .into_iter()
+        .filter(|(_, (removed, added))| *removed > 0 || *added > 0)
+        .map(|(coord, (removed, added))| NutrientDelta {
+            coord,
+            removed,
+            added,
+        })
+        .collect();
+
+    let records = deposits.len() as u32 + exports.len() as u32 + nutrients.len() as u32;
+    SedimentTransport {
+        eroded_mass,
+        deposited_mass,
+        exported_mass,
+        routed_mass,
+        hops,
+        retained_water: 0,
+        required_units: work.saturating_add(records),
+        deposits,
+        exports,
+        nutrients,
+    }
+}
+
+fn saturate_u32(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 /// Sparse discrete hydrology state.
@@ -425,6 +709,7 @@ impl HydrologyField {
 
     pub(crate) fn route(
         &mut self,
+        coupling: RouteCoupling<'_>,
         region: Option<Region>,
         budget: &mut BudgetLedger,
         dirty: &mut DirtyRegions,
@@ -466,6 +751,19 @@ impl HydrologyField {
 
             let available =
                 source_water.saturating_sub(outgoing.get(&source).copied().unwrap_or(0));
+            let retained = match coupling.config {
+                Some(config) => retained_water(
+                    available,
+                    coupling.ecology.cover_at(source),
+                    config.retention_ratio,
+                ),
+                None => 0,
+            };
+            if retained > 0 {
+                *coupling.retained_water =
+                    coupling.retained_water.saturating_add(u64::from(retained));
+            }
+            let available = available.saturating_sub(retained);
             let downhill = u32::try_from(
                 i64::from(source_cell.elevation) - i64::from(destination_cell.elevation),
             )
