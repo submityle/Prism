@@ -12,6 +12,10 @@ extern crate alloc;
 mod bake;
 mod coordinates;
 mod cube_sphere;
+mod dc_lod_multilevel;
+#[cfg(test)]
+#[path = "../text/unit/dc_lod_multilevel_tests.rs"]
+mod dc_lod_multilevel_tests;
 mod dc_lod_transition;
 #[cfg(test)]
 #[path = "../text/unit/dc_lod_transition_tests.rs"]
@@ -57,6 +61,10 @@ pub use coordinates::{
 };
 pub use cube_sphere::{
     direction_to_face_uv, face_uv_to_direction, CubeFace, CubeSphereError, FaceUv, UnitDirection,
+};
+pub use dc_lod_multilevel::{
+    DcMultiLevelError, DcMultiLevelLimits, DcMultiLevelScratch, DcMultiLevelSeam,
+    DcMultiLevelStats, DcMultiLevelTransition, DC_MULTILEVEL_MAX_DELTA,
 };
 pub use dc_lod_transition::{
     DcFaceParam, DcLodTransition, DcTransitionError, DcTransitionLimits, DcTransitionRail,
