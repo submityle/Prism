@@ -1,0 +1,962 @@
+//! Unit and end-to-end tests of the [`StreamingCellIoAdapter`](crate::StreamingCellIoAdapter).
+//!
+//! The backend is a deterministic in-memory `CellIo`: legs advance exactly one
+//! chunk per `poll_completion`, in submission order, and no thread, timer or
+//! entropy source participates. A run is therefore a pure function of the tick
+//! sequence, which is what makes the reproducibility assertions meaningful.
+//!
+//! The end-to-end test drives the real `prism_world::StreamingTickDriver` on top
+//! of the real three-lane `PreemptiveCellIo` facade. Its assertions about
+//! completion order, starvation freedom and token accounting are observations of
+//! the production composition, not of the adapter in isolation.
+
+#[cfg(feature = "tasks")]
+use alloc::sync::Arc;
+use core::cell::RefCell;
+use core::num::NonZeroU64;
+use core::task::{Context, Poll};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
+
+use prism_asset::StableGuid;
+use prism_ecs::component::Component;
+use prism_ecs::world::World;
+use prism_scene::{
+    spawn_typed_plan, ArchetypeGroup, ArchetypeSignature, InstantiationPlan, LocalEntityId,
+    NestedProviderError, NestedSceneProvider, NestedSpawnLimits, ResidencyTier, SceneInstance,
+    SceneInstancePersistence, SceneSpawn, SceneTemplate, TypedSpawnPlan,
+};
+#[cfg(feature = "tasks")]
+use prism_tasks::PriorityCell;
+use prism_world::{
+    CellPersistenceState, NoopPhysicsHook, ObserverPose, SceneEcsHost, SceneEcsProvider, SceneHost,
+    ScenePersistenceCapture, ScenePersistenceRestoreLayout, SceneTreeLedger, StreamingCellIo,
+    StreamingCellPayload, StreamingDemandRules, StreamingTickBudget, StreamingTickConfig,
+    StreamingTickDriver, StreamingTickStats,
+};
+use prism_world_persist::PersistentId as WorldPersistentId;
+use prism_world_stream::{AabbI64, CellManifest, DataLayerMask, GlobalPos, SectorId};
+
+#[cfg(feature = "tasks")]
+use crate::PriorityCellIo;
+use crate::{
+    CellIo, CellReadRequest, CellRequestSource, CellRequestTable, IoCompletion, MissingCellRequest,
+    PreemptLimits, PreemptPolicy, PreemptStats, PreemptiveCellIo, RequestId,
+    StreamingCellIoAdapter, StreamingCellIoAdapterError, StreamingCellIoStats, SubmitError,
+};
+
+/// Failure of a test fixture or of an expectation that did not hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TestError {
+    /// The fixture could not build a valid manifest AABB.
+    Bounds,
+    /// The fixture host refused to load a cell.
+    Load,
+    /// A streaming tick did not succeed.
+    Tick,
+    /// A read did not deliver a payload within the poll budget.
+    Read,
+}
+
+/// Failure surface of the in-memory backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MockError {
+    /// The backend refused or failed the read.
+    Provider,
+}
+
+/// Returns the sector tag the backend reports a request under.
+fn tag_of(request: CellReadRequest) -> u64 {
+    request.manifest().derived_hash as u64
+}
+
+/// Builds the request of one whole-cell read.
+///
+/// The tag is derived from the sector so a payload is always attributable to the
+/// sector that asked for it, exactly like a real manifest digest would be.
+fn manifest(sector: SectorId, priority: u32, io_bytes: u64) -> Result<CellReadRequest, TestError> {
+    let Some(bounds) = AabbI64::new(GlobalPos::new(0, 0, 0), GlobalPos::new(1, 1, 1)) else {
+        return Err(TestError::Bounds);
+    };
+    Ok(CellReadRequest::new(
+        CellManifest {
+            sector,
+            bounds,
+            scene_key: 7,
+            content_version: 3,
+            derived_hash: sector.morton_hint() as u128,
+            io_bytes,
+            data_layers: DataLayerMask::EMPTY,
+        },
+        priority,
+    ))
+}
+
+/// One in-flight leg of the deterministic backend.
+struct Leg {
+    request: CellReadRequest,
+    remaining: u8,
+    cancelled: bool,
+}
+
+/// Deterministic in-memory [`CellIo`].
+///
+/// `chunks` polls are needed before a leg reports its payload and legs advance
+/// in submission order, exactly one chunk per `poll_completion`. A leg therefore
+/// only makes progress while the facade considers it admitted, which is what
+/// makes the facade's lane decisions observable from the outside.
+struct MockCellIo {
+    chunks: u8,
+    next_leg: u64,
+    legs: BTreeMap<u64, Leg>,
+    order: VecDeque<u64>,
+    starts: Vec<u64>,
+    cancels: usize,
+    buffer_pointers: BTreeMap<u64, usize>,
+    fail_request_for: Option<u64>,
+    fail_poll: bool,
+}
+
+impl MockCellIo {
+    /// First leg id; nonzero because a [`RequestId`] is never zero.
+    const FIRST_LEG: u64 = 1000;
+
+    fn new(chunks: u8) -> Self {
+        Self {
+            chunks: chunks.max(1),
+            next_leg: Self::FIRST_LEG,
+            legs: BTreeMap::new(),
+            order: VecDeque::new(),
+            starts: Vec::new(),
+            cancels: 0,
+            buffer_pointers: BTreeMap::new(),
+            fail_request_for: None,
+            fail_poll: false,
+        }
+    }
+
+    /// Returns the bytes a completed read of `request` carries.
+    fn payload(request: CellReadRequest) -> Vec<u8> {
+        let tag = tag_of(request) as u8;
+        (0..request.manifest().io_bytes)
+            .map(|index| (index as u8).wrapping_add(tag))
+            .collect()
+    }
+
+    /// Returns the tags of the legs that started, in start order.
+    fn started_tags(&self) -> Vec<u64> {
+        self.starts.clone()
+    }
+
+    /// Returns the address of the buffer handed to the adapter for `tag`.
+    ///
+    /// Comparing it against `StreamingCellPayload::bytes.as_ptr()` proves the
+    /// completed buffer was moved into the payload instead of copied.
+    fn buffer_pointer(&self, tag: u64) -> Option<usize> {
+        self.buffer_pointers.get(&tag).copied()
+    }
+
+    /// Returns how often the backend was asked to cancel something.
+    fn cancel_calls(&self) -> usize {
+        self.cancels
+    }
+
+    /// Fails the read of `tag` once it completes.
+    fn fail_request_for(&mut self, tag: u64) {
+        self.fail_request_for = Some(tag);
+    }
+
+    /// Makes the next `poll_completion` report a backend-level error.
+    fn fail_next_poll(&mut self) {
+        self.fail_poll = true;
+    }
+}
+
+impl CellIo for MockCellIo {
+    type Error = MockError;
+
+    fn submit(&mut self, request: CellReadRequest) -> Result<RequestId, SubmitError> {
+        let leg = self.next_leg;
+        self.next_leg = self.next_leg.saturating_add(1);
+        let Some(id) = NonZeroU64::new(leg).map(RequestId::new) else {
+            return Err(SubmitError::RequestIdExhausted);
+        };
+        self.starts.push(tag_of(request));
+        self.legs.insert(
+            leg,
+            Leg {
+                request,
+                remaining: self.chunks,
+                cancelled: false,
+            },
+        );
+        self.order.push_back(leg);
+        Ok(id)
+    }
+
+    fn cancel(&mut self, id: RequestId) -> bool {
+        self.cancels = self.cancels.saturating_add(1);
+        let Some(leg) = self.legs.get_mut(&id.get()) else {
+            return false;
+        };
+        leg.cancelled = true;
+        true
+    }
+
+    fn in_flight(&self) -> usize {
+        self.legs.len()
+    }
+
+    fn poll_completion(
+        &mut self,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Result<IoCompletion<Self::Error>, Self::Error>> {
+        if core::mem::take(&mut self.fail_poll) {
+            return Poll::Ready(Err(MockError::Provider));
+        }
+        let Some(leg) = self.order.front().copied() else {
+            return Poll::Pending;
+        };
+        let Some((cancelled, remaining)) = self
+            .legs
+            .get(&leg)
+            .map(|entry| (entry.cancelled, entry.remaining))
+        else {
+            self.order.pop_front();
+            return Poll::Pending;
+        };
+        let Some(id) = NonZeroU64::new(leg).map(RequestId::new) else {
+            return Poll::Pending;
+        };
+        if cancelled {
+            let Some(entry) = self.legs.remove(&leg) else {
+                return Poll::Pending;
+            };
+            self.order.pop_front();
+            return Poll::Ready(Ok(IoCompletion::Cancelled {
+                request_id: id,
+                request: entry.request,
+            }));
+        }
+        if remaining > 1 {
+            if let Some(entry) = self.legs.get_mut(&leg) {
+                entry.remaining = remaining - 1;
+            }
+            return Poll::Pending;
+        }
+        let Some(entry) = self.legs.remove(&leg) else {
+            return Poll::Pending;
+        };
+        self.order.pop_front();
+        let tag = tag_of(entry.request);
+        if self.fail_request_for == Some(tag) {
+            return Poll::Ready(Ok(IoCompletion::Failed {
+                request_id: id,
+                request: entry.request,
+                error: MockError::Provider,
+            }));
+        }
+        let bytes = Self::payload(entry.request);
+        self.buffer_pointers.insert(tag, bytes.as_ptr() as usize);
+        Poll::Ready(Ok(IoCompletion::Completed {
+            request_id: id,
+            request: entry.request,
+            bytes,
+        }))
+    }
+}
+
+#[cfg(feature = "tasks")]
+impl PriorityCellIo for MockCellIo {
+    fn submit_with_priority(
+        &mut self,
+        request: CellReadRequest,
+        _priority: Arc<PriorityCell>,
+    ) -> Result<RequestId, SubmitError> {
+        self.submit(request)
+    }
+}
+
+/// Handle to a [`MockCellIo`] that stays inspectable after ownership moved.
+///
+/// The facade and the adapter both take their backend by value, so a test that
+/// wants to look at the backend afterwards has to share it instead of moving it.
+struct SharedCellIo(Rc<RefCell<MockCellIo>>);
+
+impl CellIo for SharedCellIo {
+    type Error = MockError;
+
+    fn submit(&mut self, request: CellReadRequest) -> Result<RequestId, SubmitError> {
+        self.0.borrow_mut().submit(request)
+    }
+
+    fn cancel(&mut self, id: RequestId) -> bool {
+        self.0.borrow_mut().cancel(id)
+    }
+
+    fn in_flight(&self) -> usize {
+        self.0.borrow().in_flight()
+    }
+
+    fn poll_completion(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<IoCompletion<Self::Error>, Self::Error>> {
+        self.0.borrow_mut().poll_completion(cx)
+    }
+}
+
+/// Polls `token` until it reports an outcome or the poll budget runs out.
+fn drive<I, S>(
+    adapter: &mut StreamingCellIoAdapter<I, S>,
+    token: u64,
+) -> Result<Option<StreamingCellPayload>, TestError>
+where
+    I: CellIo,
+    I::Error: core::fmt::Debug,
+    S: CellRequestSource,
+    S::Error: core::fmt::Debug,
+{
+    for _ in 0..64 {
+        if let Some(outcome) = adapter.poll(token) {
+            return outcome.map(Some).map_err(|_| TestError::Read);
+        }
+    }
+    Ok(None)
+}
+
+/// Builds an adapter over a deterministic backend with a single-sector table.
+fn single(
+    sector: SectorId,
+    priority: u32,
+    io_bytes: u64,
+    chunks: u8,
+) -> Result<StreamingCellIoAdapter<MockCellIo>, TestError> {
+    let mut table = CellRequestTable::new();
+    table.insert(manifest(sector, priority, io_bytes)?);
+    Ok(StreamingCellIoAdapter::new(MockCellIo::new(chunks), table))
+}
+
+/// A completed read is handed over as the backend's own buffer, not a copy.
+#[test]
+fn payload_is_moved_out_of_the_backend_without_a_copy() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 1, 0, 0);
+    let mut adapter = single(sector, 96, 24, 3)?;
+    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    let Some(payload) = drive(&mut adapter, token)? else {
+        return Err(TestError::Read);
+    };
+
+    let Some(pointer) = adapter.backend().buffer_pointer(sector.morton_hint()) else {
+        return Err(TestError::Read);
+    };
+    assert_eq!(payload.bytes.as_ptr() as usize, pointer);
+    assert_eq!(payload.bytes.len() as u64, 24);
+    assert_eq!(payload.sector, sector);
+    assert_eq!(
+        payload.bytes,
+        MockCellIo::payload(adapter.source().get(sector).ok_or(TestError::Read)?)
+    );
+    assert!(adapter.stats().is_balanced());
+    Ok(())
+}
+
+/// Tokens are monotone, never reused, and a cancelled token retires once.
+#[test]
+fn tokens_are_never_reused_after_a_cancel() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 2, 0, 0);
+    let mut adapter = single(sector, 96, 8, 4)?;
+
+    let first = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    assert_eq!(adapter.pending_tokens(), vec![first]);
+    assert!(adapter.cancel(first));
+    assert!(!adapter.cancel(first));
+    assert!(adapter.pending_tokens().is_empty());
+    assert_eq!(adapter.stats().cancelled, 1);
+
+    let second = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    assert_ne!(first, second);
+    assert_eq!(second, first.saturating_add(1));
+
+    // A retired token is reported, never silently treated as "still pending".
+    assert!(matches!(
+        adapter.poll(first),
+        Some(Err(StreamingCellIoAdapterError::UnknownToken(token))) if token == first
+    ));
+    Ok(())
+}
+
+/// A sector without request metadata fails before the backend is touched.
+#[test]
+fn a_missing_request_never_reaches_the_backend() -> Result<(), TestError> {
+    let mut adapter = StreamingCellIoAdapter::new(MockCellIo::new(2), CellRequestTable::new());
+    let sector = SectorId::new(0, 3, 0, 0);
+
+    assert!(matches!(
+        adapter.submit(sector),
+        Err(StreamingCellIoAdapterError::Request(MissingCellRequest { sector: reported }))
+            if reported == sector
+    ));
+    assert!(adapter.backend().started_tags().is_empty());
+    assert_eq!(adapter.stats().submitted, 0);
+    assert_eq!(adapter.stats().pending, 0);
+    Ok(())
+}
+
+/// A request source that returns another sector's request is rejected.
+#[test]
+fn a_request_for_another_sector_is_rejected() -> Result<(), TestError> {
+    /// Source that answers every sector with the same foreign request.
+    struct ForeignSource(CellReadRequest);
+
+    impl CellRequestSource for ForeignSource {
+        type Error = MissingCellRequest;
+
+        fn request_for(&self, _sector: SectorId) -> Result<CellReadRequest, Self::Error> {
+            Ok(self.0)
+        }
+    }
+
+    let requested = SectorId::new(0, 4, 0, 0);
+    let reported = SectorId::new(0, 5, 0, 0);
+    let mut adapter =
+        StreamingCellIoAdapter::new(MockCellIo::new(2), ForeignSource(manifest(reported, 8, 4)?));
+
+    assert!(matches!(
+        adapter.submit(requested),
+        Err(StreamingCellIoAdapterError::SectorMismatch {
+            requested: asked,
+            reported: answered,
+        }) if asked == requested && answered == reported
+    ));
+    assert!(adapter.backend().started_tags().is_empty());
+    Ok(())
+}
+
+/// A per-request backend failure is returned by that token, not swallowed.
+#[test]
+fn a_failed_read_is_returned_by_its_token() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 6, 0, 0);
+    let mut adapter = single(sector, 48, 16, 2)?;
+    adapter.backend_mut().fail_request_for(sector.morton_hint());
+    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+
+    let mut outcome = None;
+    for _ in 0..64 {
+        if let Some(observed) = adapter.poll(token) {
+            outcome = Some(observed);
+            break;
+        }
+    }
+    let Some(outcome) = outcome else {
+        return Err(TestError::Read);
+    };
+    // The failure is attributed to this token's read, not to another sector.
+    assert!(matches!(
+        outcome,
+        Err(StreamingCellIoAdapterError::Backend(MockError::Provider))
+    ));
+    assert_eq!(adapter.stats().failed, 1);
+    assert_eq!(adapter.stats().pending, 0);
+    assert_eq!(adapter.stats().delivered, 0);
+    assert!(matches!(
+        adapter.poll(token),
+        Some(Err(StreamingCellIoAdapterError::UnknownToken(retired))) if retired == token
+    ));
+    Ok(())
+}
+
+/// A backend-level error is latched and delivered, never turned into `None`.
+#[test]
+fn a_backend_error_is_latched_and_delivered() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 7, 0, 0);
+    let mut adapter = single(sector, 96, 8, 3)?;
+    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    adapter.backend_mut().fail_next_poll();
+
+    assert!(matches!(
+        adapter.poll(token),
+        Some(Err(StreamingCellIoAdapterError::Backend(
+            MockError::Provider
+        )))
+    ));
+    assert_eq!(adapter.stats().backend_errors, 1);
+    assert_eq!(adapter.stats().failed, 1);
+    assert_eq!(adapter.stats().pending, 0);
+    assert!(adapter.stats().is_balanced());
+    Ok(())
+}
+
+/// Cancelling an in-flight read retires the token and drains its terminal.
+#[test]
+fn cancelling_an_in_flight_read_drains_its_terminal() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 8, 0, 0);
+    let mut adapter = single(sector, 96, 8, 4)?;
+    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    assert!(adapter.cancel(token));
+
+    // The backend honours the cancellation, so its admission slot is free again
+    // without anybody having to poll the retired token.
+    assert_eq!(adapter.backend().cancel_calls(), 1);
+    assert_eq!(adapter.backend().in_flight(), 0);
+    assert!(adapter.stats().is_balanced());
+    assert!(adapter.buffered_tokens().is_empty());
+    Ok(())
+}
+
+/// The terminal a cancellation retires is counted, not silently dropped.
+#[test]
+fn a_cancelled_read_terminal_is_counted_as_an_orphan() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 9, 0, 0);
+    let mut adapter = single(sector, 96, 8, 4)?;
+    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    assert_eq!(adapter.stats().orphan_terminals, 0);
+
+    // `cancel` retires the token first and cancels the request afterwards, so the
+    // cancellation terminal the backend parks has no token left: it is
+    // accounted as an orphan instead of being applied to a live read.
+    assert!(adapter.cancel(token));
+    assert_eq!(adapter.stats().orphan_terminals, 1);
+    assert_eq!(adapter.stats().terminals_drained, 1);
+    assert!(adapter.buffered_tokens().is_empty());
+    assert_eq!(adapter.backend().in_flight(), 0);
+    Ok(())
+}
+
+/// Two identical tick sequences produce field-identical results.
+#[test]
+fn identical_runs_produce_identical_results() -> Result<(), TestError> {
+    let first = scenario()?;
+    let second = scenario()?;
+
+    assert_eq!(first.ticks, second.ticks);
+    assert_eq!(first.adapter, second.adapter);
+    assert_eq!(first.facade, second.facade);
+    assert_eq!(first.started, second.started);
+    assert_eq!(first.submitted, second.submitted);
+    assert_eq!(first.completed, second.completed);
+    assert_eq!(first.committed, second.committed);
+    assert_eq!(first.low_commits, second.low_commits);
+    assert_eq!(first.low_worst_gap, second.low_worst_gap);
+    assert_eq!(first.orphans, second.orphans);
+    Ok(())
+}
+
+/// Number of demanded cells of the end-to-end scenario.
+const CELLS: i64 = 8;
+/// Polls one backend leg needs before it reports its payload.
+///
+/// Wide enough that a leg is still in flight when the flood of more urgent cells
+/// arrives, which is the situation the anti-starvation path exists for.
+const CHUNKS: u8 = 8;
+/// Ticks the scenario runs.
+const TICKS: usize = 60;
+/// Ticks that demand only the two least urgent cells before the flood.
+const WARMUP: usize = 2;
+/// Requests that rank ahead of the least urgent cell in the facade.
+const QUEUED_AHEAD: u32 = 7;
+
+/// Sector of the `index`-th scenario cell.
+fn cell(index: i64) -> SectorId {
+    SectorId::new(0, index, 0, 0)
+}
+
+/// Stream priority of the `index`-th scenario cell.
+///
+/// The scores mirror the driver's lanes: the observer neighbourhood floods the
+/// facade with `Critical` work, one cell is `Urgent`, and the far cells are
+/// `Normal`, which is the population the anti-starvation path has to protect.
+fn priority(index: i64) -> u32 {
+    match index {
+        0 | 1 => 96,
+        2 => 48,
+        _ => 8,
+    }
+}
+
+/// First occurrence order of `order`, without repeats.
+fn first_occurrences(order: &[SectorId]) -> Vec<SectorId> {
+    let mut seen = BTreeSet::new();
+    let mut firsts = Vec::new();
+    for sector in order {
+        if seen.insert(*sector) {
+            firsts.push(*sector);
+        }
+    }
+    firsts
+}
+
+/// Observation of one full scenario run.
+#[derive(Debug)]
+struct Outcome {
+    ticks: Vec<StreamingTickStats>,
+    started: Vec<u64>,
+    submitted: Vec<SectorId>,
+    completed: Vec<SectorId>,
+    committed: Vec<SectorId>,
+    low_commits: Vec<u64>,
+    low_worst_gap: u64,
+    adapter: StreamingCellIoStats,
+    facade: PreemptStats,
+    orphans: u64,
+    backend_legs: usize,
+}
+
+/// Runs the deterministic scenario: the first [`WARMUP`] ticks demand only the
+/// two least urgent cells, the remaining ticks demand every cell, and finally
+/// everything is evicted and the backend is drained.
+fn scenario() -> Result<Outcome, TestError> {
+    let sectors: Vec<SectorId> = (0..CELLS).map(cell).collect();
+    let mut table = CellRequestTable::new();
+    for index in 0..CELLS {
+        table.insert(manifest(
+            cell(index),
+            priority(index),
+            8 + index.unsigned_abs(),
+        )?);
+    }
+
+    let mut world = World::new();
+    let mut ledger = SceneTreeLedger::new();
+    let mut host = SceneEcsHost::new(&mut world, Cells);
+    for sector in &sectors {
+        if SceneHost::load_cell(&mut host, *sector).is_err() {
+            return Err(TestError::Load);
+        }
+    }
+
+    let mock = Rc::new(RefCell::new(MockCellIo::new(CHUNKS)));
+    let backend = PreemptiveCellIo::new(
+        SharedCellIo(Rc::clone(&mock)),
+        // A window narrower than the demanded set is what forces the facade to
+        // choose, which is the situation the adapter has to survive.
+        PreemptLimits::new(16, 2),
+    );
+    let adapter = StreamingCellIoAdapter::new(backend, table);
+    let config = StreamingTickConfig::new(
+        ObserverPose::new(cell(0)),
+        StreamingDemandRules::new(1, 4),
+        StreamingTickBudget::new(8, 4, 4),
+    );
+    let mut driver = StreamingTickDriver::new(host, &mut ledger, Trees, adapter, config);
+    let mut hook = NoopPhysicsHook;
+
+    let mut ticks = Vec::with_capacity(TICKS);
+    let mut submitted = Vec::new();
+    let mut completed = Vec::new();
+    let mut committed = Vec::new();
+    let low = cell(CELLS - 1);
+    let mut low_commits = Vec::new();
+    let warmup: Vec<SectorId> = vec![cell(CELLS - 2), cell(CELLS - 1)];
+    for tick_index in 0..TICKS {
+        // The two least urgent cells start first, so the flood of more urgent
+        // demand arrives while their legs are still running.
+        let demanded = if tick_index < WARMUP {
+            &warmup
+        } else {
+            &sectors
+        };
+        let report = driver
+            .tick(demanded, &[], NestedSpawnLimits::default(), &mut hook)
+            .map_err(|_| TestError::Tick)?;
+        let stats = report.stats;
+        if stats.committed.contains(&low) {
+            low_commits.push(stats.tick);
+        }
+        submitted.extend(stats.submitted.iter().copied());
+        completed.extend(stats.completed.iter().copied());
+        committed.extend(stats.committed.iter().copied());
+        ticks.push(stats);
+    }
+
+    // Evict every sector: the driver cancels every token it still holds.
+    driver
+        .tick(&[], &[], NestedSpawnLimits::default(), &mut hook)
+        .map_err(|_| TestError::Tick)?;
+    for _ in 0..256 {
+        if mock.borrow().in_flight() == 0 {
+            break;
+        }
+        driver.io_mut().drain_terminals();
+    }
+
+    let adapter_stats = driver.io().stats();
+    let facade_stats = driver.io().backend().stats();
+    let started = mock.borrow().started_tags();
+    let backend_legs = mock.borrow().in_flight();
+    // Starvation is a latency property, so the scenario measures the worst
+    // observed wait of the least urgent cell rather than one completion.
+    let mut low_worst_gap = low_commits.first().copied().unwrap_or(0);
+    for pair in low_commits.windows(2) {
+        low_worst_gap = low_worst_gap.max(pair[1] - pair[0]);
+    }
+    Ok(Outcome {
+        ticks,
+        started,
+        submitted,
+        completed,
+        committed,
+        low_commits,
+        low_worst_gap,
+        adapter: adapter_stats,
+        facade: facade_stats,
+        orphans: mock.borrow().cancel_calls() as u64,
+        backend_legs,
+    })
+}
+
+/// End-to-end: three-lane preemption, deterministic result set, bounded
+/// completion of the least urgent cell and no leaked token.
+#[test]
+fn preemptive_streaming_tick_is_bounded_and_leak_free() -> Result<(), TestError> {
+    let outcome = scenario()?;
+    let sectors: BTreeSet<SectorId> = (0..CELLS).map(cell).collect();
+
+    // ① The facade really arbitrated: it preempted running legs and re-queued
+    //    them, and the completion order is not the submission order.
+    assert!(
+        outcome.facade.preemptions > 0,
+        "no preemption recorded: {facade:?}",
+        facade = outcome.facade
+    );
+    assert!(
+        outcome.facade.restarts > 0,
+        "no preempted leg was re-queued: {facade:?}",
+        facade = outcome.facade
+    );
+
+    // A cell submitted after another one finished before it: the lanes, not the
+    // submission order, decide who finishes first.
+    let submitted_at = first_occurrences(&outcome.submitted);
+    let mut earlier_submissions: Vec<usize> = Vec::new();
+    let mut overtaken = false;
+    for sector in first_occurrences(&outcome.completed) {
+        let position = submitted_at
+            .iter()
+            .position(|submitted| *submitted == sector)
+            .ok_or(TestError::Read)?;
+        if earlier_submissions
+            .iter()
+            .any(|earlier| *earlier > position)
+        {
+            overtaken = true;
+            break;
+        }
+        earlier_submissions.push(position);
+    }
+    assert!(
+        overtaken,
+        "no later-submitted cell overtook an earlier one: submitted {submitted:?}, \
+         completed {completed:?}",
+        submitted = &submitted_at[..submitted_at.len().min(8)],
+        completed = &outcome.completed[..outcome.completed.len().min(8)],
+    );
+
+    // ② The result set is deterministic even though the completion order is not
+    //    the submission order: every demanded cell committed.
+    let committed: BTreeSet<SectorId> = outcome.committed.iter().copied().collect();
+    assert_eq!(committed, sectors);
+    assert_ne!(outcome.completed, outcome.submitted);
+
+    // ③ The least urgent cell keeps being served: under the flood its worst
+    //    observed wait stays inside the facade's published completion bound, and
+    //    it is served more than once, so the bound is not satisfied by a single
+    //    lucky completion.
+    let policy = PreemptPolicy::default();
+    let bound = policy.completion_bound(QUEUED_AHEAD, u64::from(CHUNKS));
+    assert!(
+        outcome.low_commits.len() >= 2,
+        "least urgent cell committed {} times within {TICKS} ticks",
+        outcome.low_commits.len()
+    );
+    assert!(
+        outcome.low_worst_gap <= bound,
+        "least urgent cell waited {} ticks between commits (first commit tick {}), \
+         bound is {bound}: commits {:?}",
+        outcome.low_worst_gap,
+        outcome.low_commits.first().copied().unwrap_or(0),
+        outcome.low_commits,
+    );
+
+    // ④ Token bookkeeping: every submitted token retired exactly once, and the
+    //    three counters account for every token.
+    assert!(
+        outcome.adapter.is_balanced(),
+        "adapter: {stats:?}",
+        stats = outcome.adapter
+    );
+    assert_eq!(
+        outcome.adapter.submitted,
+        outcome.adapter.completed + outcome.adapter.cancelled + outcome.adapter.failed
+    );
+    // Every token either delivered a payload or was retired before delivering.
+    assert!(outcome.adapter.delivered <= outcome.adapter.completed);
+    assert!(outcome.orphans > 0, "eviction never reached the backend");
+    assert!(
+        outcome.backend_legs < 2,
+        "backend still holds {} legs",
+        outcome.backend_legs
+    );
+    Ok(())
+}
+
+/// Marker component carried by every cell entity of the fixture provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CellMarker(u32);
+
+impl Component for CellMarker {}
+
+/// Cell-side fixture provider of the streaming tick driver.
+struct Cells;
+
+impl Cells {
+    /// Plan of one single-entity cell.
+    fn cell_plan() -> InstantiationPlan {
+        InstantiationPlan {
+            entity_count: 1,
+            groups: vec![ArchetypeGroup::new(
+                ArchetypeSignature::default(),
+                vec![LocalEntityId::new(0)].into_boxed_slice(),
+                Box::new([]),
+            )]
+            .into_boxed_slice(),
+            entity_valued_fields: Box::new([]),
+            hierarchy: Box::new([]),
+            reserved_local_base: LocalEntityId::RESERVED_BASE,
+        }
+    }
+
+    /// Spawns one cell carrying `marker` and attaches its instance anchor.
+    fn spawn(world: &mut World, sector: SectorId, marker: u32) -> Result<SceneSpawn, ()> {
+        let spawn = spawn_typed_plan(
+            world,
+            &Self::cell_plan(),
+            TypedSpawnPlan::new().with_bundle(LocalEntityId::new(0), CellMarker(marker)),
+        )
+        .map_err(|_| ())?;
+        spawn
+            .attach_instance(
+                world,
+                StableGuid::from_u128(sector.morton_hint() as u128 + u128::from(marker)),
+                ResidencyTier::Streamed,
+            )
+            .map_err(|_| ())?;
+        Ok(spawn)
+    }
+}
+
+impl SceneEcsProvider for Cells {
+    type Error = ();
+
+    fn spawn_cell(
+        &mut self,
+        world: &mut World,
+        sector: SectorId,
+    ) -> Result<SceneSpawn, Self::Error> {
+        Self::spawn(world, sector, 7)
+    }
+
+    fn stage_cell_reload(
+        &mut self,
+        world: &mut World,
+        sector: SectorId,
+        _previous: &SceneSpawn,
+        _previous_instance: &SceneInstance,
+    ) -> Result<SceneSpawn, Self::Error> {
+        Self::spawn(world, sector, 70)
+    }
+
+    fn transition_residency(
+        &mut self,
+        _world: &mut World,
+        _residency_id: u64,
+        _sector: SectorId,
+        _local: LocalEntityId,
+        _entity: prism_ecs::entity::Entity,
+        _from: prism_world_residency::ResidencyState,
+        _to: prism_world_residency::ResidencyState,
+    ) -> Result<(), Self::Error> {
+        Err(())
+    }
+
+    fn persistence_objects(
+        &mut self,
+        _sector: SectorId,
+    ) -> Result<Vec<WorldPersistentId>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn scene_persistence_restore_layout(
+        &mut self,
+        _sector: SectorId,
+    ) -> Result<Option<ScenePersistenceRestoreLayout>, Self::Error> {
+        Ok(None)
+    }
+
+    fn capture_scene_persistence(
+        &mut self,
+        _world: &World,
+        _sector: SectorId,
+        _prior: &prism_world_persist::WorldState,
+        _next_sequence: u64,
+    ) -> Result<ScenePersistenceCapture, Self::Error> {
+        // The driver only captures when it owns a persistence log, which this
+        // fixture does not install.
+        Err(())
+    }
+
+    fn replay_cell_persistence(
+        &mut self,
+        _world: &mut World,
+        _sector: SectorId,
+        _states: &[CellPersistenceState],
+        _scene_snapshot: Option<&SceneInstancePersistence>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// Tree-side fixture: the scenario demands no nested candidates.
+struct Trees;
+
+impl NestedSceneProvider for Trees {
+    fn template(&self, _guid: StableGuid) -> Option<&SceneTemplate> {
+        None
+    }
+
+    fn typed_plan(&self, _guid: StableGuid) -> Result<TypedSpawnPlan, NestedProviderError> {
+        Err(NestedProviderError::Unavailable)
+    }
+
+    fn replay_instance_overrides(
+        &self,
+        _world: &mut World,
+        _template: StableGuid,
+        _previous: &SceneInstance,
+        _replacement: &SceneSpawn,
+    ) -> Result<(), NestedProviderError> {
+        Ok(())
+    }
+}
+
+/// The adapter drives the shared-priority facade without any change.
+#[cfg(feature = "tasks")]
+#[test]
+fn the_tasks_shared_priority_facade_is_drivable() -> Result<(), TestError> {
+    let sector = SectorId::new(0, 10, 0, 0);
+    let mut table = CellRequestTable::new();
+    table.insert(manifest(sector, 96, 8)?);
+    let backend =
+        PreemptiveCellIo::with_shared_priority(MockCellIo::new(3), PreemptLimits::new(8, 2));
+    let mut adapter = StreamingCellIoAdapter::new(backend, table);
+    assert!(adapter.backend().retains_priority());
+
+    let token = adapter.submit(sector).map_err(|_| TestError::Read)?;
+    let Some(payload) = drive(&mut adapter, token)? else {
+        return Err(TestError::Read);
+    };
+    assert_eq!(payload.sector, sector);
+    assert_eq!(payload.bytes.len() as u64, 8);
+    assert!(adapter.stats().is_balanced());
+    Ok(())
+}

@@ -144,6 +144,8 @@ mod reactor_cell_io;
 mod residency_proxy_host;
 #[cfg(feature = "std")]
 mod scheduled_io;
+#[cfg(feature = "streaming_tick")]
+mod streaming_io_adapter;
 #[cfg(feature = "tasks")]
 mod task_cell_io;
 #[cfg(feature = "std")]
@@ -171,6 +173,9 @@ mod reactor_cell_io_tests;
 mod residency_proxy_host_tests;
 #[cfg(all(test, feature = "std"))]
 mod scheduled_io_tests;
+#[cfg(all(test, feature = "streaming_tick"))]
+#[path = "../text/unit/streaming_io_adapter.rs"]
+mod streaming_io_adapter_tests;
 #[cfg(all(test, feature = "tasks"))]
 mod task_cell_io_tests;
 
@@ -210,6 +215,11 @@ pub use reactor_cell_io::ReactorCellIo;
 pub use residency_proxy_host::{ResidencyProxySceneHost, ResidencyProxySceneHostError};
 #[cfg(feature = "std")]
 pub use scheduled_io::ScheduledCellIo;
+#[cfg(feature = "streaming_tick")]
+pub use streaming_io_adapter::{
+    CellRequestSource, CellRequestTable, MissingCellRequest, StreamingCellIoAdapter,
+    StreamingCellIoAdapterError, StreamingCellIoStats, MAX_TERMINALS_PER_POLL,
+};
 #[cfg(feature = "tasks")]
 pub use task_cell_io::TaskCellIo;
 #[cfg(feature = "std")]
