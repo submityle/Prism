@@ -386,3 +386,46 @@ CPU 树用 `[f32; 3]` 存包围盒与中心。WGSL 把聚合体对齐到 16 字�
 - 这条差**已经吃掉 GI 直射类 D1 容差预算的 ~2.5e-3**，未来任何收紧都会先撞它。
 - 根治要 `RayHitAttributeRecord` 携带 specular 参数（ABI 改动），属于独立任务，不在本轮。
 - 因此 D2 的门拆成两半：**能精确成立的一侧**（Metal vs 产品 BSDF `≤1e-4`，实测 2.38e-7）+ **机制不变量**（偏移必须是白 offset：三通道 `hi/lo < 1.05` 且落在 `5e-4..1e-3`，天花板 3e-3）。有人动了 OpenPBR 的 base diffuse，不变量会先炸——**炸的时候不要放宽这两个界**。
+
+## 15. 2026-12-30 检查点（七）：区域光阴影的 PCSS 变核
+
+§14.1 记下的限制是「penumbra 带宽 ~0.3 m，几何真值 ~4 m」——3×3 固定核 + 32 texel 上限把半影压成了一条线。本节把它换成真正的 PCSS：**先估遮挡物深度，再按 `radius·(receiver−blocker)/blocker` 选核半径**。
+
+### 15.1 缺的不是核，是搜索半径
+
+旧实现只在接收者自己的光柱里搜索 2 texel，那个邻域**永远看不到**造成长半影的遮挡物——所以换更大核只会把亮区糊平，长不出轮廓。`1570a48e19` 把搜索半径改成
+
+```
+clamp(emitter_radius / texel_at_receiver, 2, min(512, 0.5 * resolution))
+```
+
+其中 `texel_at_receiver` 由接收者深度反投影得到。这是本轮唯一"改一行就打开一档质量"的修正：搜索半径从此由光源尺寸决定，而不是跟着 PCF 核走。
+
+其余三处：
+
+- WGSL 新增 `shadow_area_penumbra_width`，逐行转写 CPU 的 `shadow_area::penumbra_width`（同样的非有限三连守卫、同样的 `1e-3`/`1e-4` 下限、同样的 `min(·, 4r)` 上限）。
+- 钳制写成具名分支 `select(requested_texels, max_texels, requested_texels > max_texels)`，并用 `PenumbraKernel { width, texels, clamped }` 把 clamp 显式上报——**宽度值永不被钳，钳的只是 tap 覆盖范围**，否则诊断会把"截断"读成"物理上更窄"。
+- `SHADOW_AREA_MAX_PCF_TEXELS` 32 → 512（= 半张 1024 atlas），shader 内再取 `min(该值, 0.5 * resolution)`。
+
+预算：每盏受阴影 area 光 = 8 tap blocker 搜索 + 16 tap Vogel 盘核 = 24；`SHADOW_AREA_PIXEL_BUDGET = 4` ⇒ `SHADOW_AREA_TAP_BUDGET = 96`，同时进 `ShadowDiagnostics::area_taps_per_pixel` 与 `RenderFrameStats::area_shadow_tap_budget_per_pixel`。**没有新增 bind group / sampled texture / storage buffer**，`lighting_gpu.rs` 一行未改。
+
+### 15.2 证据：带宽从 0.3 m 到 2.0 m，且随遮挡物高度单调
+
+同一 D2 夹具（rect 4×4 发射体 @ y=4、blocker 2.4×2.4 @ y=2、地面 y=0、128 px target），按 `ratio = blocked/open` 的第一个 >0.05 与最后一个 <0.95 之间量带宽：
+
+| 帧 | 解析真值 | 实测带宽 |
+| --- | --- | --- |
+| 改前（3×3 固定核） | 1.41 m 斜坡（0.99→3.81 m） | **0.3 m** |
+| 改后 主帧（blocker @ y=2） | 1.41 m | **2.0 m**（1.4→0.0625、1.7–1.9→0.25、2.3/2.4→0.5 正中 2.4 m 轮廓、3.4→0.9375、3.5 起 1.0） |
+| 改后 近阻挡帧（blocker @ y=1） | 0.47 m | **0.5 m**（1.4→0.1875、1.6→0.5、2.0 起 1.0） |
+
+即 6.7× 变宽、`low_bandwidth < bandwidth − 0.5` 成立、crossing 落在 2.4 ± 0.3 m、umbra 中心 ratio 0.0（断言 <0.02）、x=3.9 处 >0.98、全程单调。blocker 移出 slab 那帧与 open 帧逐位相同（`caster_draws = 1` 证明被 slab 裁掉）。
+
+D1：`-- shadow` **66 passed**（`shadow_area_mirror` 8 条含 policy 逐位 770 组、kernel 转换与 clamp 上报、几何斜坡 umbra 逐位 0.0、`uv=1.0 → 0.948` vs 真值 0.95、tap 预算 8/16/96）；`prism_render_architecture -- shadow_area` **15 passed**（新增 `penumbra_kernel_converts_to_texels_and_reports_its_clamp`）。
+
+### 15.3 仍然承认的四条
+
+1. **GPU 逐像素钳制次数无法计数**：不新增 storage buffer 的红线下没有计数器，shader 只能上报所施加的上限；精确计数在 CPU 镜像的 `PenumbraKernel::clamped` 里做。
+2. 半影超过 512 texel（半张 atlas）的接收器仍会被钳成比物理更窄的阴影——诊断可见，无法避免。
+3. area map 在接收者处只覆盖 ±4 m；更大/更远的接收器斜坡会被 map 窗口截断（`uv` 越界走既有 `inside = false ⇒ 1.0`）。
+4. 16 tap 让覆盖率以 1/16 阶梯量化，圆盘与直线斜坡模型最多差 ~0.06（D1 容差 0.2，D2 单调断言 +1e-3）。
