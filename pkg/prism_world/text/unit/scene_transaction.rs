@@ -18,16 +18,18 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
+use core::cell::RefCell;
 
 use prism_asset::StableGuid;
 use prism_ecs::component::Component;
 use prism_ecs::entity::Entity;
 use prism_ecs::world::World;
 use prism_scene::{
-    spawn_nested_typed, spawn_typed_plan, ArchetypeGroup, ArchetypeSignature, InstantiationPlan,
-    LocalEntityId, NestedInstantiateError, NestedProviderError, NestedSceneProvider, NestedSlot,
-    NestedSpawnLimits, ResidencyTier, SceneInstance, SceneInstancePersistence, SceneSpawn,
-    SceneTemplate, TypedSpawnPlan,
+    abandoned_nested_stage_leaks, spawn_nested_typed, spawn_typed_plan, ArchetypeGroup,
+    ArchetypeSignature, InstantiationPlan, LocalEntityId, NestedInstantiateError,
+    NestedProviderError, NestedSceneProvider, NestedSlot, NestedSpawnLimits, NestedStageLeaks,
+    ResidencyTier, SceneInstance, SceneInstancePersistence, SceneSpawn, SceneTemplate,
+    SceneTreeSpawn, TypedSpawnPlan,
 };
 use prism_world::{
     CellPersistenceState, SceneEcsHost, SceneEcsHostError, SceneEcsProvider, SceneHost,
@@ -300,12 +302,35 @@ impl SceneEcsProvider for Cells {
     }
 }
 
+/// What [`Trees::replay_instance_overrides`] saw on one staged instance.
+///
+/// The callback receives `&mut World`, so it is the fixture's stand-in for a
+/// production despawn hook that re-enters the world in the middle of the
+/// transaction: it is the only place from which the pre-publication window can
+/// be observed at all.
+struct CallbackObservation {
+    /// Template of the instance whose overrides are being replayed.
+    template: StableGuid,
+    /// `World::entity_count()` at callback time.
+    entity_count: u32,
+    /// Number of entities the test asked the callback to watch.
+    watched_total: usize,
+    /// How many of them were still live.
+    watched_alive: usize,
+    /// Whether the staged replacement root already existed.
+    staged_root_alive: bool,
+}
+
 /// Tree-side fixture: templates `1 -> [2]`, `2` leaf, `3` leaf. Template `1`
 /// spans two entities, so a partially published tree is visible through
 /// `World::entity_count`.
 struct Trees {
     templates: BTreeMap<StableGuid, SceneTemplate>,
     fail_replay_for: Option<StableGuid>,
+    /// Entities the callback must find alive; empty in the pre-existing tests.
+    watch: RefCell<Vec<Entity>>,
+    /// Callback observations, in call order.
+    observed: RefCell<Vec<CallbackObservation>>,
 }
 
 impl Trees {
@@ -320,6 +345,8 @@ impl Trees {
                 return Self {
                     templates: BTreeMap::new(),
                     fail_replay_for: None,
+                    watch: RefCell::new(Vec::new()),
+                    observed: RefCell::new(Vec::new()),
                 };
             };
             templates.insert(guid(id), template);
@@ -327,6 +354,8 @@ impl Trees {
         Self {
             templates,
             fail_replay_for: None,
+            watch: RefCell::new(Vec::new()),
+            observed: RefCell::new(Vec::new()),
         }
     }
 
@@ -337,6 +366,18 @@ impl Trees {
         ledger: &mut SceneTreeLedger,
         id: u128,
     ) -> Option<(SceneTreeKey, Entity)> {
+        let (key, entities) = self.install_all(world, ledger, id)?;
+        Some((key, *entities.first()?))
+    }
+
+    /// Spawns one nested tree and returns its key plus every entity the tree
+    /// owns, so a test can watch the whole generation.
+    fn install_all(
+        &self,
+        world: &mut World,
+        ledger: &mut SceneTreeLedger,
+        id: u128,
+    ) -> Option<(SceneTreeKey, Vec<Entity>)> {
         let template = self.templates.get(&guid(id))?;
         let tree = spawn_nested_typed(
             world,
@@ -346,9 +387,44 @@ impl Trees {
             NestedSpawnLimits::default(),
         )
         .ok()?;
-        let root = tree.root.root?;
-        Some((ledger.register(guid(id), tree), root))
+        let entities = owned_entities(self, &tree, guid(id));
+        let key = ledger.register(guid(id), tree);
+        Some((key, entities))
     }
+}
+
+/// Collects every entity one nested tree owns, including its nested children.
+///
+/// Each fixture template plans a fixed entity count, so the count is resolved
+/// through the provider's own template table rather than guessed.
+fn owned_entities(trees: &Trees, tree: &SceneTreeSpawn, template: StableGuid) -> Vec<Entity> {
+    let mut entities = Vec::new();
+    let locals = trees
+        .templates
+        .get(&template)
+        .map_or(0, SceneTemplate::entity_count);
+    for local in 0..locals {
+        if let Some(entity) = tree.root.resolve(LocalEntityId::new(local)) {
+            entities.push(entity);
+        }
+    }
+    if entities.is_empty() {
+        entities.extend(tree.root.root);
+    }
+    for child in &tree.children {
+        entities.extend(owned_entities(trees, &child.tree, child.template));
+    }
+    entities
+}
+
+/// Returns `(stages, instances)` by which the process-wide abandoned-stage
+/// counter grew, so every test can assert "this path abandoned nothing".
+fn leak_delta(before: NestedStageLeaks) -> (usize, usize) {
+    let after = abandoned_nested_stage_leaks();
+    (
+        after.stages.saturating_sub(before.stages),
+        after.instances.saturating_sub(before.instances),
+    )
 }
 
 impl NestedSceneProvider for Trees {
@@ -377,6 +453,24 @@ impl NestedSceneProvider for Trees {
     ) -> Result<(), NestedProviderError> {
         if self.fail_replay_for == Some(template) {
             return Err(NestedProviderError::Unavailable);
+        }
+        // The world is exclusively borrowed here, so this is the only point from
+        // which the transaction's pre-publication state can be observed at all.
+        // Record it instead of asserting, so the test can report every field.
+        {
+            let watch = self.watch.borrow();
+            if !watch.is_empty() {
+                self.observed.borrow_mut().push(CallbackObservation {
+                    template,
+                    entity_count: world.entity_count(),
+                    watched_total: watch.len(),
+                    watched_alive: watch
+                        .iter()
+                        .filter(|entity| world.contains(**entity))
+                        .count(),
+                    staged_root_alive: replacement.root.is_some_and(|root| world.contains(root)),
+                });
+            }
         }
         let root = replacement.root.ok_or(NestedProviderError::Unavailable)?;
         let mut marker = world
@@ -961,4 +1055,357 @@ fn pending_reload_entry_point_drives_the_same_transaction() {
     assert!(host.world().contains(old_one));
     assert!(ledger.pending_invalidations().is_empty());
     assert_eq!(ledger.len(), 2);
+}
+
+#[test]
+fn previous_trees_stay_resolvable_inside_the_provider_callback() {
+    let first = sector(80);
+    let second = sector(81);
+    let (mut world, trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    let three = trees.install_all(&mut world, &mut ledger, 3);
+    assert!(one.is_some() && three.is_some(), "tree fixture must spawn");
+    let (Some((key_one, old_one)), Some((key_three, old_three))) = (one, three) else {
+        return;
+    };
+    assert_eq!(
+        old_one.len(),
+        4,
+        "template 1 owns two entities plus the two of its nested template 2"
+    );
+    assert_eq!(old_three.len(), 2, "template 3 plans two entities");
+    assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+    let mut watched = old_one.clone();
+    watched.extend(old_three.iter().copied());
+    *trees.watch.borrow_mut() = watched;
+
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    for sector in [first, second] {
+        assert!(SceneHost::load_cell(&mut host, sector).is_ok());
+    }
+    let before = host.world().entity_count();
+    let candidates = ledger.candidates();
+    let result = host.reload_cells_and_trees_atomic(
+        &[first, second],
+        &mut ledger,
+        &candidates,
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert!(result.is_ok(), "unified reload must commit: {result:?}");
+
+    let observed = trees.observed.borrow();
+    assert_eq!(
+        observed.len(),
+        3,
+        "one callback per staged instance: 1, its child 2, and 3"
+    );
+    let mut templates = observed
+        .iter()
+        .map(|seen| seen.template)
+        .collect::<Vec<_>>();
+    templates.sort_unstable();
+    assert_eq!(templates, vec![guid(1), guid(2), guid(3)]);
+    for seen in observed.iter() {
+        assert_eq!(
+            seen.watched_alive, seen.watched_total,
+            "every previous tree entity must still be live during staging"
+        );
+        assert_eq!(
+            seen.watched_total, 6,
+            "every entity of both previous trees must be watched"
+        );
+        assert!(
+            seen.staged_root_alive,
+            "the staged generation must already be live beside it"
+        );
+        assert!(
+            seen.entity_count > before,
+            "the staged generation adds entities: {} <= {before}",
+            seen.entity_count
+        );
+        assert!(
+            seen.entity_count <= before + 8,
+            "only the two staged cells and six staged tree entities may exist: {} > {}",
+            seen.entity_count,
+            before + 8
+        );
+    }
+    drop(observed);
+
+    let new_one = ledger.root(key_one);
+    let new_three = ledger.root(key_three);
+    assert!(new_one.is_some() && new_three.is_some());
+    assert!(new_one != Some(old_one[0]) && new_three != Some(old_three[0]));
+    assert!(host.world().contains(new_one.unwrap_or(old_one[0])));
+    assert_eq!(
+        host.world().entity_count(),
+        before,
+        "publication must not change the entity count"
+    );
+}
+
+#[test]
+fn publication_retires_previous_trees_after_cells_take_ownership() {
+    let first = sector(90);
+    let second = sector(91);
+    let (mut world, trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    let three = trees.install_all(&mut world, &mut ledger, 3);
+    assert!(one.is_some() && three.is_some(), "tree fixture must spawn");
+    let (Some((key_one, old_one)), Some((key_three, old_three))) = (one, three) else {
+        return;
+    };
+    let mut old_trees = old_one.clone();
+    old_trees.extend(old_three.iter().copied());
+    assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    for sector in [first, second] {
+        assert!(SceneHost::load_cell(&mut host, sector).is_ok());
+    }
+    let old_cells = [
+        host.loaded_cell(first).and_then(|cell| cell.root),
+        host.loaded_cell(second).and_then(|cell| cell.root),
+    ];
+    let before = host.world().entity_count();
+    let candidates = ledger.candidates();
+    let result = host.reload_cells_and_trees_atomic(
+        &[first, second],
+        &mut ledger,
+        &candidates,
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert!(result.is_ok(), "unified reload must commit: {result:?}");
+    let Ok(outcome) = result else {
+        return;
+    };
+    assert_eq!(outcome.trees, candidates);
+
+    // Cells: both sectors switched to a new owner and the old roots are gone.
+    let new_cells = [
+        host.loaded_cell(first).and_then(|cell| cell.root),
+        host.loaded_cell(second).and_then(|cell| cell.root),
+    ];
+    assert!(new_cells.iter().all(|new| match new {
+        Some(root) => host.world().contains(*root),
+        None => false,
+    }));
+    assert!(!new_cells.iter().any(|new| old_cells.contains(new)));
+    assert!(old_cells.iter().all(|old| match old {
+        Some(old) => !host.world().contains(*old),
+        None => true,
+    }));
+
+    // Trees: every previous entity is gone, the staged generation owns the key
+    // and still resolves to the template it was generated from.
+    for old in old_trees.iter() {
+        assert!(
+            !host.world().contains(*old),
+            "previous tree entity survived"
+        );
+    }
+    for (key, template) in [(key_one, guid(1)), (key_three, guid(3))] {
+        let root = ledger.root(key);
+        assert!(root.is_some(), "the staged tree must own its key");
+        let Some(root) = root else { continue };
+        assert!(host.world().contains(root));
+        assert!(!old_trees.contains(&root), "the staged tree must be new");
+        assert_eq!(
+            host.world()
+                .get::<SceneInstance>(root)
+                .map(|seen| seen.template),
+            Some(template)
+        );
+        assert_eq!(
+            host.world().get::<TreeMarker>(root).map(|marker| marker.0),
+            Some(2),
+            "provider overrides must be replayed onto the published tree"
+        );
+    }
+    assert_eq!(ledger.len(), 2);
+    assert!(ledger.pending_invalidations().is_empty());
+    assert_eq!(
+        host.world().entity_count(),
+        before,
+        "both halves must replace in place"
+    );
+}
+
+#[test]
+fn failure_before_cell_publication_keeps_every_previous_tree() {
+    // Case 1: the tree half fails after staging a sibling, so the transaction
+    // must discard the staged cell batch and roll the staged tree back.
+    let first = sector(100);
+    let (mut world, mut trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    let three = trees.install_all(&mut world, &mut ledger, 3);
+    assert!(one.is_some() && three.is_some(), "tree fixture must spawn");
+    let (Some((key_one, old_one)), Some((key_three, old_three))) = (one, three) else {
+        return;
+    };
+    let mut old_trees = old_one.clone();
+    old_trees.extend(old_three.iter().copied());
+    assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+    trees.fail_replay_for = Some(guid(3));
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    assert!(SceneHost::load_cell(&mut host, first).is_ok());
+    let old_cell = host.loaded_cell(first).and_then(|cell| cell.root);
+    let before = host.world().entity_count();
+
+    let result = host.reload_cells_and_trees_atomic(
+        &[first],
+        &mut ledger,
+        &[key_three, key_one],
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    let Err(SceneReloadError::Tree(SceneTreeStageError::Candidate(failure))) = result else {
+        return;
+    };
+    assert_eq!(failure.candidates, vec![key_one, key_three]);
+    assert_eq!(
+        failure.cause,
+        NestedInstantiateError::Provider(NestedProviderError::Unavailable)
+    );
+    assert_eq!(
+        host.provider().stage_attempts,
+        1,
+        "the cell half staged before the tree half failed"
+    );
+    assert_eq!(host.loaded_cell(first).and_then(|cell| cell.root), old_cell);
+    for old in old_trees.iter() {
+        assert!(
+            host.world().contains(*old),
+            "previous tree entity was retired"
+        );
+    }
+    assert_eq!(ledger.root(key_one), Some(old_one[0]));
+    assert_eq!(ledger.root(key_three), Some(old_three[0]));
+    assert_eq!(ledger.len(), 2);
+    assert_eq!(ledger.pending_invalidations(), vec![guid(1), guid(3)]);
+    assert_eq!(host.world().entity_count(), before);
+
+    // Case 2: the cell half fails, so the tree half never stages anything and
+    // every previous tree must still be untouched and resolvable.
+    let second = sector(101);
+    let (mut world, trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    let three = trees.install_all(&mut world, &mut ledger, 3);
+    assert!(one.is_some() && three.is_some(), "tree fixture must spawn");
+    let (Some((key_one, old_one)), Some((key_three, old_three))) = (one, three) else {
+        return;
+    };
+    let mut old_trees = old_one.clone();
+    old_trees.extend(old_three.iter().copied());
+    assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+    let mut host = SceneEcsHost::new(
+        &mut world,
+        Cells {
+            fail_stage_on: Some(2),
+            ..Cells::default()
+        },
+    );
+    for sector in [first, second] {
+        assert!(SceneHost::load_cell(&mut host, sector).is_ok());
+    }
+    let before = host.world().entity_count();
+
+    let result = host.reload_cells_and_trees_atomic(
+        &[first, second],
+        &mut ledger,
+        &[key_one, key_three],
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert_eq!(
+        result,
+        Err(SceneReloadError::Cell(SceneEcsHostError::Provider(())))
+    );
+    assert_eq!(host.provider().stage_attempts, 2);
+    assert!(
+        trees.observed.borrow().is_empty(),
+        "a cell failure must not stage a single tree"
+    );
+    for old in old_trees.iter() {
+        assert!(
+            host.world().contains(*old),
+            "previous tree entity was retired"
+        );
+    }
+    assert_eq!(ledger.root(key_one), Some(old_one[0]));
+    assert_eq!(ledger.root(key_three), Some(old_three[0]));
+    assert_eq!(ledger.len(), 2);
+    assert_eq!(ledger.pending_invalidations(), vec![guid(1), guid(3)]);
+    assert_eq!(host.world().entity_count(), before);
+}
+
+#[test]
+fn no_path_abandons_a_staged_generation() {
+    let first = sector(110);
+    let (mut world, mut trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    let three = trees.install_all(&mut world, &mut ledger, 3);
+    assert!(one.is_some() && three.is_some(), "tree fixture must spawn");
+    let (Some((key_one, _)), Some((key_three, _))) = (one, three) else {
+        return;
+    };
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    assert!(SceneHost::load_cell(&mut host, first).is_ok());
+    let before = host.world().entity_count();
+
+    // Success path, three times over: publication consumes every stage, so the
+    // process-wide abandoned-stage counter must not move.
+    for round in 0..3 {
+        assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+        let leaks = abandoned_nested_stage_leaks();
+        let candidates = ledger.candidates();
+        let result = host.reload_cells_and_trees_atomic(
+            &[first],
+            &mut ledger,
+            &candidates,
+            &trees,
+            NestedSpawnLimits::default(),
+            None,
+        );
+        assert!(result.is_ok(), "round {round} must commit: {result:?}");
+        assert_eq!(
+            leak_delta(leaks),
+            (0, 0),
+            "round {round} abandoned a staged generation"
+        );
+        assert_eq!(host.world().entity_count(), before);
+    }
+
+    // Failure path: template 1 stages, template 3 then fails, so the rollback
+    // must discard the completed stage instead of leaking it.
+    assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+    trees.fail_replay_for = Some(guid(3));
+    let leaks = abandoned_nested_stage_leaks();
+    let result = host.reload_cells_and_trees_atomic(
+        &[first],
+        &mut ledger,
+        &[key_one, key_three],
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(SceneReloadError::Tree(SceneTreeStageError::Candidate(_)))
+        ),
+        "the tree half must fail after staging a sibling: {result:?}"
+    );
+    assert_eq!(
+        leak_delta(leaks),
+        (0, 0),
+        "the rolled-back stage must be discarded, not abandoned"
+    );
+    assert_eq!(host.world().entity_count(), before);
 }

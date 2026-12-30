@@ -18,15 +18,40 @@
 //!    [`SceneEcsHost::stage_cell_batch`](crate::SceneEcsHost), optionally
 //!    against one replayed persistence snapshot shared by the whole batch.
 //! 3. **Stage trees** — every candidate tree is regenerated inside one
-//!    `prism_scene` batch that stages all candidates before retiring any old
-//!    tree and returns every previous tree live if any candidate fails.
-//! 4. **Commit** — the tree ledger switches ownership (tree map, GUID to tree
-//!    IDs reverse index, pending invalidation closure) and then cell ownership
-//!    switches in one registry update. Commit cannot fail.
+//!    `prism_scene` batch built on
+//!    [`prism_scene::stage_nested_replacement`], which is additive: the staged
+//!    generation is complete and live before any old entity is touched, and
+//!    this phase retires nothing. The batch therefore holds one
+//!    [`prism_scene::NestedTreeStage`] per candidate plus its own handle to the
+//!    previous generation.
+//! 4. **Publish** — cell ownership switches first
+//!    ([`SceneEcsHost::publish_staged_cell_batch`](crate::SceneEcsHost)), then
+//!    [`StagedTreeBatch::publish`] installs every staged generation into the
+//!    ledger (tree map, GUID to tree IDs reverse index) and retires every
+//!    previous one, clearing its pending invalidation closure. Neither step can
+//!    fail.
 //!
 //! Any failure before phase 4 despawns every staged cell replacement, restores
 //! every previous tree in candidate order, keeps every pending invalidation and
 //! leaves all previous cell ownership tokens authoritative.
+//!
+//! ## Why cell ownership publishes before the old trees retire
+//!
+//! Phase 4 orders the two swaps as "new cells, then retire old trees", so the
+//! only observable intermediate state is *new cells + previous trees*, and the
+//! previous trees are still complete and still resolvable. Retiring the trees
+//! first would produce the opposite state — *previous cells + dead trees* — in
+//! which the entities every previous cell still names have already been freed.
+//! The asymmetry is deliberate: freeing an entity is the one irreversible step,
+//! so it runs last, after the ownership that could still name it has been
+//! replaced.
+//!
+//! Cells and trees each swap atomically, but they swap one after the other, so a
+//! `NestedSceneProvider::replay_instance_overrides` callback (the production
+//! equivalent of a despawn hook that re-enters the world) observes both
+//! transitions in that order and never an empty one: during phase 3 and during
+//! the cell swap every previous tree is alive and every staged tree is alive
+//! beside it.
 //!
 //! ## Ordering and determinism
 //!
@@ -38,13 +63,17 @@
 //!
 //! ## Known boundary
 //!
-//! `prism_scene` exposes no stage-without-retire tree primitive, so the tree
-//! batch retires previous trees at the end of phase 3 while cells are staged but
-//! not yet published. Only an ECS despawn hook that re-enters the world could
-//! observe that window; it cannot be observed through this host because the
-//! world is exclusively borrowed for the whole transaction. See
-//! `pkg/prism_world/docs/scene_unified_reload_transaction_zh.md` for the
-//! alternative (a stage-only tree primitive in `prism_scene`) and the tradeoff.
+//! `NestedTreeStage::commit` fuses "install the staged generation" with "retire
+//! the previous generation", and it is the only public call that hands over a
+//! staged [`prism_scene::SceneTreeSpawn`]. [`StagedTreeBatch::publish`] therefore
+//! cannot split the tree half into two separately observable steps the way the
+//! cell half is split: it publishes the tree batch tree by tree, and for each
+//! tree the staged generation is already live before that tree's previous
+//! generation dies. A despawn hook still observes one previous generation
+//! progressing to death, which is the same exposure as any single-generation
+//! teardown — never a world with no resolvable generation. See
+//! `pkg/prism_world/docs/scene_unified_reload_transaction_zh.md` §6 for the
+//! remaining boundary.
 
 use crate::scene_host::StagedCellBatch;
 use crate::{SceneEcsHost, SceneEcsHostError, SceneEcsProvider};
@@ -53,8 +82,8 @@ use alloc::vec::Vec;
 use prism_asset::StableGuid;
 use prism_ecs::world::World;
 use prism_scene::{
-    reload_invalidated_nested_trees, NestedInstantiateError, NestedSceneProvider,
-    NestedSpawnLimits, SceneInstance, SceneTreeSpawn,
+    stage_nested_replacement, NestedInstantiateError, NestedSceneProvider, NestedSpawnLimits,
+    NestedTreeStage, SceneInstance, SceneTreeSpawn,
 };
 use prism_world_persist::AppendOnlyLog;
 use prism_world_stream::SectorId;
@@ -151,9 +180,12 @@ pub struct SceneReloadOutcome {
 /// Tree-side participant of a unified reload transaction.
 ///
 /// The ledger owns live nested trees together with the `GUID -> tree IDs`
-/// reverse index and the pending invalidation closure, mirroring the batch
-/// semantics of [`prism_scene::reload_invalidated_nested_trees`] but keyed by a
-/// stable identity so the transaction can order candidates deterministically.
+/// reverse index and the pending invalidation closure. Staging delegates to the
+/// stage-only primitives ([`prism_scene::stage_nested_replacement`]) and keeps
+/// the resulting [`prism_scene::NestedTreeStage`] handles in a
+/// [`StagedTreeBatch`], so a stage never retires a previous tree: retirement is
+/// deferred to the publication step. Candidates are keyed by a stable identity so
+/// the transaction can order them deterministically.
 ///
 /// The ledger never iterates a hash container: trees and reverse-index ids live
 /// in [`BTreeMap`]/[`BTreeSet`], so registration order only decides ids.
@@ -323,13 +355,25 @@ impl SceneTreeLedger {
         Ok(ordered)
     }
 
-    /// Regenerates every candidate tree inside one atomic tree batch.
+    /// Regenerates every candidate tree beside its previous generation.
     ///
     /// `ordered` must be the validated order returned by [`Self::validate`].
-    /// Candidates leave the ledger while they are regenerated (the tree handles
-    /// are moved into `prism_scene`); on failure the returned previous trees are
-    /// re-registered under their original keys, so the ledger and the world stay
-    /// exactly as they were.
+    /// Candidates leave the ledger while they are regenerated (the previous tree
+    /// handles are moved into the returned batch) and **no previous tree is
+    /// retired**: every staged generation is built additively through
+    /// [`prism_scene::stage_nested_replacement`], so the old generation stays
+    /// live and resolvable for the whole call, including inside provider
+    /// callbacks that re-enter the world.
+    ///
+    /// Retirement happens only in [`StagedTreeBatch::publish`], which the caller
+    /// runs after the cell half has published its ownership. On failure this
+    /// method discards every completed stage, re-registers every previous tree
+    /// under its original key and leaves the world exactly as it was.
+    ///
+    /// The batch keeps its own handle to each previous generation, so a later
+    /// [`StagedTreeBatch::discard`] can hand the ledger back without needing the
+    /// stage to return anything: `NestedTreeStage::discard` drops its private
+    /// clone of that handle, while the entities stay alive.
     pub(crate) fn stage_trees<T: NestedSceneProvider>(
         &mut self,
         world: &mut World,
@@ -341,7 +385,8 @@ impl SceneTreeLedger {
         if ordered.is_empty() {
             return Ok(StagedTreeBatch {
                 keys: Vec::new(),
-                replacements: Vec::new(),
+                previous: Vec::new(),
+                stages: Vec::new(),
                 cleared: Vec::new(),
             });
         }
@@ -356,33 +401,66 @@ impl SceneTreeLedger {
             taken.push((key, tree));
         }
         let keys: Vec<SceneTreeKey> = taken.iter().map(|(key, _)| *key).collect();
-        let trees: Vec<SceneTreeSpawn> = taken.into_iter().map(|(_, tree)| tree).collect();
-        match reload_invalidated_nested_trees(world, trees, invalidated, provider, limits) {
-            Ok(replacements) => {
-                let invalidated: BTreeSet<_> = invalidated.iter().copied().collect();
-                let cleared: Vec<StableGuid> = keys
-                    .iter()
-                    .map(|key| key.template)
-                    .filter(|template| invalidated.contains(template))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                Ok(StagedTreeBatch {
-                    keys,
-                    replacements,
-                    cleared,
-                })
-            }
-            Err(error) => {
-                for (key, tree) in keys.iter().zip(error.trees) {
-                    self.insert(*key, tree);
+        let previous: Vec<SceneTreeSpawn> = taken.into_iter().map(|(_, tree)| tree).collect();
+        let mut stages: Vec<NestedTreeStage> = Vec::with_capacity(previous.len());
+        let mut staged_instances = 0usize;
+        let mut failure: Option<NestedInstantiateError> = None;
+        for (&key, tree) in keys.iter().zip(previous.iter()) {
+            let Some(template) = provider.template(key.template) else {
+                failure = Some(NestedInstantiateError::MissingTemplate(key.template));
+                break;
+            };
+            let plan = match provider.typed_plan(key.template) {
+                Ok(plan) => plan,
+                Err(cause) => {
+                    failure = Some(NestedInstantiateError::Provider(cause));
+                    break;
                 }
-                Err(SceneTreeStageError::Candidate(SceneTreeReloadFailure {
-                    cause: error.cause,
-                    candidates: keys,
-                }))
+            };
+            // The batch-wide instance budget is shared by every candidate, so a
+            // later tree cannot stage more instances than the earlier ones left.
+            let remaining = limits.max_instances.saturating_sub(staged_instances);
+            let tree_limits = NestedSpawnLimits {
+                max_depth: limits.max_depth,
+                max_instances: remaining,
+            };
+            match stage_nested_replacement(world, tree, template, plan, provider, tree_limits) {
+                Ok(stage) => {
+                    staged_instances = staged_instances.saturating_add(stage.instance_count());
+                    stages.push(stage);
+                }
+                Err(cause) => {
+                    failure = Some(cause);
+                    break;
+                }
             }
         }
+        if let Some(cause) = failure {
+            for stage in stages.into_iter().rev() {
+                stage.discard(world);
+            }
+            for (key, tree) in keys.into_iter().zip(previous) {
+                self.insert(key, tree);
+            }
+            return Err(SceneTreeStageError::Candidate(SceneTreeReloadFailure {
+                cause,
+                candidates: ordered.to_vec(),
+            }));
+        }
+        let invalidated: BTreeSet<_> = invalidated.iter().copied().collect();
+        let cleared: Vec<StableGuid> = keys
+            .iter()
+            .map(|key| key.template)
+            .filter(|template| invalidated.contains(template))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Ok(StagedTreeBatch {
+            keys,
+            previous,
+            stages,
+            cleared,
+        })
     }
 
     fn take(&mut self, key: SceneTreeKey) -> Option<SceneTreeSpawn> {
@@ -418,13 +496,17 @@ impl core::fmt::Debug for SceneTreeLedger {
 
 /// Tree-side staging result of one unified reload transaction.
 ///
-/// The batch switches ownership of every staged tree at one commit point. It
-/// must be committed through [`Self::commit`]; dropping it would drop the new
-/// tree ownership tokens, which the transaction never does.
-#[must_use]
+/// The batch owns two generations at once: one live [`NestedTreeStage`] per
+/// staged tree, and the previous tree it would retire. No previous tree has been
+/// touched, so both generations are resolvable right up to [`Self::publish`].
+/// Every stage must be consumed exactly once, so dropping the batch leaks the
+/// staged instances; the transaction always calls [`Self::publish`] or
+/// [`Self::discard`].
+#[must_use = "a staged tree batch must be published or discarded; dropping it leaks every staged generation"]
 pub struct StagedTreeBatch {
     keys: Vec<SceneTreeKey>,
-    replacements: Vec<SceneTreeSpawn>,
+    previous: Vec<SceneTreeSpawn>,
+    stages: Vec<NestedTreeStage>,
     cleared: Vec<StableGuid>,
 }
 
@@ -441,23 +523,88 @@ impl StagedTreeBatch {
         self.keys.is_empty()
     }
 
-    /// Returns every staged tree key in commit order.
+    /// Returns every staged tree key, in publication order.
     #[must_use]
     pub fn keys(&self) -> &[SceneTreeKey] {
         &self.keys
     }
 
-    /// Publishes every staged tree and clears its invalidation closure.
+    /// Returns the live root entity the staged generation of `key` already has,
+    /// or `None` if the key is not staged.
     ///
-    /// Ownership maps, the reverse index and the pending invalidation closure
-    /// switch together; the call cannot fail.
-    pub fn commit(self, ledger: &mut SceneTreeLedger) {
-        for (key, tree) in self.keys.into_iter().zip(self.replacements) {
-            ledger.insert(key, tree);
+    /// The staged root is live before publication: this is what makes the
+    /// additive window harmless, and it lets a caller assert that the staged
+    /// generation exists beside the previous one.
+    #[must_use]
+    pub fn staged_root(&self, key: SceneTreeKey) -> Option<prism_ecs::entity::Entity> {
+        let index = self.keys.iter().position(|staged| *staged == key)?;
+        self.stages
+            .get(index)
+            .and_then(NestedTreeStage::staged_root)
+    }
+
+    /// Publishes this tree batch and retires the generation it replaces.
+    ///
+    /// This is the tree half's publication point, and the caller must run it
+    /// **after** the cell half published its ownership: see the module
+    /// documentation for why "new cells, then retire old trees" is the only
+    /// ordering whose observable intermediate state keeps every previous tree
+    /// resolvable.
+    ///
+    /// The call cannot fail. Trees publish in ascending [`SceneTreeKey`] order;
+    /// for each one `NestedTreeStage::commit` installs the staged generation and
+    /// then despawns the previous one, so no tree ever has zero generations.
+    /// `prism_scene` fuses those two steps — `commit` is the only call that hands
+    /// over a staged [`SceneTreeSpawn`] — which is why the tree half cannot be
+    /// split into two separately observable swaps the way the cell half is.
+    ///
+    /// The pending invalidation closure is cleared last, once every tree of the
+    /// batch is authoritative.
+    pub fn publish(self, world: &mut World, ledger: &mut SceneTreeLedger) -> Vec<SceneTreeKey> {
+        let Self {
+            keys,
+            previous,
+            stages,
+            cleared,
+        } = self;
+        // The batch's own handle to each previous generation is only a token; the
+        // stage holds an equivalent clone and despawns those entities on commit,
+        // so this handle is stale from then on and must be dropped, not despawned.
+        drop(previous);
+        for (key, stage) in keys.iter().copied().zip(stages) {
+            let staged = stage.commit(world);
+            ledger.insert(key, staged);
         }
-        for template in self.cleared {
+        for template in cleared {
             ledger.pending_invalidations.remove(&template);
         }
+        keys
+    }
+
+    /// Destroys every staged generation and returns the previous ones to the
+    /// ledger, leaving the world exactly as it was before staging.
+    ///
+    /// `NestedTreeStage::discard` is called for each stage in reverse order, so
+    /// no staged entity survives and `abandoned_nested_stage_leaks()` does not
+    /// grow. Every previous tree is re-registered under its original key and
+    /// every pending invalidation is left pending.
+    ///
+    /// Returns the number of despawned staged entities.
+    pub fn discard(self, world: &mut World, ledger: &mut SceneTreeLedger) -> usize {
+        let Self {
+            keys,
+            previous,
+            stages,
+            cleared: _,
+        } = self;
+        let mut despawned = 0usize;
+        for stage in stages.into_iter().rev() {
+            despawned = despawned.saturating_add(stage.discard(world));
+        }
+        for (key, tree) in keys.into_iter().zip(previous) {
+            ledger.insert(key, tree);
+        }
+        despawned
     }
 }
 
@@ -465,11 +612,17 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
     /// Reloads world cells and nested scene trees as one atomic transaction.
     ///
     /// Phases, in order: validate the tree candidates, stage the cell batch
-    /// against one optional persistence snapshot, regenerate the tree candidates
-    /// inside one tree batch, then publish tree ownership followed by cell
-    /// ownership. Any failure before the publish phase restores every previous
-    /// tree, despawns every staged cell replacement, keeps every pending
-    /// invalidation and leaves every previous cell authoritative.
+    /// against one optional persistence snapshot, stage every tree candidate
+    /// additively beside its previous generation, then publish cell ownership
+    /// followed by the tree batch. Any failure before the publish phase restores
+    /// every previous tree, despawns every staged cell replacement and every
+    /// staged tree, keeps every pending invalidation and leaves every previous
+    /// cell authoritative.
+    ///
+    /// The publish phase is ordered "cells first, trees second" on purpose: cell
+    /// ownership switches while every previous tree is still alive, and the old
+    /// trees retire only after the ownership that could still name them has been
+    /// replaced. See the module documentation for the full argument.
     ///
     /// `candidates` is already the intersection of the invalidated template
     /// closure and the registered trees, so the transaction derives the
@@ -519,8 +672,15 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
             trees: ordered,
             persistence_snapshot: cells.snapshot(),
         };
-        staged_trees.commit(trees);
+        // Cell ownership publishes first: the only observable intermediate state
+        // is then "new cells + previous trees", and the previous trees are still
+        // complete and still resolvable. Retiring the trees first would instead
+        // expose "previous cells + dead trees", where published cell ownership
+        // still names entities that were already freed. Freeing an entity is the
+        // one irreversible step, so it runs last.
         self.publish_staged_cell_batch(cells);
+        let world = self.world_mut();
+        staged_trees.publish(world, trees);
         Ok(outcome)
     }
 
