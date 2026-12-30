@@ -12,6 +12,10 @@ extern crate alloc;
 mod bake;
 mod coordinates;
 mod cube_sphere;
+mod dc_incremental;
+#[cfg(test)]
+#[path = "../text/unit/dc_incremental_tests.rs"]
+mod dc_incremental_tests;
 mod dc_lod_multilevel;
 #[cfg(test)]
 #[path = "../text/unit/dc_lod_multilevel_tests.rs"]
@@ -81,6 +85,11 @@ pub use coordinates::{
 };
 pub use cube_sphere::{
     direction_to_face_uv, face_uv_to_direction, CubeFace, CubeSphereError, FaceUv, UnitDirection,
+};
+pub use dc_incremental::{
+    DcBrickAssembly, DcBrickBlock, DcBrickId, DcBrickLayout, DcBrickQuad, DcBrickStore,
+    DcIncrementalError, DcIncrementalLimits, DcIncrementalOutput, DcIncrementalStats,
+    DcReextractPlan,
 };
 pub use dc_lod_multilevel::{
     DcMultiLevelError, DcMultiLevelLimits, DcMultiLevelScratch, DcMultiLevelSeam,

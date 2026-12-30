@@ -649,6 +649,58 @@ fn incident_cells(axis: usize, p: [u32; 3]) -> [[u32; 3]; 4] {
     }
 }
 
+/// Read-only brick helper: the eight corner samples of one cell.
+///
+/// Unlike `cell_values`, an out-of-domain cell is reported instead of asserted, so
+/// a brick kernel can fail closed on a caller's bad region.
+pub(crate) fn cell_corner_samples(
+    grid: &SdfGrid,
+    cell: [u32; 3],
+) -> Result<[i32; 8], DualContouringError> {
+    let mut samples = [0i32; 8];
+    for (slot, offset) in samples.iter_mut().zip(CORNERS) {
+        *slot = grid
+            .sample_q16([
+                cell[0] + offset[0],
+                cell[1] + offset[1],
+                cell[2] + offset[2],
+            ])
+            .map_err(|_| DualContouringError::RegionOutOfBounds)?;
+    }
+    Ok(samples)
+}
+
+/// Read-only brick helper: reject an ambiguous or split cell before it publishes a
+/// vertex, matching the topology gate of the full extraction.
+pub(crate) fn validate_cell_samples(samples: &[i32; 8]) -> Result<(), DualContouringError> {
+    if has_ambiguous_face(samples) {
+        return Err(DualContouringError::AmbiguousTopology);
+    }
+    if has_disconnected_sign_component(samples) {
+        return Err(DualContouringError::DisconnectedTopology);
+    }
+    Ok(())
+}
+
+/// Read-only brick helper: solve one active cell's QEF vertex and unit normal.
+pub(crate) fn solve_cell_vertex(
+    cell: [u32; 3],
+    samples: [i32; 8],
+    geometry: DualContouringGeometry,
+) -> Result<([f32; 3], [f32; 3]), DualContouringError> {
+    solve_cell(cell, samples, geometry)
+}
+
+/// Read-only brick helper: the four cells incident to one primal edge.
+///
+/// The cycle is the quad's winding source and its first entry is the quad's
+/// minimum cell, which is how a brick decides which quads it owns. Coordinates on
+/// an axis boundary wrap to `u32::MAX` exactly as in the full extraction, so an
+/// edge without four in-domain cells yields no quad.
+pub(crate) fn edge_incident_cells(axis: usize, sample: [u32; 3]) -> [[u32; 3]; 4] {
+    incident_cells(axis, sample)
+}
+
 fn solve_cell(
     p: [u32; 3],
     v: [i32; 8],
