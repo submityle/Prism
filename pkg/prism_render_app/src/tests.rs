@@ -8697,6 +8697,8 @@ struct RangedFrame {
     punctuals: Vec<LightingPunctualInput>,
     areas: Vec<crate::lighting::LightingAreaInput>,
     light_cull_passes: u64,
+    /// Tiles that kept the full light list, once the deferred reading landed.
+    light_cull_overflow: Option<u32>,
     oracle: [f32; 3],
 }
 
@@ -8923,11 +8925,35 @@ fn render_ranged_frame(punctual_count: u32, area_count: u32) -> Option<RangedFra
         &punctuals,
         &areas,
     );
+    // The fallback counter is GPU-written and read back asynchronously: it takes
+    // one completed copy plus one more submitted frame before the host can see
+    // it. Only a frame that dispatched the cull pays for those extra frames.
+    let light_cull_overflow = if light_cull_passes == 0 {
+        None
+    } else {
+        {
+            let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+            let runtime = render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>();
+            assert!(
+                runtime.runtime().wait_idle(),
+                "the cull counter copy must complete"
+            );
+        }
+        app.update();
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        render
+            .world
+            .resource::<RenderFrameStats>()
+            .light_cull_overflow_tiles
+    };
     Some(RangedFrame {
         center: pixels[center_index],
         punctuals,
         areas,
         light_cull_passes,
+        light_cull_overflow,
         oracle,
     })
 }
@@ -8977,6 +9003,17 @@ fn light_cull_engages_only_above_the_cap_and_keeps_every_light() {
             );
         }
         collected.push((count, frame.center, frame.oracle, frame.light_cull_passes));
+        if culling {
+            // The fixture's above-cap frame fits every relevant light into one
+            // tile list, so the honest reading is "no tile fell back". A `None`
+            // here would mean the host never saw the counter at all, which is
+            // exactly the silence this field exists to break.
+            assert_eq!(
+                frame.light_cull_overflow,
+                Some(0),
+                "{count} punctual lights: no tile may exceed the token budget"
+            );
+        }
         for channel in 0..3 {
             assert!(
                 (frame.center[channel] - frame.oracle[channel]).abs() <= 0.002,

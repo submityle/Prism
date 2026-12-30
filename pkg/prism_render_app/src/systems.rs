@@ -1294,6 +1294,9 @@ pub(crate) fn execute_frame<I>(
         }) {
             lighting_gpu.acknowledge_light_upload(submission);
         }
+        // The cull counters are GPU-written by this submission, so the copy is
+        // requested after it and read on a later frame.
+        lighting_gpu.request_light_cull_overflow_readback(runtime);
         stats.execution_trace.outcome = classify_window_outcome(
             stats.frames_submitted.saturating_sub(submitted_before),
             stats.frames_skipped.saturating_sub(skipped_before),
@@ -1619,6 +1622,7 @@ pub(crate) fn execute_frame<I>(
             {
                 lighting_gpu.acknowledge_light_upload(submission);
             }
+            lighting_gpu.request_light_cull_overflow_readback(runtime);
             offscreen
                 .output
                 .publish(crate::display_transform_gpu::OffscreenOutputFrame::new(
@@ -1641,6 +1645,8 @@ pub(crate) fn execute_frame<I>(
             if stages.light_cull_passes != 0 {
                 stats.light_cull_area_epsilon = crate::lighting_gpu::LIGHT_CULL_AREA_EPSILON;
             }
+            stats.light_cull_overflow_tiles =
+                lighting_gpu.poll_light_cull_overflow(runtime.device_generation());
             stats.ember_compute_passes_recorded += u64::from(stages.ember_compute_passes);
         }
         Err(_) => {
@@ -1907,3 +1913,7 @@ mod tests {
         assert_eq!(stats.frames_failed, 0, "submission state is not rewritten");
     }
 }
+
+#[cfg(test)]
+#[path = "../text/unit/light_cull_overflow.rs"]
+mod light_cull_overflow_tests;

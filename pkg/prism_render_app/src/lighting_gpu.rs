@@ -10,9 +10,9 @@ use prism_render_architecture::lighting::{
 use prism_render_driver::{
     BindGroupDescriptor, BindGroupEntry, BindGroupId, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindGroupLayoutId, BindingResource, BindingType, BufferBindingType,
-    BufferDescriptor, BufferId, BufferUsages, ComputePipelineDescriptor, Extent3d, FrameSync,
-    PipelineLayoutDescriptor, RenderDevice, RenderQueue, SamplerBindingType, SamplerDescriptor,
-    SamplerId, ShaderModuleDescriptor, ShaderModuleId, ShaderSource, ShaderStages,
+    BufferDescriptor, BufferId, BufferReadbackRange, BufferUsages, ComputePipelineDescriptor,
+    Extent3d, FrameSync, PipelineLayoutDescriptor, RenderDevice, RenderQueue, SamplerBindingType,
+    SamplerDescriptor, SamplerId, ShaderModuleDescriptor, ShaderModuleId, ShaderSource, ShaderStages,
     StorageTextureAccess, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
     TextureUsages, TextureViewDescriptor, TextureViewDimension, TextureViewId,
 };
@@ -8195,7 +8195,63 @@ where
     shadow_inputs: Mutex<ShadowPlannerInputs>,
     /// Scene-level baked environment for the composite reflection lane.
     reflection: crate::reflection::resources::ReflectionGpuState,
+    /// Deferred reading of the cull pass's tile-fallback counter.
+    light_cull_overflow: Mutex<LightCullOverflowState>,
     marker: core::marker::PhantomData<fn() -> I>,
+}
+
+/// The cull fallback counter, read back one frame late.
+///
+/// The counter is GPU-written, so no host code may wait for it inside a frame:
+/// [`LightingGpuState::request_light_cull_overflow_readback`] submits a copy and
+/// [`LightingGpuState::poll_light_cull_overflow`] publishes whatever completed.
+/// `buffers` collects every lit view's counter for the frame being watched, so
+/// a multi-view frame reports the summed fallback tile count rather than only
+/// the last view's.
+#[derive(Default)]
+struct LightCullOverflowState {
+    /// Counters the frame being watched dispatched, one per lit view.
+    buffers: alloc::vec::Vec<prism_render_driver::BufferId>,
+    /// The copy in flight, if any.
+    pending: Option<Box<dyn prism_render_driver::BufferReadback>>,
+    /// Device generation the pending copy belongs to.
+    generation: u64,
+    /// Newest completed reading; sticky until a newer one lands.
+    latest: Option<u32>,
+}
+
+/// Read ranges covering one frame's cull fallback counters.
+///
+/// Each counter is a single `u32`, so a frame with several lit views asks for
+/// several four-byte ranges in one request and pays one staging copy rather
+/// than one per view.
+pub(crate) fn light_cull_overflow_ranges(
+    counters: &[BufferId],
+) -> alloc::vec::Vec<BufferReadbackRange> {
+    counters
+        .iter()
+        .map(|&buffer| BufferReadbackRange {
+            buffer,
+            offset: 0,
+            size: LIGHT_CULL_OVERFLOW_BYTES,
+        })
+        .collect()
+}
+
+/// Sums a completed reading into the frame's fallback tile count.
+///
+/// Every view's counter holds "tiles that kept the full light list"; the frame's
+/// degradation is the sum, because a tile is per view. Bytes shorter than a
+/// `u32` are skipped rather than read out of bounds, and saturation keeps a
+/// pathological count from wrapping to zero.
+pub(crate) fn sum_light_cull_overflow(ranges: &[alloc::vec::Vec<u8>]) -> u32 {
+    let mut total = 0u32;
+    for bytes in ranges {
+        if let Some(word) = bytes.get(..core::mem::size_of::<u32>()) {
+            total = total.saturating_add(u32::from_ne_bytes([word[0], word[1], word[2], word[3]]));
+        }
+    }
+    total
 }
 
 /// Directional lights in composite order, published once per frame.
@@ -9100,6 +9156,7 @@ where
             shadow: crate::shadow::ShadowGpuResources::new(),
             shadow_inputs: Mutex::new(ShadowPlannerInputs::default()),
             reflection: crate::reflection::resources::ReflectionGpuState::new(),
+            light_cull_overflow: Mutex::new(LightCullOverflowState::default()),
             marker: core::marker::PhantomData,
         })
     }
@@ -9120,6 +9177,14 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prepared.bundle = None;
+        // Counters are collected by the target passes of the frame that is
+        // starting. A frame that failed before submission must not leave its
+        // counters queued for a later frame's reading.
+        self.light_cull_overflow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .buffers
+            .clear();
         if !inputs.stylized.is_valid() {
             return Err(LightingGpuPrepareError::InvalidStylizedParams);
         }
@@ -9620,6 +9685,15 @@ where
                 0,
                 &[0u8; LIGHT_CULL_OVERFLOW_BYTES as usize],
             );
+            // Remember which counters this frame dispatched so the readback
+            // request can cover every lit view rather than the last one built.
+            let mut state = self
+                .light_cull_overflow
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.buffers.contains(&cull.overflow) {
+                state.buffers.push(cull.overflow);
+            }
         }
         let key = key.with_light_cull_view(light_cull.map(|cull| cull.tiles_view));
         let (camera_group, camera_buffer) =
@@ -10062,6 +10136,68 @@ where
     #[must_use]
     pub fn gi_output_buffer(&self) -> prism_render_driver::BufferId {
         self.bundle.current().gi_output
+    }
+
+    /// Asks the backend to copy this frame's cull fallback counters out.
+    ///
+    /// Call this after the frame is submitted: the counters are GPU-written by
+    /// the cull dispatch, so a request before it would capture the zeros the
+    /// plan writes. At most one copy is in flight, and a frame that runs faster
+    /// than the readback simply gets no new reading instead of queuing copies.
+    /// Backends without asynchronous readback leave the count unknown, which is
+    /// why the caller publishes `Option<u32>` rather than a fabricated zero.
+    pub(crate) fn request_light_cull_overflow_readback(&self, runtime: &RenderRuntime<I>) {
+        let mut state = self
+            .light_cull_overflow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.pending.is_some() {
+            return;
+        }
+        let counters = core::mem::take(&mut state.buffers);
+        if counters.is_empty() {
+            return;
+        }
+        let ranges = light_cull_overflow_ranges(&counters);
+        let budget = LIGHT_CULL_OVERFLOW_BYTES * counters.len() as u64;
+        match runtime.queue().request_buffer_readback(&ranges, budget) {
+            Ok(readback) => {
+                state.pending = Some(readback);
+                state.generation = runtime.device_generation();
+            }
+            // A backend that cannot read back is not an error here: the frame is
+            // already correct, it just cannot report its own degradation.
+            Err(_) => {}
+        }
+    }
+
+    /// Publishes the newest completed fallback-counter reading.
+    ///
+    /// The value is sticky so a caller that reads it once per frame keeps seeing
+    /// the last known degradation instead of `None` on the frames where no copy
+    /// landed. Readings from a previous device generation are dropped, because a
+    /// counter buffer does not survive device replacement.
+    pub(crate) fn poll_light_cull_overflow(&self, device_generation: u64) -> Option<u32> {
+        let mut state = self
+            .light_cull_overflow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut pending) = state.pending.take() else {
+            return state.latest;
+        };
+        if state.generation != device_generation {
+            return state.latest;
+        }
+        match pending.try_complete() {
+            Ok(None) => {
+                state.pending = Some(pending);
+            }
+            Ok(Some(ranges)) => {
+                state.latest = Some(sum_light_cull_overflow(&ranges));
+            }
+            Err(_) => {}
+        }
+        state.latest
     }
 
     /// Allocates one GI output lane per requested view, reusing existing lanes.

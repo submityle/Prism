@@ -1437,6 +1437,13 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
         if surface_stages.light_cull_passes != 0 {
             stats.light_cull_area_epsilon = crate::lighting_gpu::LIGHT_CULL_AREA_EPSILON;
         }
+        // The counters exist only after this submission, so the copy starts now
+        // and the published value is whatever the previous copy produced.
+        if let Some((lighting_gpu, _)) = lighting_context {
+            lighting_gpu.request_light_cull_overflow_readback(runtime);
+            stats.light_cull_overflow_tiles =
+                lighting_gpu.poll_light_cull_overflow(runtime.device_generation());
+        }
         stats.ember_compute_passes_recorded += u64::from(surface_stages.ember_compute_passes);
         let target = PresentationTarget {
             id: id.0,
