@@ -2248,6 +2248,52 @@ impl Drop for TraceOutputBuffer {
     }
 }
 
+/// What the published light-tree header asks the evaluator to do, and why.
+///
+/// Every variant leaves the frame exact; this only says whether the shader was
+/// given the chance to skip lights. It exists because "this scene did not get
+/// faster" has several very different causes, and the pass should be able to
+/// answer which one applied without a GPU capture.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LightTreeBudget {
+    /// No punctual lights, so there is no hierarchy to bind.
+    #[default]
+    NoLights,
+    /// A hierarchy was wanted but could not be packed (too deep for the layout,
+    /// or a record the packer rejects). The zeroed dummy is bound instead.
+    Unavailable,
+    /// A punctual light has no range window, so it attenuates at every distance
+    /// and reachability cannot bound its contribution. Publishing a budget would
+    /// let the traversal drop a light that still contributes, so none is
+    /// published and every point keeps the full loop.
+    UnboundedReach,
+    /// Every published light already fits one candidate array, so the unpruned
+    /// loop is exhaustive and a traversal would only add work.
+    WithinCapacity {
+        /// Number of punctual lights the header publishes for that comparison.
+        lights: u32,
+    },
+    /// The header allows a traversal; the shader decides per shading point.
+    Pruning {
+        /// Candidate slots the shader may fill at one point.
+        capacity: u32,
+        /// Nodes the shader may pop at one point before giving up.
+        visit_budget: u32,
+    },
+}
+
+impl LightTreeBudget {
+    /// Whether the pass binds the packed hierarchy rather than the dummy.
+    ///
+    /// A bound tree with no budget is not wasteful: the header is what the
+    /// shader reads to decide, and re-packing per frame would cost more than the
+    /// buffer it saves.
+    #[must_use]
+    pub fn binds_tree(self) -> bool {
+        !matches!(self, Self::NoLights | Self::Unavailable)
+    }
+}
+
 /// Owned compute pipeline and capacity-managed upload buffers.
 ///
 /// A pass is device-affine: use only the queue belonging to the device passed
@@ -2315,11 +2361,16 @@ pub struct LightingTraceGpu {
     bindless: bool,
     packed_execution_table: Vec<u32>,
     /// Latest packed light tree for `light_tree_epoch`'s publication.
+    ///
+    /// The words include the header the shader reads first, so this buffer is
+    /// both the hierarchy and the budget that decides whether a point prunes.
     packed_light_tree: Vec<u32>,
     /// Publication epoch `packed_light_tree` was built from.
     light_tree_epoch: Option<u64>,
     /// Whether `packed_light_tree` is a publishable hierarchy.
     light_tree_available: bool,
+    /// What the current publication's header asks for, and why.
+    light_tree_budget: LightTreeBudget,
     packed_rays: Vec<u32>,
     allocations: u64,
     scene_uploads: u64,
@@ -2861,6 +2912,7 @@ impl LightingTraceGpu {
             packed_light_tree: Vec::new(),
             light_tree_epoch: None,
             light_tree_available: false,
+            light_tree_budget: LightTreeBudget::default(),
             allocations: 0,
             scene_uploads: 0,
         }
@@ -2876,14 +2928,31 @@ impl LightingTraceGpu {
     /// publication the layout cannot represent (a tree too deep, a non-finite
     /// extent) binds the zeroed dummy instead: the unpruned loop needs no
     /// tree, so this degrades to today's shading rather than failing a frame.
+    ///
+    /// "Worth binding" is not "prunes": the packed header also carries the
+    /// budget, and a publication with nothing to gain publishes a capacity at
+    /// or above its own light count, which the shader reads as "keep today's
+    /// loop". Both cases keep the frame exact; only the second one pays for a
+    /// buffer it then does not need, which is cheaper than a per-frame
+    /// re-pack.
     fn pack_light_tree(&mut self, inputs: &ExtractedLightingInputs) -> bool {
         if self.light_tree_epoch == Some(inputs.light_scene_epoch) {
             return self.light_tree_available;
         }
         self.light_tree_epoch = Some(inputs.light_scene_epoch);
-        self.light_tree_available =
+        self.light_tree_budget =
             light_tree_upload::pack_scene_lighting(&mut self.packed_light_tree, inputs);
+        self.light_tree_available = self.light_tree_budget.binds_tree();
         self.light_tree_available
+    }
+
+    /// What the last prepared publication asked the evaluator to do, and why.
+    ///
+    /// Reported values are stable across frames that reuse the packed tree: the
+    /// epoch that decides re-packing is a function of the published light set.
+    #[must_use]
+    pub fn light_tree_budget(&self) -> LightTreeBudget {
+        self.light_tree_budget
     }
 
     fn ensure_evaluator_pipeline(&mut self, response_link: &str) {
