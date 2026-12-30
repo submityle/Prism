@@ -12,6 +12,10 @@ extern crate alloc;
 mod bake;
 mod coordinates;
 mod cube_sphere;
+mod dc_lod_transition;
+#[cfg(test)]
+#[path = "../text/unit/dc_lod_transition_tests.rs"]
+mod dc_lod_transition_tests;
 mod dual_contouring;
 mod height;
 mod heightfield_surface;
@@ -53,6 +57,11 @@ pub use coordinates::{
 };
 pub use cube_sphere::{
     direction_to_face_uv, face_uv_to_direction, CubeFace, CubeSphereError, FaceUv, UnitDirection,
+};
+pub use dc_lod_transition::{
+    DcFaceParam, DcLodTransition, DcTransitionError, DcTransitionLimits, DcTransitionRail,
+    DcTransitionRailVertex, DcTransitionScratch, DcTransitionSeam, DcTransitionStats,
+    DC_TRANSITION_LOD_RATIO,
 };
 pub use dual_contouring::{
     DualContouringCellRegion, DualContouringError, DualContouringGeometry, DualContouringLimits,
