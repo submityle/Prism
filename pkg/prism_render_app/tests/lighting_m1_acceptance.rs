@@ -577,13 +577,18 @@ fn assert_target_descriptors(
     }
 }
 
-fn assert_target_group(probe: &Probe, descriptor: &rhi::BindGroupDescriptor, target: TargetSnapshot) {
-    // Group 1 is the composite target layout. It has thirteen entries in this
+fn assert_target_group(
+    probe: &Probe,
+    descriptor: &rhi::BindGroupDescriptor,
+    target: TargetSnapshot,
+) {
+    // Group 1 is the composite target layout. It has fourteen entries in this
     // declaration order: the six compact GBuffer planes (position x/y/z,
     // normal, albedo, surface id), the descriptor and three sampled material
     // planes at bindings 9..=12, the surface-identity storage buffer at 6, the
-    // HDR output view at 7 and the AOV plane stack at 8. The order below is the
-    // group's own declaration order, not sorted, so a reordering shows up here.
+    // HDR output view at 7, the AOV plane stack at 8 and the forward+ tile list
+    // at 13. The order below is the group's own declaration order, not sorted,
+    // so a reordering shows up here.
     let bound = descriptor
         .entries
         .iter()
@@ -596,7 +601,10 @@ fn assert_target_group(probe: &Probe, descriptor: &rhi::BindGroupDescriptor, tar
         (3, rhi::BindingResource::TextureView(target.views[4])),
         (4, rhi::BindingResource::TextureView(target.views[5])),
         (5, rhi::BindingResource::TextureView(target.views[6])),
-        (9, rhi::BindingResource::TextureView(target.surface_data_view)),
+        (
+            9,
+            rhi::BindingResource::TextureView(target.surface_data_view),
+        ),
         (
             10,
             rhi::BindingResource::TextureView(target.surface_material_a_view),
@@ -622,7 +630,7 @@ fn assert_target_group(probe: &Probe, descriptor: &rhi::BindGroupDescriptor, tar
     ];
     assert_eq!(
         bound.len(),
-        13,
+        14,
         "the composite target group must bind every declared plane: {descriptor:?}"
     );
     assert_eq!(&bound[..expected.len()], expected.as_slice());
@@ -657,6 +665,39 @@ fn assert_target_group(probe: &Probe, descriptor: &rhi::BindGroupDescriptor, tar
         aov_texture.size,
         rhi::Extent3d::new_2d(1, 1),
         "the AOV placeholder is a 1x1 texture"
+    );
+
+    // Binding 13 is the forward+ tile list. This fixture holds no punctual
+    // lights, so it binds the reserved 1x1 placeholder: the group stays complete
+    // and the shader's `params.cull.x == 0` branch never loads the texture.
+    let (binding, resource) = &bound[expected.len() + 1];
+    assert_eq!(
+        *binding, 13,
+        "the last composite target binding is the tile list"
+    );
+    let cull = match resource {
+        rhi::BindingResource::TextureView(view) => *view,
+        other => panic!("tile-list binding 13 is not a texture view: {other:?}"),
+    };
+    assert!(
+        !target.views.contains(&cull),
+        "a frame that does not cull must not bind one of its own planes as the tile list"
+    );
+    let (cull_texture, _) = views
+        .get(&cull)
+        .expect("the tile-list placeholder view is recorded by the probe");
+    let cull_texture = textures
+        .get(cull_texture)
+        .expect("the tile-list placeholder texture is recorded by the probe");
+    assert_eq!(
+        cull_texture.label.as_deref(),
+        Some("lighting-light-cull-placeholder"),
+        "binding 13 must be the reserved tile-list placeholder"
+    );
+    assert_eq!(
+        cull_texture.size,
+        rhi::Extent3d::new_2d(1, 1),
+        "the tile-list placeholder is a 1x1 texture"
     );
 }
 
