@@ -233,7 +233,8 @@ top_y.to_bits())` 全部相等，包含入睡 tick（83）与唤醒 tick 序列�
 
 ## 9. 未覆盖项
 
-- 角速度耦合的堆叠稳定性没有单独建场景（球体无滚动约束，本场景里 ω ≈ 0），有朝向的盒子堆叠未经测量。
+- 角速度耦合的堆叠稳定性只在单个盒上测量过（§14.1–14.2）；盒与盒之间的堆叠、盒压在球上的岛级休眠
+  组合仍未经测量（球体 ω≈0 的既有场景覆盖不到滚动约束）。
 - 休眠体只挡「不求解」，没有做「休眠体从岛中移除后重新建岛」的增量优化；每 tick 重建并查集是
   `O(entries α)`，当前规模下不是瓶颈，但没有大场景基准。
 - 唤醒判据没有覆盖「支撑体被销毁」这一路（依赖 `support_contacts` 下降间接发现），也没有覆盖
@@ -255,3 +256,177 @@ top_y.to_bits())` 全部相等，包含入睡 tick（83）与唤醒 tick 序列�
    代价是深穿透在单 tick 内不会被修完，需要多 tick 摊还（既有测试已按此断言）。
 6. **休眠登记前移**：`SleepBudgetExceeded` 必须在任何世界变更之前抛出，因此登记放在 solve 开头，
    而不是等到判定入睡时再插入。
+
+## 11. 有朝向刚体：定点形状与朝向
+
+球路径的接触点是球心沿法线推出的单点，天然没有抗倾覆力矩：球在地形上只会滚动或滑动，不会「站着」。
+要让盒子立在 SDF 地形上，需要两样东西——可整数表达的姿态，以及**一个面上多个支撑点**。
+
+形状与朝向都不引入 `f32` 作为判定依据（`clippy.toml` 禁 CPU 侧直接三角函数，四元数只在入口出现一次）：
+
+- `SdfFixedBasis`：`Q16.16` 定点 3×3 基，`SDF_ORIENTATION_ONE = 65_536`，列 `axis` 是局部轴
+  `axis` 在世界中的方向，故 `rotate(local) = Σ local[axis] · column(axis)`。
+- `SdfOrientedBox { half_extents_mm: [u32;3], basis }`：半长必须是毫米整数且非零、不超过
+  `SDF_MAX_HALF_EXTENT_MM = 1_000_000`（一公里，保证角点运算不越出 `f64` 精确整数区间）。
+
+校验全部在构造期，量化后逐项用整数比较（`SdfFixedBasis::validate`）：
+
+| 检查 | 判据 | 错误 |
+|---|---|---|
+| 四元数有限 | 四个分量 `is_finite` | `NonFiniteOrientation` |
+| 四元数单位 | `|len² − 1| ≤ 1e-2` | `NonUnitOrientation { length_squared_milli }` |
+| 列单位长 | `|len² − ONE²| ≤ 4·ONE` | `NonUnitBasis { axis }` |
+| 列正交 | `|dot| ≤ 4·ONE` | `NonOrthogonalBasis { first, second }` |
+| 右手非退化 | `det` 距 `ONE³` 不超过 `8·ONE²` | `DegenerateBasis` |
+| 半长非零 | 三个轴都 `> 0` | `ZeroHalfExtent { axis }` |
+| 半长上限 | 三个轴都 `≤ SDF_MAX_HALF_EXTENT_MM` | `HalfExtentOutOfRange { axis }` |
+
+`SdfShapeError` 是独立枚举（不扩 `SdfContactCacheError`），盒批用 `From` 映射。构造成功后
+`SdfFixedBasis` 不可变，消费者（接触生成、休眠判据、测试）永远不需要二次校验。
+
+## 12. 盒 vs SDF 的多点接触生成
+
+`SdfBoxContactBatch` 每次生成对每个盒做 `SDF_BOX_QUERIES_PER_BOX = 5` 次查询：
+
+1. 读活体姿态 → `SdfFixedBasis::from_quat` → `SdfOrientedBox`（零边长/非单位姿态在此被拒，早于任何查询）。
+2. 查询盒心，得到参考外法线。
+3. `support_face(direction)`：在定点基上比较 `dot(column(axis), direction)` 的绝对值，取最大者与符号，
+   返回 `(axis, sign)`——不需要 `acos`/`atan2`。
+4. 按**固定顺序**取该面 4 个角点：其余两轴按 `(-,-) → (-,+) → (+,+) → (+,-)` 排列
+   （`support_face_corners_mm`），每个角点做一次 SDF 查询。
+5. `distance_mm ≤ 0` 的角点成为接触点：`point_b` = 角点，`point_a = point_b + n · penetration`，即与球路径
+   同一约定 `point_a − point_b = penetration · normal`（SDF 是 `body_a`/静态，盒是 `body_b`）。
+   manifold 法线取**最深角点**的梯度，故平面上的 4 个点共法线、各有自己的穿透。
+
+四个点不是「取最深的一个」：4 条法向冲量沿面分布，支撑多边形才给得出抗倾覆力矩；只有 1 个点时
+求解器每 tick 都要把倾覆旋转的角动量打掉，表现为抖动而非站立（见 §14 的对照组）。
+
+稳定性来自两处固定：角点顺序固定（不按深度排序）、`feature` 用角点序号（`0..=3`），因此同一姿态
+两次生成输出逐位一致，且 `SdfContactKey`（`body_a`/`body_b`/`sphere`/`feature`）能让暖启动与岛级休眠
+原样复用——盒路径没有第二套 key。
+
+缓存接入（`SdfContactCache`）：
+
+- `generate_boxes(&mut self, batch, snapshot, world) -> Result<SdfBoxGenerateReport, SdfOrientedContactError>`：
+  先检查 `open`/`generated`，再用 `batch.worst_case_contacts()`（盒数 × 每盒点数上限）对
+  `max_contacts_per_tick` 做**窄相位之前**的预检，然后 `stage_query` + `commit_staged`——
+  排序、容量、TTL、材质合并全部沿用既有实现（`stage_generated` 与 `stage_generated_boxes` 共用
+  `stage_query`，差异只在 ordinal 反查）。
+- `solve_boxes(&mut self, world, dt)`：滚动通道开启时先扫常驻接触的最大 `|rolling_impulse|`，超上限立刻
+  返回 `RollingImpulseBudgetExceeded`（世界未被写），否则等价于 `solve`。
+- `SdfOrientedContactError { Cache, Box, ContactBudgetExceeded, RollingImpulseBudgetExceeded, UnknownBox }`，
+  `From` 映射两个被包裹错误；因含 `f32` 只实现 `PartialEq`。
+
+## 13. 滚动摩擦：力矩通道
+
+库仑摩擦作用在**接触点的切向速度**上（`impulse = mass_tangent · Δv`），它把滑动变成滚动，但对已经
+纯滚动的球不做功。滚动阻抗是另一件事：它是一个**力偶**，只作用在相对自转上，不改变法向/切向冲量。
+
+每个接触点两个通道 `i = 0,1`，轴 `a_i = basis_i`（切平面正交基，与切向摩擦同基）：
+
+```
+ω_rel = ω_b − ω_a                 (接触点相对角速度)
+g_i   = a_i · ((I_a⁻¹ + I_b⁻¹) a_i)     (可动体逆惯量之和；不可动体贡献 0)
+s_i   = ω_rel · a_i
+L_i'  = L_i − (1/g_i) · s_i       (沿 a_i 施加 Δ 使该轴角速度变化 g_i·Δ)
+limit = min(μ_r · N · R, max_angular_impulse_ns)
+L_i'' = 圆盘截断(L_i', limit),  R = max(|r_a|, |r_b|),  N = 本 tick 累积法向冲量
+```
+
+- 截断是圆盘的（`|L| ≤ limit`），不是逐轴盒式，否则两个通道会互相「借」预算。
+- `N` 取**当前**累积法向冲量（`velocity_sweep` 内实时读 `point.normal_impulse`），所以滑动越重、可用
+  滚动阻力越大；`max_angular_impulse_ns` 是绝对上限，防止极端法向冲量注入无界自转。
+- 施加方式是 `apply_torque_impulse(body_b, ΔL₀a₀ + ΔL₁a₁)` 与 `apply_torque_impulse(body_a, −…)`，
+  纯角冲量，不动线速度。
+- 暖启动：`SdfPersistentContact.rolling_impulse: [f32;2]` 跨 tick 保留，`solve` 在法向/切向暖启动之后
+  按 `warm_start` 缩放并圆盘截断后施加；`g_i ≤ 0`（两侧都不可动）时通道失效，`1/g` 记 0。
+- 报告：`rolling_contacts`（通道生效的接触数）、`rolling_started`（收到暖启动角冲量的接触数）、
+  `total_rolling_impulse`（末态 `|L|` 之和）。
+
+**语义边界（必须记住）**：滚动阻抗只能消耗自转，不能把滑动变成滚动。斜坡上「滑动 → 纯滚动」是库仑
+摩擦做的；`μ_r` 的作用是让已经纯滚动的球减速。`μ_r` 大到超过摩擦可提供的力矩时，球会先出现滑移再
+继续滚动，而不是静止。
+
+## 14. 验证证据（真实执行，2026-12-30）
+
+场景：`wide_flat_snapshot`（水平地形，1 SDF 单位 = 1 mm）、`slope_snapshot`（`y = 0.08x`，8% 斜坡），
+`dt = 1/60 s`，盒 `half_extents_mm = [100, 50, 100]`、2 kg，球 `R = 0.1 m`、1 kg，求解器 `stacking_solver(8)`
+（4 次速度扫描、3 轮位置修正、`Depth` 顺序）。重力/积分由测试自己推进（与既有球测试一致）。
+
+### 14.1 盒静止在地形上：多点 vs 单点（240 tick）
+
+| 指标 | 4 点/盒 | 1 点/盒（对照） |
+|---|---:|---:|
+| 末态中心 y (m) | 0.04927 | 0.04309 |
+| 下沉量 (mm) | 0.73 | 6.91 |
+| 末态倾角 (°) | 0.0000 | 3.71 |
+| 末态 \|ω\| (rad/s) | 0.000 | 3.09 |
+| 最大穿透 (mm) | 1.0 | 20.0 |
+| 接触数 | 4 | 1 |
+
+单点组的倾角在 240 tick 内于 0.31°–4.51° 间来回摆动、`|ω|` 3–4.6 rad/s，**永不收敛**；它不是「翻倒」，
+而是每 tick 被单点把旋转打掉、下一 tick 又被重力重新加上去，所以测试断言用「`|ω| > 1`、下沉 > 4 mm、
+穿透 > 4 mm」而不是「倾角 > 5°」。
+
+时间序列（tick：4 点 y / 1 点 y / 1 点倾角° / 1 点 `|ω|`）：
+`0: 0.0493/0.0493/0.00/0.00`、`40: 0.0493/0.0415/0.31/2.24`、`80: 0.0493/0.0414/0.41/2.24`、
+`120: 0.0493/0.0421/4.15/3.85`、`160: 0.0493/0.0444/4.51/4.52`、`200: 0.0493/0.0453/3.12/3.92`。
+
+### 14.2 倾斜 15° 自行落平（300 tick）
+
+绕 X 轴 15°、从 y = 0.08 释放，4 点/盒：倾角 `15.000°`（tick 0–1）→ `12.293°`(2) → `8.708°`(3) →
+`4.249°`(4) → `1.055°`(5)，**第 5 tick 进入 2° 以内**；末态倾角 `0.056°`、`|ω| = 0`、`y = 0.04957 m`、
+4 条接触，到 tick 300 不再变化（无抖动）。
+
+### 14.3 斜坡上的滑动 vs 纯滚动 vs 滚动阻抗（90 tick）
+
+| 配置 | 位移 (m) | 末态 \|ω\| (rad/s) | 接触点滑移 (m/s) |
+|---|---:|---:|---:|
+| 无摩擦（`PhysicsMaterial::FRICTIONLESS`，无滚动阻抗） | 0.8899 | 0.0729 | 1.166（滑动） |
+| 库仑摩擦 0.5，无滚动阻抗 | 0.6364 | 8.3577 | 0.00291（纯滚动） |
+| 库仑摩擦 0.5 + `SdfRollingConfig::new(0.05, 5.0)` | 0.2173 | 2.0670 | 0.00039（纯滚动，被制动） |
+
+后者的累积滚动角冲量 `0.088 N·m·s`，通道在 89/90 tick 生效。三行合起来说明：无摩擦时滑动、
+库仑摩擦把滑动变成纯滚动、滚动阻抗再让纯滚动显著减速（位移 −66%、自转 −75%），而接触点仍未打滑。
+
+### 14.4 确定性
+
+同一盒场景独立跑两遍 120 tick，逐 tick 的 `position`/`orientation`/`linear_velocity`/`angular_velocity`、
+每条接触的 `normal_impulse`/`tangent_impulse`/`rolling_impulse` 全部 `f32::to_bits()` 相等。
+
+### 14.5 预算 fail-closed（每项各减一，均在世界被写之前拒绝）
+
+| 收紧项 | 结果 |
+|---|---|
+| `max_boxes 1 → 0` | `BoxLimitExceeded { required: 1, limit: 0 }` |
+| `max_points_per_box 1 → 0` | `InvalidPointLimit { limit: 0 }` |
+| `max_points_per_box 4 → 5` | `InvalidPointLimit { limit: 5 }`（上限 4，一个面只有 4 个角） |
+| `max_work 5 → 4` | `WorkLimitExceeded { required: 5, limit: 4 }` |
+| `max_scratch_bytes` 减 1 | `ScratchBudgetExceeded { required, limit }` |
+| 零半长 / 超上限 | `Shape(ZeroHalfExtent { axis: 0 })` / `Shape(HalfExtentOutOfRange { axis: 0 })` |
+| 盒句柄 = 世界体 | `BoxIsWorldBody` |
+| 非单位 / 非有限四元数 | `NonUnitOrientation` / `NonFiniteOrientation` |
+| `max_contacts_per_tick 4 → 3` | `ContactBudgetExceeded { required: 4, limit: 3 }`，`contacts()` 为空、世界 fingerprint 不变 |
+| 常驻滚动冲量 0.088 → cap `1e-12` | `RollingImpulseBudgetExceeded`，`solve` 未执行、世界 fingerprint 不变 |
+
+测试规模：`cargo test -p prism_world_physics_bridge --offline` → 9 个 suite 共 92 项 + 1 doctest 全绿
+（`sdf_contact_cache` 16 → 22 项），1 项既有 wall-clock 基准仍 `ignore`；`cargo fmt -p
+prism_world_physics_bridge -- --check` 干净；`cargo clippy -p prism_world_physics_bridge --all-targets
+--no-deps --offline -- -D warnings` 只剩既有 7 条（`sphere_batch.rs:4`、`sphere_batch.rs:376`、
+`sdf.rs:472`、`sdf.rs:498`、`lib.rs:35`、`lib.rs:325`、`lib.rs:440`），本轮新增/改动文件 0 条。
+
+## 15. 决策点记录（本轮）
+
+1. **3×3 定点基而非定点四元数**：接触生成只需要「旋转局部偏移」与「与世界轴点积」，3×3 让这两件事
+   都是整数点积；四元数只在入口出现一次（`from_quat`）。校验也更直接：列长/点积/行列式都是 `i64` 比较。
+2. **支撑面 4 点而非 8 角或剪裁多边形**：地形是 SDF 场，斜面与棱接触会退化；支撑面固定 4 点，点数
+   固定、key 稳定、暖启动可匹配，同时给出抗倾覆力矩。剪裁多边形会随姿态改变点数，破坏 key 稳定性。
+3. **单点对照组用 `max_points_per_box = 1`**：对照组与正式路径共享全部代码，唯一差异是点数，避免
+   把「路径不同」误读成「点数不同」。
+4. **滚动通道同轴而非交叉**：最初写成 `[basis[1], basis[0]]` 的交叉耦合，`g = t · (I⁻¹ t)` 在交叉轴
+   上对近似各向同性惯量恒为 0，通道永不生效；测试（滚动接触数为 0）当场暴露，改为同轴后
+   `g_i > 0`。这条留在文档里，因为它是「公式自洽但物理不可能」的典型。
+5. **`rolling_ceiling` 存绝对上限、力矩在扫描内实时算**：若在 `build_solve_point` 里用暖启动法向冲量
+   算力矩，新接触的法向冲量为 0，滚动通道整个 tick 都失效。
+6. **预算预检放在窄相位之前**：`ContactBudgetExceeded` 用 `worst_case_contacts()`（盒数 × 每盒上限），
+   宁可误拒也不半途写世界；滚动预算预检放在 `solve_boxes` 入口，避免「解了一半才发现超限」。

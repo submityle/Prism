@@ -13,10 +13,13 @@ use prism_physics_core::{
     MassProperties, PhysicsMaterial, PhysicsWorld, WorldConfig,
 };
 use prism_world_physics_bridge::{
-    SdfBodySleep, SdfContactCache, SdfContactCacheError, SdfContactCacheLimits, SdfContactMaterial,
-    SdfContactSolveReport, SdfContactSolverConfig, SdfPhysicsBridgeBudget, SdfPhysicsSnapshot,
-    SdfSleepConfig, SdfSolveOrder, SdfSphereBatchLimits, SdfSphereBody, SdfSphereContactBatch,
-    WorldSdfPhysicsBridge, WorldSdfSnapshot, WorldSdfTransform,
+    SdfBodySleep, SdfBoxBatchError, SdfBoxBatchLimits, SdfBoxBody, SdfBoxContactBatch,
+    SdfContactCache, SdfContactCacheError, SdfContactCacheLimits, SdfContactMaterial,
+    SdfContactSolveReport, SdfContactSolverConfig, SdfFixedBasis, SdfOrientedContactError,
+    SdfPhysicsBridgeBudget, SdfPhysicsSnapshot, SdfRollingConfig, SdfShapeError, SdfSleepConfig,
+    SdfSolveOrder, SdfSphereBatchLimits, SdfSphereBody, SdfSphereContactBatch,
+    WorldSdfPhysicsBridge, WorldSdfSnapshot, WorldSdfTransform, SDF_BOX_QUERIES_PER_BOX,
+    SDF_ORIENTATION_ONE,
 };
 use prism_world_residency::{BrickCoord, SparseSdfBrickGrid};
 
@@ -185,6 +188,8 @@ fn fingerprint(world: &PhysicsWorld, cache: &SdfContactCache, bodies: &[BodyHand
         values.push(u64::from(contact.normal_impulse().to_bits()));
         values.push(u64::from(contact.tangent_impulse()[0].to_bits()));
         values.push(u64::from(contact.tangent_impulse()[1].to_bits()));
+        values.push(u64::from(contact.rolling_impulse()[0].to_bits()));
+        values.push(u64::from(contact.rolling_impulse()[1].to_bits()));
     }
     for &handle in bodies {
         values.extend(
@@ -1172,4 +1177,782 @@ fn explicit_wake_and_impulse_wake_a_sleeping_body() {
         rig.world.bodies.position(rig.ground).expect("position").y,
         0.0
     );
+}
+
+// ---------------------------------------------------------------------------
+// Oriented boxes and rolling resistance
+//
+// The scenes below reuse the analytic half-space of the sphere tests, widened
+// so that four box corners stay inside resident bricks. A box is a real rigid
+// body: its orientation is integrated from the solver's angular velocity, so a
+// tipping or wobbling box shows up as a measurable tilt instead of a synthetic
+// impulse.
+// ---------------------------------------------------------------------------
+
+const BOX_HALF_MM: [u32; 3] = [100, 50, 100];
+const BOX_MASS_KG: f32 = 2.0;
+const SPHERE_MASS_KG: f32 = 1.0;
+
+/// Half-space `y = 0` over nine by eight by eight bricks: enough residents that
+/// every corner of a 200 mm box interpolates from four real bricks.
+fn wide_flat_snapshot() -> SdfPhysicsSnapshot {
+    let mut grid = SparseSdfBrickGrid::new(2, 1).expect("grid");
+    for brick_x in -4..=3 {
+        for brick_y in -1..=6 {
+            for brick_z in -4..=3 {
+                let edge = i64::from(grid.brick_size());
+                let mut samples = Vec::new();
+                for _z in 0..edge {
+                    for y in 0..edge {
+                        for _x in 0..edge {
+                            let lattice_y = i64::from(brick_y) * edge + y;
+                            samples.push(i16::try_from(100 * lattice_y).expect("field fits i16"));
+                        }
+                    }
+                }
+                grid.insert_brick(BrickCoord::new(brick_x, brick_y, brick_z, 0), samples)
+                    .expect("brick");
+            }
+        }
+    }
+    // One SDF unit is one millimetre, so the samples above are millimetres.
+    let transform = WorldSdfTransform::new([0, 0, 0], 100, 1).expect("transform");
+    WorldSdfPhysicsBridge::new(
+        SdfPhysicsBridgeBudget::new(2048, 32_768, 1_048_576).expect("budget"),
+    )
+    .stage(WorldSdfSnapshot::new(transform, 11, grid))
+    .expect("snapshot")
+}
+
+/// Ramp `y = 0.08 * x`, i.e. `distance_mm = 100 * lattice_y - 8 * lattice_x`,
+/// built from integers so the slope itself is exact.
+fn slope_snapshot() -> SdfPhysicsSnapshot {
+    let mut grid = SparseSdfBrickGrid::new(2, 1).expect("grid");
+    for brick_x in -6..=6 {
+        for brick_y in -3..=4 {
+            for brick_z in -2..=1 {
+                let edge = i64::from(grid.brick_size());
+                let mut samples = Vec::new();
+                for _z in 0..edge {
+                    for y in 0..edge {
+                        for x in 0..edge {
+                            let lattice_y = i64::from(brick_y) * edge + y;
+                            let lattice_x = i64::from(brick_x) * edge + x;
+                            let value = 100 * lattice_y - 8 * lattice_x;
+                            samples.push(i16::try_from(value).expect("field fits i16"));
+                        }
+                    }
+                }
+                grid.insert_brick(BrickCoord::new(brick_x, brick_y, brick_z, 0), samples)
+                    .expect("brick");
+            }
+        }
+    }
+    let transform = WorldSdfTransform::new([0, 0, 0], 100, 1).expect("transform");
+    WorldSdfPhysicsBridge::new(
+        SdfPhysicsBridgeBudget::new(2048, 32_768, 1_048_576).expect("budget"),
+    )
+    .stage(WorldSdfSnapshot::new(transform, 13, grid))
+    .expect("snapshot")
+}
+
+/// Solid-box principal inertia written back as inverse mass properties.
+fn box_mass(half: Vec3) -> MassProperties {
+    let ex = 2.0 * half.x;
+    let ey = 2.0 * half.y;
+    let ez = 2.0 * half.z;
+    let inertia = Vec3::new(
+        BOX_MASS_KG / 12.0 * (ey * ey + ez * ez),
+        BOX_MASS_KG / 12.0 * (ex * ex + ez * ez),
+        BOX_MASS_KG / 12.0 * (ex * ex + ey * ey),
+    );
+    MassProperties {
+        inv_mass: 1.0 / BOX_MASS_KG,
+        inv_inertia: Vec3::new(
+            1.0 / inertia.x.max(f32::MIN_POSITIVE),
+            1.0 / inertia.y.max(f32::MIN_POSITIVE),
+            1.0 / inertia.z.max(f32::MIN_POSITIVE),
+        ),
+    }
+}
+
+/// Solid-sphere principal inertia written back as inverse mass properties.
+fn sphere_mass(radius: f32) -> MassProperties {
+    let inertia = 0.4 * SPHERE_MASS_KG * radius * radius;
+    MassProperties {
+        inv_mass: 1.0 / SPHERE_MASS_KG,
+        inv_inertia: Vec3::splat(1.0 / inertia),
+    }
+}
+
+/// Orientation integrated from angular velocity: `q' = normalize(q + dt/2 * w*q)`.
+fn integrate_pose(world: &mut PhysicsWorld, body: BodyHandle) {
+    let velocity = world.bodies.linear_velocity(body).expect("velocity");
+    let position = world.bodies.position(body).expect("position");
+    assert!(world.bodies.set_position(body, position + velocity * DT));
+    let omega = world
+        .bodies
+        .angular_velocity(body)
+        .expect("angular velocity");
+    let orientation = world.bodies.orientation(body).expect("orientation");
+    let spin = Quat::from_xyzw(omega.x, omega.y, omega.z, 0.0) * orientation;
+    let next = Quat::from_xyzw(
+        orientation.x + 0.5 * spin.x * DT,
+        orientation.y + 0.5 * spin.y * DT,
+        orientation.z + 0.5 * spin.z * DT,
+        orientation.w + 0.5 * spin.w * DT,
+    )
+    .normalize();
+    assert!(world.bodies.set_orientation(body, next));
+}
+
+/// One box on the SDF field plus its cache and query batch.
+struct BoxRig {
+    world: PhysicsWorld,
+    cache: SdfContactCache,
+    batch: SdfBoxContactBatch,
+    snapshot: SdfPhysicsSnapshot,
+    body: BodyHandle,
+    ground: BodyHandle,
+    last_penetration: f32,
+}
+
+impl BoxRig {
+    fn new(
+        half_mm: [u32; 3],
+        position: Vec3,
+        orientation: Quat,
+        points_per_box: usize,
+        solver: SdfContactSolverConfig,
+        snapshot: SdfPhysicsSnapshot,
+        per_tick: usize,
+    ) -> Self {
+        let mut world = empty_world();
+        let ground = spawn_ground(&mut world);
+        let half = Vec3::new(
+            half_mm[0] as f32 / 1_000.0,
+            half_mm[1] as f32 / 1_000.0,
+            half_mm[2] as f32 / 1_000.0,
+        );
+        let body = world.spawn(
+            BodyDesc::dynamic_at(position)
+                .with_mass_properties(box_mass(half))
+                .with_material(PhysicsMaterial::DEFAULT),
+        );
+        assert!(world.bodies.set_orientation(body, orientation));
+        let limits = SdfBoxBatchLimits::new(
+            4,
+            points_per_box,
+            4 * SDF_BOX_QUERIES_PER_BOX,
+            4 * size_of::<ContactManifold>(),
+        );
+        let batch = SdfBoxContactBatch::new(
+            vec![SdfBoxBody {
+                body,
+                half_extents_mm: half_mm,
+            }],
+            ground,
+            [0, 0, 0],
+            0,
+            limits,
+        )
+        .expect("batch");
+        let cache = SdfContactCache::new(
+            SdfContactCacheLimits::new(16, per_tick, 3, 8),
+            solver,
+            SdfContactMaterial::default(),
+        )
+        .expect("cache");
+        Self {
+            world,
+            cache,
+            batch,
+            snapshot,
+            body,
+            ground,
+            last_penetration: 0.0,
+        }
+    }
+
+    fn tick(&mut self) -> SdfContactSolveReport {
+        let velocity = self
+            .world
+            .bodies
+            .linear_velocity(self.body)
+            .expect("velocity");
+        assert!(self
+            .world
+            .bodies
+            .set_linear_velocity(self.body, velocity - Vec3::Y * 9.81 * DT));
+        self.cache.begin_tick().expect("begin tick");
+        let generated = self
+            .cache
+            .generate_boxes(&mut self.batch, &self.snapshot, &self.world)
+            .expect("generate boxes");
+        self.last_penetration = generated.max_penetration_m;
+        let report = self
+            .cache
+            .solve_boxes(&mut self.world, DT)
+            .expect("solve boxes");
+        integrate_pose(&mut self.world, self.body);
+        self.cache.end_tick().expect("end tick");
+        report
+    }
+
+    fn position(&self) -> Vec3 {
+        self.world.bodies.position(self.body).expect("position")
+    }
+
+    fn tilt_deg(&self) -> f32 {
+        let orientation = self
+            .world
+            .bodies
+            .orientation(self.body)
+            .expect("orientation");
+        Vec3::Y.angle_between(orientation * Vec3::Y).to_degrees()
+    }
+
+    fn angular_speed(&self) -> f32 {
+        self.world
+            .bodies
+            .angular_velocity(self.body)
+            .expect("angular velocity")
+            .length()
+    }
+
+    /// Deepest penetration the narrow phase produced for the tick that just
+    /// ended, in metres.
+    fn max_penetration(&self) -> f32 {
+        self.last_penetration
+    }
+}
+
+/// One sphere on the ramp, with the rolling channel configured per case.
+struct SlopeRig {
+    world: PhysicsWorld,
+    cache: SdfContactCache,
+    batch: SdfSphereContactBatch,
+    snapshot: SdfPhysicsSnapshot,
+    sphere: BodyHandle,
+    start: Vec3,
+}
+
+impl SlopeRig {
+    fn new(material: PhysicsMaterial, rolling: SdfRollingConfig) -> Self {
+        let mut world = empty_world();
+        let ground = spawn_ground(&mut world);
+        let normal = Vec3::new(-8.0, 100.0, 0.0).normalize();
+        let start = normal * RADIUS_M;
+        let sphere = world.spawn(
+            BodyDesc::dynamic_at(start)
+                .with_mass_properties(sphere_mass(RADIUS_M))
+                .with_material(material),
+        );
+        let snapshot = slope_snapshot();
+        let spheres = vec![SdfSphereBody {
+            body: sphere,
+            radius_mm: RADIUS_MM,
+        }];
+        let limits = SdfSphereBatchLimits::new(4, 8, 8, 4 * size_of::<ContactManifold>());
+        let batch = SdfSphereContactBatch::new(spheres, ground, [0, 0, 0], 0, limits)
+            .expect("sphere batch");
+        let solver = stacking_solver(8)
+            .with_rolling(rolling)
+            .expect("rolling config");
+        let cache = SdfContactCache::new(
+            SdfContactCacheLimits::new(16, 8, 3, 8),
+            solver,
+            SdfContactMaterial::default(),
+        )
+        .expect("cache");
+        Self {
+            world,
+            cache,
+            batch,
+            snapshot,
+            sphere,
+            start,
+        }
+    }
+
+    fn tick(&mut self) -> SdfContactSolveReport {
+        let velocity = self
+            .world
+            .bodies
+            .linear_velocity(self.sphere)
+            .expect("velocity");
+        assert!(self
+            .world
+            .bodies
+            .set_linear_velocity(self.sphere, velocity - Vec3::Y * 9.81 * DT));
+        self.cache.begin_tick().expect("begin tick");
+        self.cache
+            .generate(&mut self.batch, &self.snapshot, &self.world)
+            .expect("generate");
+        let report = self.cache.solve_boxes(&mut self.world, DT).expect("solve");
+        integrate_pose(&mut self.world, self.sphere);
+        self.cache.end_tick().expect("end tick");
+        report
+    }
+
+    fn position(&self) -> Vec3 {
+        self.world.bodies.position(self.sphere).expect("position")
+    }
+
+    fn distance_travelled(&self) -> f32 {
+        (self.position() - self.start).length()
+    }
+
+    fn spin(&self) -> Vec3 {
+        self.world
+            .bodies
+            .angular_velocity(self.sphere)
+            .expect("angular velocity")
+    }
+
+    /// Tangential slip speed at the contact patch: `|v + w x r|` projected on
+    /// the contact plane, which is zero for exact rolling.
+    fn slip(&self) -> f32 {
+        let Some(contact) = self.cache.contacts().first() else {
+            return 0.0;
+        };
+        let normal = contact.normal();
+        let radius = -normal * RADIUS_M;
+        let velocity = self
+            .world
+            .bodies
+            .linear_velocity(self.sphere)
+            .expect("velocity");
+        let contact_velocity = velocity + self.spin().cross(radius);
+        (contact_velocity - normal * contact_velocity.dot(normal)).length()
+    }
+}
+
+#[test]
+fn multi_point_support_face_resists_tipping_that_single_point_cannot() {
+    let start = Vec3::new(0.0, 0.052, 0.0);
+    let tilted = Quat::from_axis_angle(Vec3::X, 15.0_f32.to_radians());
+    let mut multi = BoxRig::new(
+        BOX_HALF_MM,
+        start,
+        Quat::IDENTITY,
+        4,
+        stacking_solver(8),
+        wide_flat_snapshot(),
+        8,
+    );
+    let mut single = BoxRig::new(
+        BOX_HALF_MM,
+        start,
+        Quat::IDENTITY,
+        1,
+        stacking_solver(8),
+        wide_flat_snapshot(),
+        8,
+    );
+    let mut multi_penetration = 0.0_f32;
+    let mut single_penetration = 0.0_f32;
+    let mut single_tilt = 0.0_f32;
+    for _ in 0..240 {
+        multi.tick();
+        single.tick();
+        multi_penetration = multi_penetration.max(multi.max_penetration());
+        single_penetration = single_penetration.max(single.max_penetration());
+        single_tilt = single_tilt.max(single.tilt_deg());
+    }
+    // The four-point face settles within a millimetre of the authored height
+    // and never acquires spin.
+    assert!(multi_penetration < 0.0015, "multi pen {multi_penetration}");
+    assert!(multi.tilt_deg() < 0.5, "multi tilt {}", multi.tilt_deg());
+    assert!(
+        multi.angular_speed() < 0.01,
+        "multi spin {}",
+        multi.angular_speed()
+    );
+    assert!(
+        (multi.position().y - 0.05).abs() < 0.002,
+        "{}",
+        multi.position().y
+    );
+    assert_eq!(multi.cache.contacts().len(), 4, "four support points");
+
+    // The single-point control keeps chattering: it sinks several times
+    // deeper, never loses its spin, and never holds a tilt.
+    assert!(
+        single_penetration > 0.004,
+        "single pen {single_penetration}"
+    );
+    assert!(
+        single.position().y < multi.position().y - 0.004,
+        "single sink {} vs multi {}",
+        single.position().y,
+        multi.position().y
+    );
+    assert!(
+        single.angular_speed() > 1.0,
+        "single spin {}",
+        single.angular_speed()
+    );
+    assert!(single_tilt > 1.0, "single tilt {single_tilt}");
+
+    // The tilted single-point box still never comes to rest, while the same
+    // pose on four points settles flat.
+    let mut multi_tilted = BoxRig::new(
+        BOX_HALF_MM,
+        Vec3::new(0.0, 0.08, 0.0),
+        tilted,
+        4,
+        stacking_solver(8),
+        wide_flat_snapshot(),
+        8,
+    );
+    let mut single_tilted = BoxRig::new(
+        BOX_HALF_MM,
+        Vec3::new(0.0, 0.08, 0.0),
+        tilted,
+        1,
+        stacking_solver(8),
+        wide_flat_snapshot(),
+        8,
+    );
+    for _ in 0..240 {
+        multi_tilted.tick();
+        single_tilted.tick();
+    }
+    assert!(multi_tilted.tilt_deg() < 0.5, "{}", multi_tilted.tilt_deg());
+    assert!(multi_tilted.angular_speed() < 0.05);
+    assert!(
+        single_tilted.angular_speed() > 1.0,
+        "the control never settles"
+    );
+    assert_eq!(single_tilted.cache.contacts().len(), 1);
+}
+
+#[test]
+fn tilted_box_falls_flat_within_three_hundred_ticks() {
+    let mut rig = BoxRig::new(
+        BOX_HALF_MM,
+        Vec3::new(0.0, 0.08, 0.0),
+        Quat::from_axis_angle(Vec3::X, 15.0_f32.to_radians()),
+        4,
+        stacking_solver(8),
+        wide_flat_snapshot(),
+        8,
+    );
+    let mut settled_at = None;
+    let mut peak_tilt = 0.0_f32;
+    for tick in 0..300 {
+        rig.tick();
+        let tilt = rig.tilt_deg();
+        peak_tilt = peak_tilt.max(tilt);
+        if tilt < 2.0 {
+            if settled_at.is_none() {
+                settled_at = Some(tick);
+            }
+        } else {
+            settled_at = None;
+        }
+    }
+    let settled_at = settled_at.expect("the box must come to rest flat");
+    assert!(
+        peak_tilt < 16.0,
+        "no overshoot past the start pose: {peak_tilt}"
+    );
+    assert!(rig.tilt_deg() < 2.0, "final tilt {}", rig.tilt_deg());
+    assert!(
+        rig.angular_speed() < 0.2,
+        "final spin {}",
+        rig.angular_speed()
+    );
+    assert!(
+        (rig.position().y - 0.05).abs() < 0.01,
+        "rests on its face at 50 mm, not {}",
+        rig.position().y
+    );
+    assert_eq!(rig.cache.contacts().len(), 4, "flat pose keeps four points");
+    assert!(settled_at < 300);
+}
+
+#[test]
+fn rolling_resistance_brakes_a_sphere_on_a_slope() {
+    // Three spheres on the same 8% ramp: a frictionless one slides, a
+    // Coulomb-friction one rolls, and a rolling one with resistance brakes.
+    let mut sliding = SlopeRig::new(PhysicsMaterial::FRICTIONLESS, SdfRollingConfig::DISABLED);
+    let mut rolling = SlopeRig::new(PhysicsMaterial::DEFAULT, SdfRollingConfig::DISABLED);
+    let mut braked = SlopeRig::new(
+        PhysicsMaterial::DEFAULT,
+        SdfRollingConfig::new(0.05, 5.0).expect("rolling"),
+    );
+
+    let mut rolling_ticks = 0_usize;
+    let mut braked_ticks = 0_usize;
+    let mut braked_total = 0.0_f32;
+    for _ in 0..90 {
+        assert_eq!(sliding.tick().rolling_contacts, 0, "the channel is off");
+        if rolling.tick().rolling_contacts == 0 && rolling.slip() < 0.01 {
+            rolling_ticks += 1;
+        }
+        let report = braked.tick();
+        if report.rolling_contacts > 0 {
+            braked_ticks += 1;
+        }
+        braked_total += report.total_rolling_impulse;
+    }
+
+    let slide_distance = sliding.distance_travelled();
+    let roll_distance = rolling.distance_travelled();
+    let brake_distance = braked.distance_travelled();
+    let slide_spin = sliding.spin().length();
+    let roll_spin = rolling.spin().length();
+    let brake_spin = braked.spin().length();
+    let slide_slip = sliding.slip();
+    let roll_slip = rolling.slip();
+    let brake_slip = braked.slip();
+    // No friction: the sphere slides, keeps no spin, and gets further than the
+    // rolling one because nothing converts descent into rotation.
+    assert!(slide_spin < 0.1, "frictionless spin {slide_spin}");
+    assert!(slide_slip > 0.5, "frictionless slip {slide_slip}");
+    assert!(
+        slide_distance > roll_distance + 0.02,
+        "{slide_distance} vs {roll_distance}"
+    );
+
+    // Coulomb friction alone rolls the sphere: the patch is still.
+    assert!(roll_slip < 0.01, "rolling slip {roll_slip}");
+    assert!(rolling_ticks > 80, "rolled for {rolling_ticks} ticks");
+    assert!(roll_spin > 1.0, "rolling spin {roll_spin}");
+
+    // Rolling resistance brakes it: the same trip covers less ground and ends
+    // with less spin, while the patch still holds because Coulomb friction is
+    // strong enough to keep the contact from sliding.
+    assert!(
+        brake_distance < 0.6 * roll_distance,
+        "{brake_distance} vs {roll_distance}"
+    );
+    assert!(
+        brake_spin < 0.7 * roll_spin,
+        "spin {brake_spin} vs {roll_spin}"
+    );
+    assert!(braked_ticks > 80, "braking channel ticks {braked_ticks}");
+    assert!(braked_total > 0.0, "the braking channel did work");
+    assert!(
+        brake_slip < 0.02,
+        "the braked sphere never breaks traction: {brake_slip}"
+    );
+}
+
+#[test]
+fn box_contact_replay_is_bit_identical_across_runs() {
+    let run = |ticks: usize| {
+        let mut rig = BoxRig::new(
+            BOX_HALF_MM,
+            Vec3::new(0.0, 0.052, 0.0),
+            Quat::from_axis_angle(Vec3::Z, 3.0_f32.to_radians()),
+            4,
+            stacking_solver(8),
+            wide_flat_snapshot(),
+            8,
+        );
+        let mut trace = Vec::new();
+        for _ in 0..ticks {
+            rig.tick();
+            trace.push(fingerprint(&rig.world, &rig.cache, &[rig.body]));
+        }
+        trace
+    };
+    let first = run(120);
+    let second = run(120);
+    assert_eq!(first.len(), 120);
+    for (tick, (left, right)) in first.iter().zip(second.iter()).enumerate() {
+        assert_eq!(left, right, "tick {tick} diverged");
+    }
+}
+
+#[test]
+fn box_limits_reject_before_any_write() {
+    let mut world = empty_world();
+    let ground = spawn_ground(&mut world);
+    let body = world.spawn(BodyDesc::dynamic_at(Vec3::new(0.0, 0.052, 0.0)));
+    let boxes = vec![SdfBoxBody {
+        body,
+        half_extents_mm: BOX_HALF_MM,
+    }];
+    let manifold_bytes = size_of::<ContactManifold>();
+
+    let make = |limits: SdfBoxBatchLimits| {
+        SdfBoxContactBatch::new(boxes.clone(), ground, [0, 0, 0], 0, limits)
+    };
+    assert_eq!(
+        make(SdfBoxBatchLimits::new(0, 4, 5, manifold_bytes)).map(|_| ()),
+        Err(SdfBoxBatchError::BoxLimitExceeded {
+            required: 1,
+            limit: 0
+        })
+    );
+    assert_eq!(
+        make(SdfBoxBatchLimits::new(4, 0, 5, manifold_bytes)).map(|_| ()),
+        Err(SdfBoxBatchError::InvalidPointLimit { value: 0 })
+    );
+    assert_eq!(
+        make(SdfBoxBatchLimits::new(4, 5, 5, manifold_bytes)).map(|_| ()),
+        Err(SdfBoxBatchError::InvalidPointLimit { value: 5 })
+    );
+    assert_eq!(
+        make(SdfBoxBatchLimits::new(4, 4, 4, manifold_bytes)).map(|_| ()),
+        Err(SdfBoxBatchError::WorkLimitExceeded {
+            required: SDF_BOX_QUERIES_PER_BOX,
+            limit: 4
+        })
+    );
+    assert_eq!(
+        make(SdfBoxBatchLimits::new(4, 4, 5, manifold_bytes - 1)).map(|_| ()),
+        Err(SdfBoxBatchError::ScratchBudgetExceeded {
+            required: manifold_bytes,
+            limit: manifold_bytes - 1
+        })
+    );
+
+    // A shape that is not a box, in each of the three rejection classes.
+    let zero = SdfBoxContactBatch::new(
+        vec![SdfBoxBody {
+            body,
+            half_extents_mm: [0, 50, 100],
+        }],
+        ground,
+        [0, 0, 0],
+        0,
+        SdfBoxBatchLimits::new(4, 4, 5, manifold_bytes),
+    );
+    assert_eq!(
+        zero.map(|_| ()),
+        Err(SdfBoxBatchError::Shape(SdfShapeError::ZeroHalfExtent {
+            axis: 0
+        }))
+    );
+    let oversized = SdfBoxContactBatch::new(
+        vec![SdfBoxBody {
+            body,
+            half_extents_mm: [1_000_001, 50, 100],
+        }],
+        ground,
+        [0, 0, 0],
+        0,
+        SdfBoxBatchLimits::new(4, 4, 5, manifold_bytes),
+    );
+    assert_eq!(
+        oversized.map(|_| ()),
+        Err(SdfBoxBatchError::Shape(
+            SdfShapeError::HalfExtentOutOfRange { axis: 0 }
+        ))
+    );
+    let wrong_world = SdfBoxContactBatch::new(
+        boxes.clone(),
+        body,
+        [0, 0, 0],
+        0,
+        SdfBoxBatchLimits::new(4, 4, 5, manifold_bytes),
+    );
+    assert_eq!(
+        wrong_world.map(|_| ()),
+        Err(SdfBoxBatchError::BoxIsWorldBody(body))
+    );
+    assert_eq!(
+        SdfFixedBasis::from_quat(Quat::IDENTITY),
+        Ok(SdfFixedBasis::IDENTITY)
+    );
+    // A half turn about X is a valid basis: its columns stay unit and
+    // right-handed, and it flips the local Y axis into world -Y.
+    let half_turn = SdfFixedBasis::from_quat(Quat::from_xyzw(1.0, 0.0, 0.0, 0.0)).expect("basis");
+    assert_eq!(half_turn.column(0), [SDF_ORIENTATION_ONE, 0, 0]);
+    assert_eq!(half_turn.column(1), [0, -SDF_ORIENTATION_ONE, 0]);
+    assert_eq!(half_turn.column(2), [0, 0, -SDF_ORIENTATION_ONE]);
+    let flipped = half_turn.rotate([0.0, 50.0, 0.0]);
+    assert!((flipped[1] + 50.0).abs() < 1.0e-6, "{flipped:?}");
+    let non_unit = Quat::from_xyzw(1.5, 0.0, 0.0, 0.0);
+    assert!(matches!(
+        SdfFixedBasis::from_quat(non_unit),
+        Err(SdfShapeError::NonUnitOrientation { .. })
+    ));
+    assert_eq!(
+        SdfFixedBasis::from_quat(Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0)),
+        Err(SdfShapeError::NonFiniteOrientation)
+    );
+}
+
+#[test]
+fn contact_and_rolling_budgets_reject_before_any_write() {
+    // A four-point box needs four points per tick, so a per-tick budget of
+    // three must be refused before the narrow phase runs.
+    let mut rig = BoxRig::new(
+        BOX_HALF_MM,
+        Vec3::new(0.0, 0.052, 0.0),
+        Quat::IDENTITY,
+        4,
+        stacking_solver(8),
+        wide_flat_snapshot(),
+        3,
+    );
+    rig.cache.begin_tick().expect("begin tick");
+    let before = fingerprint(&rig.world, &rig.cache, &[rig.body]);
+    assert_eq!(
+        rig.cache
+            .generate_boxes(&mut rig.batch, &rig.snapshot, &rig.world)
+            .map(|_| ()),
+        Err(SdfOrientedContactError::ContactBudgetExceeded {
+            required: 4,
+            limit: 3
+        })
+    );
+    assert_eq!(rig.cache.contacts().len(), 0, "nothing was staged");
+    assert_eq!(
+        fingerprint(&rig.world, &rig.cache, &[rig.body]),
+        before,
+        "the world did not move"
+    );
+    rig.cache.end_tick().expect("end tick");
+
+    // A resident rolling impulse larger than a lowered cap must be refused by
+    // the solve wrapper before the solver writes a velocity.
+    let mut braked = SlopeRig::new(
+        PhysicsMaterial::DEFAULT,
+        SdfRollingConfig::new(0.05, 5.0).expect("rolling"),
+    );
+    for _ in 0..10 {
+        braked.tick();
+    }
+    let accumulated: f32 = braked
+        .cache
+        .contacts()
+        .iter()
+        .map(|contact| {
+            contact.rolling_impulse()[0]
+                .abs()
+                .max(contact.rolling_impulse()[1].abs())
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(accumulated > 0.0, "the channel accumulated");
+    let solver = SdfContactSolverConfig::default()
+        .with_rolling(SdfRollingConfig::new(0.05, 1.0e-12).expect("tight cap"))
+        .expect("rolling config");
+    braked.cache.set_solver_config(solver).expect("config");
+    braked.cache.begin_tick().expect("begin tick");
+    braked
+        .cache
+        .generate(&mut braked.batch, &braked.snapshot, &braked.world)
+        .expect("generate");
+    let before = fingerprint(&braked.world, &braked.cache, &[braked.sphere]);
+    let rejected = braked.cache.solve_boxes(&mut braked.world, DT);
+    assert!(
+        matches!(
+            rejected,
+            Err(SdfOrientedContactError::RollingImpulseBudgetExceeded { .. })
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        fingerprint(&braked.world, &braked.cache, &[braked.sphere]),
+        before,
+        "a rejected solve rewinds nothing because it wrote nothing"
+    );
+    braked.cache.end_tick().expect("end tick");
 }

@@ -147,8 +147,8 @@ use prism_physics_core::{
 use prism_world_residency::BrickCoord;
 
 use super::{
-    SdfBridgeError, SdfBroadPhase, SdfDistanceGradient, SdfPhysicsSnapshot, SdfSphereBatchError,
-    SdfSphereBody, SdfSphereContactBatch, WorldSdfTransform,
+    SdfBoxContactBatch, SdfBridgeError, SdfBroadPhase, SdfDistanceGradient, SdfPhysicsSnapshot,
+    SdfSphereBatchError, SdfSphereBody, SdfSphereContactBatch, WorldSdfTransform,
 };
 
 /// Hard limits for [`SdfContactCache`].
@@ -503,6 +503,80 @@ impl Default for SdfContactMaterial {
     }
 }
 
+/// Rolling-resistance settings of the contact solver.
+///
+/// Coulomb friction resists the *tangential velocity of the contact point*.
+/// On a sphere that also produces a torque, but it cannot express the separate
+/// phenomenon of rolling resistance: a wheel that rolls without slipping still
+/// decelerates. This channel adds a pure torque couple about the two axes of
+/// the contact plane, so it opposes relative spin without touching the normal
+/// or tangential impulses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SdfRollingConfig {
+    /// Whether the rolling channel runs at all.
+    pub enabled: bool,
+    /// Rolling-resistance coefficient `μ_r`, in `[0, ∞)`.
+    ///
+    /// The resistance moment of one contact is `μ_r * N * R`, where `N` is the
+    /// accumulated normal impulse and `R` is the lever from the body centre to
+    /// the contact point. It can only *remove* spin, never create it: Coulomb
+    /// friction is what turns sliding into rolling. A large enough `μ_r`
+    /// therefore brakes a rolling body until the spin it needs to keep rolling
+    /// is gone, and the body slips and descends more slowly.
+    pub coefficient: f32,
+    /// Hard ceiling on the angular impulse one contact may receive, in newton-metre-seconds.
+    ///
+    /// The resistance moment is clamped to this value *and* to
+    /// `coefficient * normal_impulse * lever`, so a huge normal load can never
+    /// inject an unbounded spin impulse. Zero disables the channel even when
+    /// `enabled` is set.
+    pub max_angular_impulse_ns: f32,
+}
+
+impl SdfRollingConfig {
+    /// The shipped configuration: the channel is off.
+    pub const DISABLED: Self = Self {
+        enabled: false,
+        coefficient: 0.0,
+        max_angular_impulse_ns: 0.0,
+    };
+
+    /// Creates an enabled rolling model bounded by `max_angular_impulse_ns`.
+    pub fn new(
+        coefficient: f32,
+        max_angular_impulse_ns: f32,
+    ) -> Result<Self, SdfContactCacheError> {
+        let config = Self {
+            enabled: true,
+            coefficient,
+            max_angular_impulse_ns,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Checks that the coefficients are finite and non-negative.
+    pub fn validate(&self) -> Result<(), SdfContactCacheError> {
+        if !self.coefficient.is_finite() || self.coefficient < 0.0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "rolling.coefficient",
+            });
+        }
+        if !self.max_angular_impulse_ns.is_finite() || self.max_angular_impulse_ns < 0.0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "rolling.max_angular_impulse_ns",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for SdfRollingConfig {
+    fn default() -> Self {
+        Self::DISABLED
+    }
+}
+
 /// Sequential-impulse settings for [`SdfContactCache::solve`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SdfContactSolverConfig {
@@ -541,6 +615,8 @@ pub struct SdfContactSolverConfig {
     pub convergence_impulse_tolerance: f32,
     /// Order in which contact points are visited within one sweep.
     pub solve_order: SdfSolveOrder,
+    /// Rolling-resistance channel, disabled by default.
+    pub rolling: SdfRollingConfig,
 }
 
 impl SdfContactSolverConfig {
@@ -568,6 +644,7 @@ impl SdfContactSolverConfig {
             max_iterations: defaults.max_iterations,
             convergence_impulse_tolerance: defaults.convergence_impulse_tolerance,
             solve_order: defaults.solve_order,
+            rolling: defaults.rolling,
         };
         config.validate()?;
         Ok(config)
@@ -589,6 +666,16 @@ impl SdfContactSolverConfig {
         self.max_iterations = max_iterations;
         self.convergence_impulse_tolerance = convergence_impulse_tolerance;
         self.solve_order = solve_order;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Replaces the rolling-resistance channel of an existing configuration.
+    ///
+    /// The channel is validated immediately, so an enabled model always carries
+    /// a finite non-negative coefficient and a finite impulse ceiling.
+    pub fn with_rolling(mut self, rolling: SdfRollingConfig) -> Result<Self, SdfContactCacheError> {
+        self.rolling = rolling;
         self.validate()?;
         Ok(self)
     }
@@ -638,6 +725,7 @@ impl SdfContactSolverConfig {
                 field: "convergence_impulse_tolerance",
             });
         }
+        self.rolling.validate()?;
         let sweeps = u64::from(self.velocity_iterations) * u64::from(self.position_rounds);
         if sweeps > u64::from(self.max_iterations) {
             return Err(SdfContactCacheError::IterationBudgetExceeded {
@@ -664,6 +752,7 @@ impl Default for SdfContactSolverConfig {
             max_iterations: 32,
             convergence_impulse_tolerance: 1.0e-4,
             solve_order: SdfSolveOrder::Depth,
+            rolling: SdfRollingConfig::DISABLED,
         }
     }
 }
@@ -908,6 +997,7 @@ pub struct SdfPersistentContact {
     material: SdfContactMaterial,
     normal_impulse: f32,
     tangent_impulse: [f32; 2],
+    rolling_impulse: [f32; 2],
     basis: [Vec3; 2],
     unmatched_ticks: u32,
     matched: bool,
@@ -924,6 +1014,7 @@ impl SdfPersistentContact {
             material: staged.material,
             normal_impulse: 0.0,
             tangent_impulse: [0.0, 0.0],
+            rolling_impulse: [0.0, 0.0],
             basis: tangent_basis(staged.normal),
             unmatched_ticks: 0,
             matched: false,
@@ -988,6 +1079,16 @@ impl SdfPersistentContact {
     #[must_use]
     pub const fn tangent_impulse(self) -> [f32; 2] {
         self.tangent_impulse
+    }
+
+    /// Returns the accumulated rolling-resistance angular impulses.
+    ///
+    /// The two components are angular impulses about the two tangent axes of
+    /// [`Self::normal`], in newton-metre-seconds. They are zero while
+    /// [`SdfRollingConfig::enabled`] is `false`.
+    #[must_use]
+    pub const fn rolling_impulse(self) -> [f32; 2] {
+        self.rolling_impulse
     }
 
     /// Returns `true` when the contact matched a manifold during the open tick.
@@ -1064,6 +1165,12 @@ pub struct SdfContactSolveReport {
     pub max_correction_speed_m_s: f32,
     /// Sum of the final normal impulses in newton-seconds.
     pub total_normal_impulse: f32,
+    /// Contacts whose rolling channel was active this tick.
+    pub rolling_contacts: usize,
+    /// Contacts that received a warm-start rolling impulse.
+    pub rolling_started: usize,
+    /// Sum of the final rolling angular-impulse magnitudes, in newton-metre-seconds.
+    pub total_rolling_impulse: f32,
     /// Velocity sweeps actually run, at most [`SdfContactSolverConfig::max_iterations`].
     pub iterations_run: u32,
     /// Position rounds actually run, at most [`SdfContactSolverConfig::position_rounds`].
@@ -1091,6 +1198,92 @@ pub struct SdfContactEndTickReport {
     pub capacity: usize,
     /// Number of completed ticks.
     pub tick: u64,
+}
+
+/// Failure of the oriented-box path: generation, solving, or its own budgets.
+///
+/// The enum is separate from [`SdfContactCacheError`] on purpose. Shape
+/// authoring and the box batch carry their own diagnostics, and a caller that
+/// only drives boxes can match on one type without a wildcard arm over every
+/// cache variant. The two wrapped variants convert with `From`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SdfOrientedContactError {
+    /// The persistent cache rejected the call.
+    Cache(SdfContactCacheError),
+    /// The box narrow phase rejected the call.
+    Box(super::SdfBoxBatchError),
+    /// The realised or worst-case contact count exceeded the per-tick budget.
+    ContactBudgetExceeded {
+        /// Points the batch needs.
+        required: usize,
+        /// Points the cache accepts per tick.
+        limit: usize,
+    },
+    /// A resident rolling impulse exceeded the configured cap before a solve.
+    RollingImpulseBudgetExceeded {
+        /// Largest resident rolling impulse magnitude, in newton-metre-seconds.
+        required: f32,
+        /// Configured cap, in newton-metre-seconds.
+        limit: f32,
+    },
+    /// A generated manifold named a body that is not in the batch.
+    UnknownBox(BodyHandle),
+}
+
+impl fmt::Display for SdfOrientedContactError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cache(error) => write!(formatter, "oriented contact cache error: {error}"),
+            Self::Box(error) => write!(formatter, "oriented box narrow phase error: {error}"),
+            Self::ContactBudgetExceeded { required, limit } => write!(
+                formatter,
+                "oriented contact budget exceeded: required {required}, limit {limit}"
+            ),
+            Self::RollingImpulseBudgetExceeded { required, limit } => write!(
+                formatter,
+                "rolling impulse budget exceeded: required {required}, limit {limit}"
+            ),
+            Self::UnknownBox(body) => write!(
+                formatter,
+                "oriented manifold named a body outside the batch: {body:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SdfOrientedContactError {}
+
+impl From<SdfContactCacheError> for SdfOrientedContactError {
+    fn from(error: SdfContactCacheError) -> Self {
+        Self::Cache(error)
+    }
+}
+
+impl From<super::SdfBoxBatchError> for SdfOrientedContactError {
+    fn from(error: super::SdfBoxBatchError) -> Self {
+        Self::Box(error)
+    }
+}
+
+/// Result of one [`SdfContactCache::generate_boxes`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SdfBoxGenerateReport {
+    /// Boxes supplied by the batch.
+    pub boxes: usize,
+    /// SDF queries the narrow phase performed.
+    pub queries: usize,
+    /// Contact points emitted by the narrow phase.
+    pub contacts: usize,
+    /// Points that matched a resident contact.
+    pub matched: usize,
+    /// Points inserted as new resident contacts.
+    pub inserted: usize,
+    /// Resident contacts after the merge.
+    pub resident: usize,
+    /// Configured resident capacity.
+    pub capacity: usize,
+    /// Deepest penetration emitted by the narrow phase, in metres.
+    pub max_penetration_m: f32,
 }
 
 /// Persistent contact cache and minimal sequential-impulse solver.
@@ -1350,6 +1543,22 @@ impl SdfContactCache {
             .binary_search_by_key(&body_order(body), |(handle, _)| body_order(*handle))
             .ok()
             .map(|index| self.materials[index].1)
+    }
+
+    /// Stores a per-body material override.
+    /// Replaces the solver configuration for subsequent ticks.
+    ///
+    /// The configuration is validated first, so an invalid replacement is
+    /// rejected without changing the cache. Contacts generated afterwards use
+    /// the new setting; impulses already accumulated keep their values until
+    /// the next solve refreshes them.
+    pub fn set_solver_config(
+        &mut self,
+        config: SdfContactSolverConfig,
+    ) -> Result<(), SdfContactCacheError> {
+        config.validate()?;
+        self.solver = config;
+        Ok(())
     }
 
     /// Stores a per-body material override.
@@ -1676,30 +1885,95 @@ impl SdfContactCache {
         batch: &SdfSphereContactBatch,
         world: &PhysicsWorld,
     ) -> Result<(), SdfContactCacheError> {
-        self.staged.clear();
-        {
-            let materials = &self.materials;
-            let staged = &mut self.staged;
-            for manifold in &self.query {
-                let sphere = batch
-                    .spheres()
-                    .binary_search_by_key(&body_order(manifold.body_b), |sphere| {
-                        body_order(sphere.body)
-                    })
-                    .map_err(|_| SdfContactCacheError::UnknownSphere(manifold.body_b))?;
-                let sphere =
-                    u32::try_from(sphere).map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
-                stage_manifold(
-                    manifold,
-                    sphere,
-                    world,
-                    materials,
-                    self.default_material,
-                    staged,
-                )?;
-            }
+        let spheres = batch.spheres();
+        stage_query(
+            &self.query,
+            world,
+            &self.materials,
+            self.default_material,
+            |body| {
+                let ordinal = spheres
+                    .binary_search_by_key(&body_order(body), |sphere| body_order(sphere.body))
+                    .map_err(|_| SdfContactCacheError::UnknownSphere(body))?;
+                u32::try_from(ordinal).map_err(|_| SdfContactCacheError::ArithmeticOverflow)
+            },
+            &mut self.staged,
+        )
+    }
+
+    /// Generates box-vs-SDF contacts and folds them into the persistent cache.
+    ///
+    /// May run once per tick and is mutually exclusive with
+    /// [`Self::generate`]. The worst-case point count of the batch is checked
+    /// against [`SdfContactCacheLimits::max_contacts_per_tick`] *before* the
+    /// narrow phase runs, and the realised point count is checked again before
+    /// any contact is staged, so a rejected call leaves the resident cache, the
+    /// tick state, and the world untouched.
+    pub fn generate_boxes(
+        &mut self,
+        batch: &mut SdfBoxContactBatch,
+        snapshot: &SdfPhysicsSnapshot,
+        world: &PhysicsWorld,
+    ) -> Result<SdfBoxGenerateReport, SdfOrientedContactError> {
+        if !self.open {
+            return Err(SdfContactCacheError::TickNotOpen.into());
         }
-        Ok(())
+        if self.generated {
+            return Err(SdfContactCacheError::GenerateAlreadyPerformed.into());
+        }
+        let worst = batch.worst_case_contacts();
+        if worst > self.limits.max_contacts_per_tick {
+            return Err(SdfOrientedContactError::ContactBudgetExceeded {
+                required: worst,
+                limit: self.limits.max_contacts_per_tick,
+            });
+        }
+        self.query.clear();
+        let narrow = batch.generate(snapshot, world, &mut self.query)?;
+        if self.query.len() > self.limits.max_contacts_per_tick {
+            return Err(SdfOrientedContactError::ContactBudgetExceeded {
+                required: self.query.len(),
+                limit: self.limits.max_contacts_per_tick,
+            });
+        }
+        self.stage_generated_boxes(batch, world)?;
+        self.generated = true;
+        let committed = self.commit_staged()?;
+        Ok(SdfBoxGenerateReport {
+            boxes: narrow.boxes,
+            queries: narrow.queries,
+            contacts: self.query.len(),
+            matched: committed.matched,
+            inserted: committed.inserted,
+            resident: self.records.len(),
+            capacity: self.limits.max_contacts,
+            max_penetration_m: narrow.max_penetration_m,
+        })
+    }
+
+    /// Folds staged box manifolds into persistent contacts.
+    ///
+    /// Box ordinals are recovered from the batch's sorted descriptor list, so
+    /// each box keeps a stable ordinal across ticks exactly like a sphere.
+    fn stage_generated_boxes(
+        &mut self,
+        batch: &SdfBoxContactBatch,
+        world: &PhysicsWorld,
+    ) -> Result<(), SdfOrientedContactError> {
+        let boxes = batch.boxes();
+        stage_query(
+            &self.query,
+            world,
+            &self.materials,
+            self.default_material,
+            |body| {
+                let ordinal = boxes
+                    .binary_search_by_key(&body_order(body), |box_body| body_order(box_body.body))
+                    .map_err(|_| SdfOrientedContactError::UnknownBox(body))?;
+                u32::try_from(ordinal).map_err(|_| SdfContactCacheError::ArithmeticOverflow.into())
+            },
+            &mut self.staged,
+        )
     }
 
     /// Ingests one narrow-phase manifold, folding its points into the cache.
@@ -1802,6 +2076,16 @@ impl SdfContactCache {
                 apply_solve_impulse(world, &point, warm_normal, warm_tangent)?;
                 report.warm_started += 1;
             }
+            if point.rolling_impulse != [0.0, 0.0] {
+                apply_rolling_impulse(world, &point, point.rolling_impulse)?;
+                report.rolling_started = report.rolling_started.saturating_add(1);
+            }
+            if point.rolling_ceiling > 0.0
+                && point.rolling_coefficient > 0.0
+                && point.rolling_lever > 0.0
+            {
+                report.rolling_contacts = report.rolling_contacts.saturating_add(1);
+            }
             self.solve_points.push(point);
         }
         self.solved = true;
@@ -1840,8 +2124,12 @@ impl SdfContactCache {
             let record = &mut self.records[point.record];
             record.normal_impulse = point.normal_impulse;
             record.tangent_impulse = point.tangent_impulse;
+            record.rolling_impulse = point.rolling_impulse;
             record.basis = point.basis;
             report.total_normal_impulse += point.normal_impulse;
+            report.total_rolling_impulse += (point.rolling_impulse[0] * point.rolling_impulse[0]
+                + point.rolling_impulse[1] * point.rolling_impulse[1])
+                .sqrt();
             if point.normal_impulse > 0.0 {
                 report.solved += 1;
             }
@@ -1851,6 +2139,38 @@ impl SdfContactCache {
         report.sleep = self.sleep_report;
         self.manifolds_dirty = true;
         Ok(report)
+    }
+
+    /// Solves one tick of the oriented-box path with its impulse budget checked first.
+    ///
+    /// A rolling impulse is clamped to
+    /// [`SdfRollingConfig::max_angular_impulse_ns`] when it is produced, so a
+    /// resident impulse can only exceed the cap after the configuration was
+    /// lowered between ticks. That case is rejected here, before the solver
+    /// writes a single velocity or position, so a failed call leaves the world
+    /// bit-identical.
+    pub fn solve_boxes(
+        &mut self,
+        world: &mut PhysicsWorld,
+        dt: f32,
+    ) -> Result<SdfContactSolveReport, SdfOrientedContactError> {
+        if self.solver.rolling.enabled {
+            let limit = self.solver.rolling.max_angular_impulse_ns;
+            let mut required = 0.0f32;
+            for record in &self.records {
+                let magnitude = (record.rolling_impulse[0] * record.rolling_impulse[0]
+                    + record.rolling_impulse[1] * record.rolling_impulse[1])
+                    .sqrt();
+                required = required.max(magnitude);
+            }
+            if required > limit {
+                return Err(SdfOrientedContactError::RollingImpulseBudgetExceeded {
+                    required,
+                    limit,
+                });
+            }
+        }
+        Ok(self.solve(world, dt)?)
     }
 
     /// Closes the tick, evicts contacts that exceeded the TTL, and advances time.
@@ -1986,6 +2306,43 @@ impl SdfContactCache {
             if delta != [0.0, 0.0] {
                 apply_solve_impulse(world, point, 0.0, delta)?;
                 max_delta = max_delta.max(delta[0].abs()).max(delta[1].abs());
+            }
+
+            // Rolling resistance: a pure torque couple about the contact plane.
+            // It shares the disk-projection shape of the tangential channel but
+            // never feeds back into the normal or tangential impulses.
+            if point.rolling_coefficient > 0.0 && point.rolling_ceiling > 0.0 {
+                let spin = relative_angular_velocity(world, point);
+                let spin = [
+                    spin.dot(point.rolling_axis[0]),
+                    spin.dot(point.rolling_axis[1]),
+                ];
+                let candidate = [
+                    point.rolling_impulse[0] - point.rolling_gain_inverse[0] * spin[0],
+                    point.rolling_impulse[1] - point.rolling_gain_inverse[1] * spin[1],
+                ];
+                let magnitude = (candidate[0] * candidate[0] + candidate[1] * candidate[1]).sqrt();
+                let moment = finite_or_zero(
+                    point.rolling_coefficient * point.normal_impulse * point.rolling_lever,
+                );
+                let limit = moment.max(0.0).min(point.rolling_ceiling);
+                let limited = if magnitude <= limit {
+                    candidate
+                } else if magnitude > 0.0 {
+                    let scale = limit / magnitude;
+                    [candidate[0] * scale, candidate[1] * scale]
+                } else {
+                    [0.0, 0.0]
+                };
+                let delta = [
+                    limited[0] - point.rolling_impulse[0],
+                    limited[1] - point.rolling_impulse[1],
+                ];
+                point.rolling_impulse = limited;
+                if delta != [0.0, 0.0] {
+                    apply_rolling_impulse(world, point, delta)?;
+                    max_delta = max_delta.max(delta[0].abs()).max(delta[1].abs());
+                }
             }
         }
         Ok(max_delta)
@@ -2462,6 +2819,18 @@ struct SolvePoint {
     restitution_target: f32,
     normal_impulse: f32,
     tangent_impulse: [f32; 2],
+    /// Accumulated angular impulses of the rolling channel, in newton-metre-seconds.
+    rolling_impulse: [f32; 2],
+    /// Couple axes of the two rolling channels, i.e. the tangent basis.
+    rolling_axis: [Vec3; 2],
+    /// Inverse angular gain of the two rolling channels; zero when immovable.
+    rolling_gain_inverse: [f32; 2],
+    /// Lever arm `max(|r_a|, |r_b|)` used to turn the normal impulse into a moment.
+    rolling_lever: f32,
+    /// Rolling-resistance coefficient copied from the solver configuration.
+    rolling_coefficient: f32,
+    /// Absolute angular-impulse ceiling copied from the solver configuration.
+    rolling_ceiling: f32,
     /// Penetration already removed by the position passes of this solve.
     applied_correction: f32,
 }
@@ -2552,6 +2921,32 @@ fn push_body_stat(stats: &mut Vec<BodyContactStat>, body: BodyHandle, penetratio
             },
         ),
     }
+}
+
+/// Stages every manifold of one narrow-phase pass with batch-resolved ordinals.
+///
+/// `ordinal_of` maps the movable body of a manifold to the stable ordinal the
+/// batch assigned it; `E` lets the sphere path keep
+/// [`SdfContactCacheError::UnknownSphere`] while the box path reports
+/// [`SdfOrientedContactError::UnknownBox`].
+fn stage_query<E, F>(
+    query: &[ContactManifold],
+    world: &PhysicsWorld,
+    materials: &[(BodyHandle, SdfContactMaterial)],
+    fallback: SdfContactMaterial,
+    mut ordinal_of: F,
+    staged: &mut Vec<StagedContact>,
+) -> Result<(), E>
+where
+    E: From<SdfContactCacheError>,
+    F: FnMut(BodyHandle) -> Result<u32, E>,
+{
+    staged.clear();
+    for manifold in query {
+        let ordinal = ordinal_of(manifold.body_b)?;
+        stage_manifold(manifold, ordinal, world, materials, fallback, staged)?;
+    }
+    Ok(())
 }
 
 fn stage_manifold(
@@ -2765,6 +3160,30 @@ fn build_solve_point(
         tangent_impulse[0] *= scale;
         tangent_impulse[1] *= scale;
     }
+    let rolling_lever = r_a.length().max(r_b.length());
+    let rolling_limit = rolling_impulse_limit(normal_impulse, &config.rolling, rolling_lever);
+    let rolling_impulse = if config.rolling.enabled {
+        let mut rolling = [
+            finite_or_zero(record.rolling_impulse[0] * warm),
+            finite_or_zero(record.rolling_impulse[1] * warm),
+        ];
+        let magnitude = (rolling[0] * rolling[0] + rolling[1] * rolling[1]).sqrt();
+        if magnitude > rolling_limit {
+            let scale = if magnitude > 0.0 {
+                rolling_limit / magnitude
+            } else {
+                0.0
+            };
+            rolling[0] *= scale;
+            rolling[1] *= scale;
+        }
+        rolling
+    } else {
+        [0.0, 0.0]
+    };
+
+    let movable_a = is_movable(properties_a);
+    let movable_b = is_movable(properties_b);
 
     Ok(SolvePoint {
         record: 0,
@@ -2778,8 +3197,8 @@ fn build_solve_point(
         normal: record.normal,
         basis,
         material: record.material,
-        movable_a: is_movable(properties_a),
-        movable_b: is_movable(properties_b),
+        movable_a,
+        movable_b,
         mass_normal,
         mass_tangent,
         penetration: record.penetration,
@@ -2788,6 +3207,20 @@ fn build_solve_point(
         restitution_target,
         normal_impulse,
         tangent_impulse,
+        rolling_impulse,
+        rolling_axis: [basis[0], basis[1]],
+        rolling_gain_inverse: rolling_gain(inertia_a, inertia_b, movable_a, movable_b, basis),
+        rolling_lever,
+        rolling_coefficient: if config.rolling.enabled {
+            config.rolling.coefficient
+        } else {
+            0.0
+        },
+        rolling_ceiling: if config.rolling.enabled {
+            config.rolling.max_angular_impulse_ns
+        } else {
+            0.0
+        },
         applied_correction: 0.0,
     })
 }
@@ -2830,6 +3263,19 @@ fn apply_solve_impulse(
     Ok(())
 }
 
+/// Returns the relative angular velocity `ω_b - ω_a` of one contact point.
+fn relative_angular_velocity(world: &PhysicsWorld, point: &SolvePoint) -> Vec3 {
+    let angular_a = world
+        .bodies
+        .angular_velocity(point.body_a)
+        .unwrap_or_default();
+    let angular_b = world
+        .bodies
+        .angular_velocity(point.body_b)
+        .unwrap_or_default();
+    angular_b - angular_a
+}
+
 fn effective_mass(
     inv_mass_a: f32,
     inv_mass_b: f32,
@@ -2847,6 +3293,74 @@ fn effective_mass(
     } else {
         0.0
     }
+}
+
+/// Returns the inverse angular gain of the two rolling channels.
+///
+/// Channel `i` applies a couple about `basis[1 - i]` and is measured against
+/// the relative angular velocity about `basis[i]`, so the two channels form a
+/// coupled pair exactly like the two tangential directions. A body pair that
+/// cannot rotate on either axis yields a zero inverse, which disables the
+/// channel for that point instead of dividing by zero.
+fn rolling_gain(
+    inertia_a: Mat3,
+    inertia_b: Mat3,
+    movable_a: bool,
+    movable_b: bool,
+    basis: [Vec3; 2],
+) -> [f32; 2] {
+    let zero = Mat3::ZERO;
+    let combined =
+        if movable_a { inertia_a } else { zero } + if movable_b { inertia_b } else { zero };
+    let mut inverse = [0.0f32; 2];
+    for channel in 0..2 {
+        // The channel applies its torque along the same tangent it measures, so
+        // the gain is the diagonal `t · (I^-1 t)`: positive for a body with any
+        // rotational mobility, and exactly the scalar that turns a measured
+        // spin rate into the impulse that cancels it.
+        let tangent = basis[channel];
+        let gain = tangent.dot(combined * tangent);
+        if gain > 0.0 && gain.is_finite() {
+            inverse[channel] = 1.0 / gain;
+        }
+    }
+    inverse
+}
+
+/// Returns the angular-impulse radius allowed for one contact.
+///
+/// The rolling resistance moment of a loaded contact is `μ_r * N * R`, and it
+/// is additionally capped by the configured ceiling, so a huge normal load can
+/// never inject an unbounded spin.
+fn rolling_impulse_limit(normal_impulse: f32, config: &SdfRollingConfig, lever: f32) -> f32 {
+    if !config.enabled {
+        return 0.0;
+    }
+    let moment = finite_or_zero(config.coefficient * normal_impulse * lever);
+    let ceiling = finite_or_zero(config.max_angular_impulse_ns);
+    moment.max(0.0).min(ceiling.max(0.0))
+}
+
+/// Applies one rolling angular-impulse delta as a pure torque couple.
+fn apply_rolling_impulse(
+    world: &mut PhysicsWorld,
+    point: &SolvePoint,
+    delta: [f32; 2],
+) -> Result<(), SdfContactCacheError> {
+    if delta == [0.0, 0.0] {
+        return Ok(());
+    }
+    let couple = point.rolling_axis[0] * delta[0] + point.rolling_axis[1] * delta[1];
+    if !couple.is_finite() {
+        return Err(SdfContactCacheError::SolverImpulseRejected(point.body_b));
+    }
+    if point.movable_b && !world.apply_torque_impulse(point.body_b, couple) {
+        return Err(SdfContactCacheError::SolverImpulseRejected(point.body_b));
+    }
+    if point.movable_a && !world.apply_torque_impulse(point.body_a, -couple) {
+        return Err(SdfContactCacheError::SolverImpulseRejected(point.body_a));
+    }
+    Ok(())
 }
 
 /// Builds a deterministic orthonormal tangent basis for `normal`.
@@ -3169,7 +3683,7 @@ fn manifold_from_gradient(
 /// Converts a body position in metres to world millimetres.
 ///
 /// Mirrors the narrow-phase conversion so both paths derive the same centre.
-fn position_to_world_mm(position: Vec3, origin_mm: [i64; 3]) -> Option<[i64; 3]> {
+pub(super) fn position_to_world_mm(position: Vec3, origin_mm: [i64; 3]) -> Option<[i64; 3]> {
     if !position.is_finite() {
         return None;
     }

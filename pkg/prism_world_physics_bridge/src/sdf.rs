@@ -20,12 +20,22 @@ pub use sphere_batch::{
     SdfSphereBatchError, SdfSphereBatchLimits, SdfSphereBatchReport, SdfSphereBody,
     SdfSphereContactBatch,
 };
+mod oriented_shape;
+pub use oriented_shape::{
+    SdfFixedBasis, SdfOrientedBox, SdfShapeError, SDF_MAX_HALF_EXTENT_MM, SDF_ORIENTATION_ONE,
+};
+mod box_contact;
+pub use box_contact::{
+    SdfBoxBatchError, SdfBoxBatchLimits, SdfBoxBatchReport, SdfBoxBody, SdfBoxContactBatch,
+    SDF_BOX_QUERIES_PER_BOX,
+};
 mod contact_cache;
 pub use contact_cache::{
-    SdfBodySleep, SdfBroadPhaseGenerateReport, SdfContactCache, SdfContactCacheError,
-    SdfContactCacheLimits, SdfContactEndTickReport, SdfContactGenerateReport, SdfContactKey,
-    SdfContactMaterial, SdfContactSolveReport, SdfContactSolverConfig, SdfPersistentContact,
-    SdfSleepConfig, SdfSleepReport, SdfSolveOrder,
+    SdfBodySleep, SdfBoxGenerateReport, SdfBroadPhaseGenerateReport, SdfContactCache,
+    SdfContactCacheError, SdfContactCacheLimits, SdfContactEndTickReport, SdfContactGenerateReport,
+    SdfContactKey, SdfContactMaterial, SdfContactSolveReport, SdfContactSolverConfig,
+    SdfOrientedContactError, SdfPersistentContact, SdfRollingConfig, SdfSleepConfig,
+    SdfSleepReport, SdfSolveOrder,
 };
 mod broad_phase;
 pub use broad_phase::{

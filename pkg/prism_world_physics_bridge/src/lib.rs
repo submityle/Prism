@@ -13,18 +13,21 @@
 mod sdf;
 
 pub use sdf::{
-    SdfBodySleep, SdfBounds, SdfBridgeError, SdfBroadPhase, SdfBroadPhaseCandidate,
-    SdfBroadPhaseCell, SdfBroadPhaseConfig, SdfBroadPhaseError, SdfBroadPhaseGenerateReport,
-    SdfBroadPhaseLimits, SdfBroadPhaseReport, SdfBroadPhaseSphere, SdfContactCache,
-    SdfContactCacheError, SdfContactCacheLimits, SdfContactEndTickReport, SdfContactGenerateReport,
-    SdfContactKey, SdfContactMaterial, SdfContactSolveReport, SdfContactSolverConfig,
-    SdfDistanceGradient, SdfPersistentContact, SdfPhysicsBridgeBudget, SdfPhysicsSnapshot,
+    SdfBodySleep, SdfBounds, SdfBoxBatchError, SdfBoxBatchLimits, SdfBoxBatchReport, SdfBoxBody,
+    SdfBoxContactBatch, SdfBoxGenerateReport, SdfBridgeError, SdfBroadPhase,
+    SdfBroadPhaseCandidate, SdfBroadPhaseCell, SdfBroadPhaseConfig, SdfBroadPhaseError,
+    SdfBroadPhaseGenerateReport, SdfBroadPhaseLimits, SdfBroadPhaseReport, SdfBroadPhaseSphere,
+    SdfContactCache, SdfContactCacheError, SdfContactCacheLimits, SdfContactEndTickReport,
+    SdfContactGenerateReport, SdfContactKey, SdfContactMaterial, SdfContactSolveReport,
+    SdfContactSolverConfig, SdfDistanceGradient, SdfFixedBasis, SdfOrientedBox,
+    SdfOrientedContactError, SdfPersistentContact, SdfPhysicsBridgeBudget, SdfPhysicsSnapshot,
     SdfQueryResult, SdfRebakeError, SdfRebakeLimits, SdfRebakePoint, SdfRebakeRegion,
-    SdfRebakeReport, SdfRebakeResource, SdfRebakeUpdate, SdfRebakeWork, SdfSleepConfig,
-    SdfSleepReport, SdfSolveOrder, SdfSphereBatchError, SdfSphereBatchLimits, SdfSphereBatchReport,
-    SdfSphereBody, SdfSphereContactBatch, WorldSdfPhysicsBridge, WorldSdfSnapshot,
-    WorldSdfTransform, WORLD_SDF_BRICK_METADATA_BYTES, WORLD_SDF_HEADER_BYTES,
-    WORLD_SDF_SAMPLE_BYTES,
+    SdfRebakeReport, SdfRebakeResource, SdfRebakeUpdate, SdfRebakeWork, SdfRollingConfig,
+    SdfShapeError, SdfSleepConfig, SdfSleepReport, SdfSolveOrder, SdfSphereBatchError,
+    SdfSphereBatchLimits, SdfSphereBatchReport, SdfSphereBody, SdfSphereContactBatch,
+    WorldSdfPhysicsBridge, WorldSdfSnapshot, WorldSdfTransform, SDF_BOX_QUERIES_PER_BOX,
+    SDF_MAX_HALF_EXTENT_MM, SDF_ORIENTATION_ONE, WORLD_SDF_BRICK_METADATA_BYTES,
+    WORLD_SDF_HEADER_BYTES, WORLD_SDF_SAMPLE_BYTES,
 };
 #[cfg(feature = "tasks")]
 pub use sdf::{SdfRebakeTask, SdfRebakeTaskError};
