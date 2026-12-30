@@ -65,6 +65,8 @@ pub const SCENE_TEMPLATE_SCHEMA: u32 = 2;
 pub mod audio;
 pub mod cost;
 #[cfg(feature = "materialize")]
+pub mod edit_history;
+#[cfg(feature = "materialize")]
 pub mod entity_update;
 pub mod identity;
 pub mod identity_migration;
@@ -109,6 +111,12 @@ pub mod template_view;
 
 pub use audio::AudioSourceNode;
 pub use cost::ScenePlanCost;
+#[cfg(feature = "materialize")]
+pub use edit_history::{
+    BarrierReceipt, BudgetScope, ClearReceipt, CommitReceipt, EditCommand, EditError, EditHistory,
+    EditKind, EditLimits, InstanceRestorer, IrreversibleEdit, IrreversibleReason, OverflowPolicy,
+    RedoReceipt, Reversibility, ReversibleEdit, RollbackReceipt, UndoReceipt,
+};
 #[cfg(feature = "materialize")]
 pub use entity_update::{
     live_layout, migrate_instance, update_instance_in_place, update_scene_tree, CandidateKind,
@@ -221,6 +229,12 @@ pub use template_hot_reload::{
 pub mod prelude {
     pub use crate::audio::AudioSourceNode;
     pub use crate::cost::ScenePlanCost;
+    #[cfg(feature = "materialize")]
+    pub use crate::edit_history::{
+        BarrierReceipt, BudgetScope, ClearReceipt, CommitReceipt, EditCommand, EditError,
+        EditHistory, EditKind, EditLimits, InstanceRestorer, IrreversibleEdit, IrreversibleReason,
+        OverflowPolicy, RedoReceipt, Reversibility, ReversibleEdit, RollbackReceipt, UndoReceipt,
+    };
     pub use crate::identity::{LocalEntityId, NameTable, PersistentId, PersistentIdBuilder};
     pub use crate::instance::SceneInstance;
     pub use crate::instantiate::{
@@ -300,6 +314,10 @@ mod audio_tests;
 #[cfg(test)]
 #[path = "../text/unit/cost.rs"]
 mod cost_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/edit_history.rs"]
+mod edit_history_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/entity_update.rs"]

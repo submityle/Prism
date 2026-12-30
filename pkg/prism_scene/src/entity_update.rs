@@ -140,6 +140,22 @@ impl ComponentWrite {
     pub fn is_removal(&self) -> bool {
         self.removed
     }
+
+    /// Commits the prepared write onto `entity`.
+    ///
+    /// This is the single point where a `ComponentWrite` touches the world, so
+    /// everything a caller validated while preparing it still holds. It reports
+    /// whether the world changed, which is `false` for a removal of a component
+    /// the entity does not carry — the state the write asked for is already
+    /// there, but nothing was written.
+    ///
+    /// Taking `self` by value is deliberate: a prepared write is consumed by the
+    /// commit, and a caller that needs to write twice prepares twice. The edit
+    /// journal does exactly that, keeping one prepared write per direction.
+    #[must_use]
+    pub fn apply(self, world: &mut World, entity: Entity) -> bool {
+        (self.apply)(world, entity)
+    }
 }
 
 /// The declared post-update layout of one slot.
