@@ -72,6 +72,10 @@ mod terrain_collision;
 #[cfg(test)]
 #[path = "../text/unit/terrain_collision_tests.rs"]
 mod terrain_collision_tests;
+mod terrain_material;
+#[cfg(test)]
+#[path = "../text/unit/terrain_material_tests.rs"]
+mod terrain_material_tests;
 mod terrain_representation_transition;
 #[cfg(test)]
 #[path = "../text/unit/terrain_representation_transition_tests.rs"]
@@ -200,6 +204,14 @@ pub use terrain_collision::{
     CollisionHeightSample, CollisionHeightSource, CollisionHeightfieldPatch, CollisionRange,
     CollisionRayHit, CollisionSeam, CollisionSeamKind, CollisionSeamReceipt, TerrainCollision,
     TerrainCollisionError, TERRAIN_COLLISION_VERSION,
+};
+pub use terrain_material::{
+    HeightBand, MaterialBatch, MaterialBudget, MaterialError, MaterialLayer, MaterialLayerRule,
+    MaterialLayerSet, MaterialPackedVertex, MaterialSample, MaterialWeights, MaterialWork,
+    SlopeBand, SlopeBucket, SlopeQ16, DEFAULT_MATERIAL_RULE_SPECS, MATERIAL_HEIGHT_MAX_MM,
+    MATERIAL_HEIGHT_MIN_MM, MATERIAL_PACKED_WEIGHT_ONE, MATERIAL_SLOPE_BUCKET_COUNT,
+    MATERIAL_SLOPE_BUCKET_WIDTH, MATERIAL_WEIGHT_ONE, TERRAIN_MATERIAL_MAX_LAYERS,
+    TERRAIN_MATERIAL_VERSION, TERRAIN_MATERIAL_VERTEX_BYTES, TERRAIN_MATERIAL_VERTEX_LAYERS,
 };
 pub use terrain_representation_transition::{
     predict_transition, switch_representation, RegionRepresentation, RegionSurface,
