@@ -30,11 +30,13 @@ use super::component::{SdfBodyState, SdfColliderShape};
 use super::extract::{
     signature_of, SdfBodySignature, SdfExtractError, SdfExtractPass, SdfExtractedBody,
 };
-use super::systems::SdfPhysicsCommitBarrier;
+use super::systems::{SdfBarrierError, SdfSubStepId, SdfSubStepTicket};
 
-/// One of the four fail-closed tick budgets.
+/// One of the five fail-closed budgets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SdfPhysicsBudgetKind {
+    /// Sub-steps one frame may plan.
+    SubSteps,
     /// Bodies admitted by one tick.
     Bodies,
     /// Resident contacts admitted by one tick.
@@ -50,6 +52,7 @@ impl SdfPhysicsBudgetKind {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::SubSteps => "substeps",
             Self::Bodies => "bodies",
             Self::Contacts => "contacts",
             Self::Queries => "queries",
@@ -58,14 +61,21 @@ impl SdfPhysicsBudgetKind {
     }
 }
 
-/// The four hard ceilings of one tick.
+/// The five hard ceilings of one frame.
 ///
 /// Each ceiling is checked against a *measured* count and rejected before any
 /// component is written, so an over-budget tick is fully observable and leaves
 /// the ECS world untouched. The defaults are generous but finite on purpose: a
 /// scene that cannot fit them is a bug in the scene, not a reason to stall.
+///
+/// [`Self::max_substeps_per_frame`] is checked once per frame against the frame
+/// the barrier published; the other four are checked per sub-step, against the
+/// counts of that single sub-step, so a frame of N steps is never mistaken for
+/// one step of N times the work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SdfPhysicsBudget {
+    /// Maximum sub-steps one frame may plan.
+    pub max_substeps_per_frame: u32,
     /// Maximum bodies extracted in one tick.
     pub max_bodies: u64,
     /// Maximum resident contacts admitted by one tick.
@@ -79,8 +89,15 @@ pub struct SdfPhysicsBudget {
 impl SdfPhysicsBudget {
     /// Creates explicit ceilings.
     #[must_use]
-    pub const fn new(max_bodies: u64, max_contacts: u64, max_queries: u64, max_work: u64) -> Self {
+    pub const fn new(
+        max_bodies: u64,
+        max_contacts: u64,
+        max_queries: u64,
+        max_work: u64,
+        max_substeps_per_frame: u32,
+    ) -> Self {
         Self {
+            max_substeps_per_frame,
             max_bodies,
             max_contacts,
             max_queries,
@@ -92,6 +109,7 @@ impl SdfPhysicsBudget {
     #[must_use]
     pub const fn unlimited() -> Self {
         Self {
+            max_substeps_per_frame: u32::MAX,
             max_bodies: u64::MAX,
             max_contacts: u64::MAX,
             max_queries: u64::MAX,
@@ -102,7 +120,7 @@ impl SdfPhysicsBudget {
 
 impl Default for SdfPhysicsBudget {
     fn default() -> Self {
-        Self::new(4_096, 65_536, 1 << 20, 1 << 24)
+        Self::new(4_096, 65_536, 1 << 20, 1 << 24, 8)
     }
 }
 
@@ -126,8 +144,27 @@ pub struct SdfPhysicsConfig {
     pub material: SdfContactMaterial,
     /// Deactivation thresholds; [`SdfSleepConfig::enabled`] is the default.
     pub sleep: SdfSleepConfig,
-    /// The four fail-closed tick ceilings.
+    /// The five fail-closed ceilings.
     pub budget: SdfPhysicsBudget,
+}
+
+impl SdfPhysicsConfig {
+    /// [`Self::dt`] as whole nanoseconds, for sub-step tickets.
+    ///
+    /// The physics work itself integrates [`Self::dt`] and not this value: the
+    /// nanosecond figure names the step interval on the ticket and in the
+    /// report, so a host whose scheduler derived `dt` from a step interval can
+    /// check that the two agree. Deriving both from one field is what keeps
+    /// "N steps in one frame" bit-identical to "N frames of one step".
+    #[must_use]
+    pub fn dt_nanos(&self) -> u64 {
+        let nanos = f64::from(self.dt) * 1.0e9;
+        if nanos.is_finite() && nanos >= 0.0 {
+            nanos.round() as u64
+        } else {
+            0
+        }
+    }
 }
 
 impl Default for SdfPhysicsConfig {
@@ -213,6 +250,12 @@ pub enum SdfPhysicsFailure {
         /// The missing entity.
         entity: Entity,
     },
+    /// The sub-step ledger refused a commit or a step.
+    ///
+    /// This is the failure a frame reports when its own step accounting is
+    /// wrong — a duplicate step, a skipped id, a frame that planned more steps
+    /// than it ran — as opposed to a physics-domain error.
+    Barrier(SdfBarrierError),
 }
 
 impl core::fmt::Display for SdfPhysicsFailure {
@@ -242,6 +285,7 @@ impl core::fmt::Display for SdfPhysicsFailure {
             Self::TerrainBodyMissing { entity } => {
                 write!(formatter, "terrain body {entity:?} is not a physics body")
             }
+            Self::Barrier(error) => write!(formatter, "sub-step ledger error: {error}"),
         }
     }
 }
@@ -261,17 +305,29 @@ pub struct SdfPhysicsTickReport {
     pub ran: bool,
     /// Frame the tick ran for.
     pub frame: u64,
+    /// Sub-steps the frame planned, as published by the commit barrier.
+    pub steps_planned: u32,
+    /// Sub-steps of the frame that ran to completion.
+    pub steps_executed: u32,
+    /// Sub-steps of the frame that were abandoned unexecuted.
+    pub steps_abandoned: u32,
+    /// Zero-based position of the last completed sub-step.
+    pub substep: u32,
+    /// Ledger id of the first sub-step completed in this frame (`0` = none).
+    pub first_step_id: u64,
+    /// Ledger id of the last sub-step completed in this frame (`0` = none).
+    pub last_step_id: u64,
     /// Bodies extracted.
     pub bodies: usize,
     /// Body pairs sent to the narrow phase.
     pub pairs: usize,
     /// Resident contacts after generation.
     pub contacts: usize,
-    /// Narrow-phase queries spent, summed over both channels.
+    /// Narrow-phase queries spent in this frame, summed over its sub-steps.
     pub queries: u64,
     /// Support-function evaluations the pair probe spent.
     pub support_evaluations: u64,
-    /// Work units spent, summed over the narrow phase and the solver.
+    /// Work units spent in this frame, summed over its sub-steps.
     pub work: u64,
     /// Bodies asleep after this tick.
     pub sleeping: usize,
@@ -296,6 +352,12 @@ impl SdfPhysicsTickReport {
     #[must_use]
     pub const fn is_ok(&self) -> bool {
         self.failure.is_none()
+    }
+
+    /// Returns `true` when every planned sub-step ran and none was abandoned.
+    #[must_use]
+    pub const fn covers_all_steps(&self) -> bool {
+        self.steps_executed == self.steps_planned && self.steps_abandoned == 0
     }
 }
 
@@ -404,6 +466,13 @@ pub struct SdfPhysicsRuntime {
     extract: SdfExtractPass,
     report: SdfPhysicsTickReport,
     rebuilds: u64,
+    /// Work units of the sub-step in flight, so the work ceiling stays a
+    /// per-sub-step ceiling while the report accumulates the frame total.
+    step_work: u64,
+    /// Whether the driver applied the write-back table of this frame inline.
+    inline_writeback: bool,
+    /// Id the next accepted sub-step must carry.
+    next_step_id: u64,
 }
 
 impl Resource for SdfPhysicsRuntime {}
@@ -421,6 +490,11 @@ impl SdfPhysicsRuntime {
         }
         if config.gravity.iter().any(|value| !value.is_finite()) {
             return Err(SdfPhysicsError::InvalidConfig { field: "gravity" });
+        }
+        if config.budget.max_substeps_per_frame == 0 {
+            return Err(SdfPhysicsError::InvalidConfig {
+                field: "budget.max_substeps_per_frame",
+            });
         }
         let mut cache = SdfContactCache::new(config.limits, config.solver, config.material)
             .map_err(SdfPhysicsError::Cache)?;
@@ -440,6 +514,9 @@ impl SdfPhysicsRuntime {
             extract: SdfExtractPass::new(),
             report: SdfPhysicsTickReport::default(),
             rebuilds: 0,
+            step_work: 0,
+            inline_writeback: false,
+            next_step_id: 1,
         })
     }
 
@@ -497,89 +574,138 @@ impl SdfPhysicsRuntime {
         }
     }
 
-    /// Runs one complete tick against `world`.
+    /// Starts a frame: clears the report and the write-back table.
     ///
-    /// `barrier` is the commit barrier observed at the start of the tick;
-    /// `terrain` is the optional triangle set. The method never panics: every
-    /// failure is recorded in the report and leaves the write-back table empty.
-    pub(crate) fn step(
+    /// `frame` and `steps_planned` come from the commit barrier, so the report
+    /// of a frame that fails before its first sub-step still names the frame it
+    /// was asked to run.
+    pub(crate) fn begin_frame(&mut self, frame: u64, steps_planned: u32) {
+        self.report = SdfPhysicsTickReport {
+            frame,
+            steps_planned,
+            ..SdfPhysicsTickReport::default()
+        };
+        self.writeback.clear();
+        self.step_work = 0;
+        self.inline_writeback = false;
+    }
+
+    /// Runs one complete physics sub-step against `world`.
+    ///
+    /// The sub-step is the historical whole tick: extraction, budgets, mirror
+    /// sync, contact generation, solve, and the write-back table. Returns
+    /// `false` when it failed; the failure is already in the report and the
+    /// write-back table is empty, so the caller applies nothing.
+    ///
+    /// The ticket's id is checked against the runtime's own ledger before any
+    /// work happens, so a duplicated or skipped id is rejected even if the
+    /// barrier that produced it is bypassed.
+    pub(crate) fn step_substep(
         &mut self,
         world: &mut World,
-        barrier: Option<SdfPhysicsCommitBarrier>,
+        ticket: SdfSubStepTicket,
         terrain: Option<&SdfPhysicsTerrain>,
-    ) {
-        self.report = SdfPhysicsTickReport::default();
-        self.writeback.clear();
-        let Some(barrier) = barrier else {
-            self.fail(SdfPhysicsFailure::MissingCommitBarrier);
-            return;
-        };
-        if barrier.committed() != Some(barrier.frame()) {
-            self.fail(SdfPhysicsFailure::OrderingViolation {
-                frame: barrier.frame(),
-                committed: barrier.committed(),
+    ) -> bool {
+        if ticket.step_id.get() != self.next_step_id {
+            let failure = SdfPhysicsFailure::Barrier(SdfBarrierError::StepOutOfOrder {
+                expected: SdfSubStepId::new(self.next_step_id),
+                got: ticket.step_id,
             });
-            return;
+            self.fail(failure);
+            return false;
         }
-        self.report.frame = barrier.frame();
+        self.next_step_id = self.next_step_id.saturating_add(1);
+        self.step_work = 0;
 
         if let Err(error) = self.extract.run(world, &mut self.bodies) {
             self.fail(SdfPhysicsFailure::Extract(error));
-            return;
+            return false;
         }
         let bodies = self.bodies.len();
         if bodies == 0 {
             // Zero-cost early exit: no mirror sync, no cache tick, no
             // allocation, and `ran == false` distinguishes it from a tick that
             // ran with an empty contact set.
-            return;
+            self.complete_substep(ticket);
+            return true;
         }
         self.report.bodies = bodies;
         if let Err(failure) = self.check_budget(SdfPhysicsBudgetKind::Bodies, bodies as u64) {
             self.fail(failure);
-            return;
+            return false;
         }
         if let Err(error) = self.rebuild_if_needed() {
             self.fail(error);
-            return;
+            return false;
         }
         self.sync_mirror();
 
         if let Err(failure) = self.generate(terrain) {
             self.fail(failure);
-            return;
+            return false;
         }
         if let Err(failure) = self.solve() {
             self.abort_tick();
             self.fail(failure);
-            return;
+            return false;
         }
         self.build_writeback();
         if let Err(error) = self.cache.end_tick() {
             self.writeback.clear();
             self.fail(SdfPhysicsFailure::Cache(error));
-            return;
+            return false;
         }
         self.report.ran = true;
         self.report.rebuilds = self.rebuilds;
         self.report.applied = 0;
         self.report.skipped = 0;
+        self.complete_substep(ticket);
+        true
+    }
+
+    /// Records one completed sub-step in the frame report.
+    fn complete_substep(&mut self, ticket: SdfSubStepTicket) {
+        if self.report.first_step_id == 0 {
+            self.report.first_step_id = ticket.step_id.get();
+        }
+        self.report.last_step_id = ticket.step_id.get();
+        self.report.substep = ticket.substep;
+        self.report.steps_executed = self.report.steps_executed.saturating_add(1);
+    }
+
+    /// Records the component writes the driver applied for the last sub-step.
+    pub(crate) fn record_writeback(&mut self, applied: usize, skipped: usize) {
+        self.report.applied = applied;
+        self.report.skipped = skipped;
+        self.inline_writeback = true;
+    }
+
+    /// Whether the driver already applied this frame's write-back table.
+    #[must_use]
+    pub(crate) const fn writeback_applied(&self) -> bool {
+        self.inline_writeback
+    }
+
+    /// Records how many planned sub-steps the frame abandoned.
+    pub(crate) fn record_abandoned(&mut self, steps: u32) {
+        self.report.steps_abandoned = steps;
     }
 
     /// Records a failure and stops the tick.
-    fn fail(&mut self, failure: SdfPhysicsFailure) {
+    pub(crate) fn fail(&mut self, failure: SdfPhysicsFailure) {
         self.report.failure = Some(failure);
         self.report.ran = false;
         self.writeback.clear();
     }
 
     /// Rejects a measured count above its ceiling.
-    fn check_budget(
+    pub(crate) fn check_budget(
         &self,
         kind: SdfPhysicsBudgetKind,
         required: u64,
     ) -> Result<(), SdfPhysicsFailure> {
         let limit = match kind {
+            SdfPhysicsBudgetKind::SubSteps => u64::from(self.config.budget.max_substeps_per_frame),
             SdfPhysicsBudgetKind::Bodies => self.config.budget.max_bodies,
             SdfPhysicsBudgetKind::Contacts => self.config.budget.max_contacts,
             SdfPhysicsBudgetKind::Queries => self.config.budget.max_queries,
@@ -748,7 +874,10 @@ impl SdfPhysicsRuntime {
                 .generate_pairs(&mut batch, &self.world)
                 .map_err(SdfPhysicsFailure::Pair)?;
             self.report.pairs = report.pairs;
-            self.report.support_evaluations = report.support_evaluations as u64;
+            self.report.support_evaluations = self
+                .report
+                .support_evaluations
+                .saturating_add(report.support_evaluations as u64);
             queries = queries.saturating_add(report.pairs as u64);
         }
         if let (Some(set), Some(rank)) = (terrain, terrain_rank) {
@@ -797,11 +926,12 @@ impl SdfPhysicsRuntime {
         }
         let contacts = self.cache.contacts().len();
         self.report.contacts = contacts;
-        self.report.queries = queries;
+        self.report.queries = self.report.queries.saturating_add(queries);
         self.check_budget(SdfPhysicsBudgetKind::Contacts, contacts as u64)?;
         self.check_budget(SdfPhysicsBudgetKind::Queries, queries)?;
         self.check_budget(SdfPhysicsBudgetKind::Work, work)?;
-        self.report.work = work;
+        self.step_work = work;
+        self.report.work = self.report.work.saturating_add(work);
         Ok(())
     }
 
@@ -853,9 +983,10 @@ impl SdfPhysicsRuntime {
             .cache
             .solve(&mut self.world, self.config.dt)
             .map_err(SdfPhysicsFailure::Cache)?;
-        let work = self.report.work.saturating_add(report.work);
-        self.check_budget(SdfPhysicsBudgetKind::Work, work)?;
-        self.report.work = work;
+        let step_work = self.step_work.saturating_add(report.work);
+        self.check_budget(SdfPhysicsBudgetKind::Work, step_work)?;
+        self.step_work = step_work;
+        self.report.work = self.report.work.saturating_add(report.work);
         self.report.contacts = self.cache.contacts().len();
         self.report.sleeping = report.sleep.sleeping;
         self.report.fell_asleep = report.sleep.fell_asleep;

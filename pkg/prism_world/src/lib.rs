@@ -53,9 +53,9 @@ pub use hlod_tick::{
 
 pub use fixed_step::{
     step_nanos_for_rate, FixedAlpha, FixedStepAdvance, FixedStepBudget, FixedStepClock,
-    FixedStepError, FrameAbort, FramePass, FrameStepReport, InterpolationFrame, StepDrops,
-    StepIndex, SubStepBody, SubStepDomain, SubStepOutcome, SubStepScheduler, SubStepStates,
-    ALPHA_ONE, NANOS_PER_MILLI, NANOS_PER_SECOND,
+    FixedStepError, FrameAbort, FramePass, FramePlan, FrameSeal, FrameStepReport,
+    InterpolationFrame, StepDrops, StepIndex, SubStepBody, SubStepDomain, SubStepOutcome,
+    SubStepScheduler, SubStepStates, ALPHA_ONE, NANOS_PER_MILLI, NANOS_PER_SECOND,
 };
 
 #[cfg(feature = "scene_host")]
@@ -554,6 +554,10 @@ fn validate_residency_application<E>(
 #[cfg(test)]
 #[path = "../text/unit/fixed_step.rs"]
 mod fixed_step_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/fixed_step_substeps.rs"]
+mod fixed_step_substeps_tests;
 
 #[cfg(test)]
 mod tests {

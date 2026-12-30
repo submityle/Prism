@@ -36,6 +36,8 @@ pub use runtime::{
     SdfPhysicsTickReport,
 };
 pub use systems::{
-    install_physics_schedule, sdf_physics_commit_system, sdf_physics_step_system,
-    sdf_physics_writeback_system, SdfPhysicsCommitBarrier, SdfPhysicsSet,
+    apply_writeback, install_physics_schedule, sdf_physics_commit_frame, sdf_physics_commit_system,
+    sdf_physics_step_system, sdf_physics_writeback_system, SdfBarrierError,
+    SdfPhysicsCommitBarrier, SdfPhysicsCommitFrameError, SdfPhysicsSet, SdfSubStepId,
+    SdfSubStepTicket,
 };

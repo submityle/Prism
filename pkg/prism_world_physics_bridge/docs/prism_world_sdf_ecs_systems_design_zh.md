@@ -81,6 +81,15 @@ body 集合变了 rank 语义就变了），文档与报告里都显式写了 `r
 这就是「系统顺序错误必须可检出」的机制：把物理放到提交之前（或干脆不提交），不是静默跑一帧旧数据，
 而是报错且不写。
 
+> **语义更新（v0.2）**：本文 §4 描述的 `SdfPhysicsCommitBarrier { frame, committed }` 是 v0.1 的
+> 「一帧一次」版本。屏障现已是「帧 + 子步序号」账本（`SdfSubStepId` / `SdfSubStepTicket`、
+> `commit_frame` / `commit_step` / `step` / `finish_frame` / `abandon_frame`），
+> `sdf_physics_step_system` 会按 `steps_planned()` 跑满 N 个子步并在子步之间回写。
+> 本文 §4、§5、§7 的系统顺序、回写单点性与预算口径仍然成立，但「一帧一 tick」的前提已改为
+> 「一帧 N 个子步」；完整设计见
+> `pkg/prism_world_physics_bridge/docs/prism_world_sdf_substep_barrier_design_zh.md`。
+> 兼容路径不变：`sdf_physics_commit_system` / `advance()` 仍是「提交 1 步」。
+
 三个系统都是 exclusive（`fn(&mut World)`）：`prism_ecs` 的 exclusive 系统签名的 `Out = ()`，通过
 `remove_resource::<SdfPhysicsRuntime>()` 拿到独占所有权再调 `step`，用完插回。这样不需要 `unsafe`
 （crate `#![forbid(unsafe_code)]`），也不需要 `QueryData` 的可变别名技巧。
@@ -173,8 +182,19 @@ bodies 2 / pairs 1 / contacts 1 / queries 1 / work 9）：四项各取 `实测�
 - **单 world 绑定**：一个 `SdfPhysicsRuntime` 在一个 world 里装一次；换 world 要重新 `install`。
 - **未覆盖**：胶囊形状的 ECS 场景（映射与测试钩子已在，但没写端到端用例）、多线程/并行求解、
   GPU 侧、以及把 `SdfPhysicsTerrain` 从地形资产自动生成的胶水。
-- 本轮测试规模：11 个 test target 共 145 项 + 1 doctest 全绿（新增 12 项：`sdf_ecs_systems` 8 项、
-  `sdf_ecs_schedule` 4 项），1 个既有 wall-clock 基准仍 `ignore`；`cargo fmt -- --check` 干净；
-  `cargo clippy --all-targets --no-deps -- -D warnings` 仍被 7 条既有告警挡住
+- 本轮测试规模（v0.1 时点）：11 个 test target 共 145 项 + 1 doctest 全绿（新增 12 项：
+  `sdf_ecs_systems` 8 项、`sdf_ecs_schedule` 4 项），1 个既有 wall-clock 基准仍 `ignore`；
+  `cargo fmt -- --check` 干净；`cargo clippy --all-targets --no-deps -- -D warnings` 仍被 7 条既有告警挡住
   （`sdf/sphere_batch.rs:4`、`sphere_batch.rs:376`、`sdf.rs:494`、`sdf.rs:520`、`lib.rs:57`、`lib.rs:347`、
-  `lib.rs:462`），本轮新增/改动文件 0 条。
+  `lib.rs:462`），本轮新增/改动文件 0 条。v0.2 的数字与增量见下一节。
+
+## 10. 子步版本的增量（v0.2）
+
+按子步记账后的实际规模：11 个 test target 共 **175 passed + 1 ignored + 1 doctest**
+（`sdf_ecs_systems` 8 → 16，其中 8 项在 `text/unit/sdf_ecs_substeps.rs`）；预算从 4 项变为 5 项
+（追加 `SdfPhysicsBudgetKind::SubSteps` / `max_substeps_per_frame`）；命中通道、求解器与确定性
+策略未改。`SdfPhysicsTickReport` 追加 `steps_planned/steps_executed/steps_abandoned/substep/
+first_step_id/last_step_id` 与 `covers_all_steps()`，`queries`/`work`/`support_evaluations` 由
+「一次 tick」改为「一帧内累加」。新增边界与决策点（跨 crate 不共享类型、`abandon` 与
+`next_step_id` 不对称、`inline_writeback` 使写回系统幂等、子步上限有两个来源）见
+`pkg/prism_world_physics_bridge/docs/prism_world_sdf_substep_barrier_design_zh.md` 第 8 节。

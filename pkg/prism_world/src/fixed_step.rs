@@ -722,6 +722,17 @@ impl StepIndex {
     pub const fn end_nanos(&self) -> u64 {
         self.start_nanos.saturating_add(self.dt_nanos)
     }
+
+    /// One-based identity of this step since the clock was created.
+    ///
+    /// This is the id a physics backend publishes as its commit ticket. The
+    /// scheduler calls physics on every executed step and never twice for one,
+    /// so consecutive steps differ by exactly one; a backend that sees a
+    /// repeated id, or a gap, knows its own accounting is wrong rather than the
+    /// scheduler's.
+    pub const fn step_id(&self) -> u64 {
+        self.absolute.saturating_add(1)
+    }
 }
 
 /// One frame-level streaming/HLOD pass.
@@ -737,6 +748,86 @@ pub struct FramePass {
     pub presentation_nanos: u64,
 }
 
+/// The frame a [`SubStepBody`] is about to run.
+///
+/// Published by [`SubStepBody::begin_frame`] before the first physics step of
+/// the frame, *including* frames that plan no step at all, so a body can size
+/// its per-frame ledger from one announcement instead of inferring it from the
+/// step callbacks it happens to receive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FramePlan {
+    /// One-based frame number.
+    pub frame: u64,
+    /// Sub-steps the frame plans to run; `0` is a legal idle frame.
+    pub steps: u32,
+    /// Absolute index of the first planned step.
+    pub first_step: u64,
+    /// Step interval, in nanoseconds.
+    pub dt_nanos: u64,
+    /// Interpolation fraction at the end of the frame.
+    pub alpha: FixedAlpha,
+    /// Render time base at the end of the frame, in nanoseconds.
+    pub presentation_nanos: u64,
+}
+
+impl FramePlan {
+    /// One-based id of the step at `substep`, matching
+    /// [`StepIndex::step_id`] of the call that will run it.
+    pub const fn step_id_of(&self, substep: u32) -> u64 {
+        self.first_step
+            .saturating_add(substep as u64)
+            .saturating_add(1)
+    }
+}
+
+/// How much of a planned frame actually ran, published to
+/// [`SubStepBody::end_frame`].
+///
+/// The seal is the scheduler's own accounting, handed back to the body so it
+/// can assert coverage instead of trusting that every callback it expected
+/// arrived. [`Self::is_complete`] is the single check a physics backend needs:
+/// it is `false` for an aborted frame and for any frame whose physics passes
+/// did not cover every executed step.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FrameSeal {
+    /// One-based frame number.
+    pub frame: u64,
+    /// Sub-steps the frame planned.
+    pub steps_planned: u32,
+    /// Sub-steps that ran to completion.
+    pub steps_executed: u32,
+    /// Physics callbacks that returned successfully.
+    pub physics_steps: u32,
+    /// Callbacks that failed, `1` when the frame aborted.
+    pub steps_aborted: u32,
+    /// Whether the frame stopped early.
+    pub aborted: bool,
+    /// Steps the frame asked for but did not execute, abort included.
+    pub dropped_steps: u64,
+}
+
+impl FrameSeal {
+    /// Builds the seal of `report`, marked aborted when the frame failed.
+    pub const fn from_report(report: &FrameStepReport, aborted: bool) -> Self {
+        Self {
+            frame: report.frame,
+            steps_planned: report.steps_planned,
+            steps_executed: report.steps_executed,
+            physics_steps: report.physics_steps,
+            steps_aborted: report.steps_aborted,
+            aborted,
+            dropped_steps: report.dropped_steps(),
+        }
+    }
+
+    /// Whether every planned step ran physics to completion.
+    pub const fn is_complete(&self) -> bool {
+        !self.aborted
+            && self.steps_executed == self.steps_planned
+            && self.physics_steps == self.steps_planned
+    }
+}
+
 /// The three domains a fixed step drives.
 ///
 /// Physics and simulation are mandatory per sub-step; streaming is a frame
@@ -745,6 +836,21 @@ pub struct FramePass {
 pub trait SubStepBody {
     /// Failure reported by the body.
     type Error: fmt::Debug;
+
+    /// Announces the frame the following physics steps belong to.
+    ///
+    /// Called exactly once per scheduled frame, before the first
+    /// [`Self::physics_step`], and also for frames that plan zero steps. A
+    /// physics backend commits its frame ledger here, so the number of commits
+    /// and the number of announcements are the same by construction rather than
+    /// by convention.
+    ///
+    /// Returning an error aborts the frame before any step runs and retracts
+    /// every planned step, which is the fail-closed answer to "I cannot accept
+    /// this many sub-steps".
+    fn begin_frame(&mut self, _plan: FramePlan) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     /// Runs physics for one executed step.
     ///
@@ -766,6 +872,15 @@ pub trait SubStepBody {
     fn streaming_pass(&mut self, _pass: FramePass) -> Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Seals the frame that just ran, complete or aborted.
+    ///
+    /// The seal carries the scheduler's accounting, so a backend checks
+    /// [`FrameSeal::is_complete`] here instead of counting callbacks on its own.
+    /// This callback cannot fail: the frame is already over, and a body that
+    /// disagrees with the seal has found a bug worth reporting, not a step worth
+    /// retrying.
+    fn end_frame(&mut self, _seal: FrameSeal) {}
 }
 
 /// One frame of sub-step scheduling.
@@ -817,6 +932,16 @@ impl FrameStepReport {
     /// Whether anything degraded this frame.
     pub const fn is_degraded(&self) -> bool {
         self.drops.is_degraded()
+    }
+
+    /// Whether physics ran on every step the frame executed.
+    ///
+    /// The scheduler calls [`SubStepBody::physics_step`] first on every step it
+    /// executes and has no path that omits one, so a complete frame reporting
+    /// `false` here means a physics callback failed and the frame was aborted:
+    /// the missing coverage is the dropped tail, never a silently skipped step.
+    pub const fn physics_covers_all_steps(&self) -> bool {
+        self.physics_steps == self.steps_executed && self.steps_executed == self.steps_planned
     }
 }
 
@@ -955,6 +1080,32 @@ impl SubStepScheduler {
             drops: advance.drops,
         };
         let planned = advance.steps_executed;
+        let plan = FramePlan {
+            frame: advance.frame,
+            steps: planned,
+            first_step: advance.first_step,
+            dt_nanos: self.clock.step_nanos(),
+            alpha: report.alpha,
+            presentation_nanos: report.presentation_nanos,
+        };
+        if let Err(error) = body.begin_frame(plan) {
+            let step = StepIndex {
+                frame: advance.frame,
+                substep: 0,
+                absolute: advance.first_step,
+                start_nanos: advance.first_step.saturating_mul(self.clock.step_nanos()),
+                dt_nanos: self.clock.step_nanos(),
+            };
+            return self.abort(
+                body,
+                SubStepDomain::Physics,
+                step,
+                error,
+                report,
+                planned,
+                0,
+            );
+        }
         for substep in 0..planned {
             let absolute = advance.first_step.saturating_add(u64::from(substep));
             let step = StepIndex {
@@ -966,6 +1117,7 @@ impl SubStepScheduler {
             };
             if let Err(error) = body.physics_step(step) {
                 return self.abort(
+                    body,
                     SubStepDomain::Physics,
                     step,
                     error,
@@ -977,6 +1129,7 @@ impl SubStepScheduler {
             report.physics_steps = report.physics_steps.saturating_add(1);
             if let Err(error) = body.simulation_step(step) {
                 return self.abort(
+                    body,
                     SubStepDomain::Simulation,
                     step,
                     error,
@@ -995,6 +1148,7 @@ impl SubStepScheduler {
                 };
                 if let Err(error) = body.streaming_pass(pass) {
                     return self.abort(
+                        body,
                         SubStepDomain::Streaming,
                         step,
                         error,
@@ -1007,19 +1161,29 @@ impl SubStepScheduler {
             }
             report.steps_executed = report.steps_executed.saturating_add(1);
         }
+        body.end_frame(FrameSeal::from_report(&report, false));
         SubStepOutcome::Frame(report)
     }
 
     /// Stops the frame at `failed`, retracting every step that never ran.
-    fn abort<E>(
+    ///
+    /// The body is sealed here rather than by the caller so an aborted frame is
+    /// sealed exactly once, on the same path that retracts its unexecuted
+    /// steps: a backend cannot observe a dropped tail without also being told
+    /// that the frame ended.
+    fn abort<B>(
         &mut self,
+        body: &mut B,
         domain: SubStepDomain,
         step: StepIndex,
-        error: E,
+        error: B::Error,
         mut report: FrameStepReport,
         planned: u32,
         failed: u32,
-    ) -> SubStepOutcome<E> {
+    ) -> SubStepOutcome<B::Error>
+    where
+        B: SubStepBody,
+    {
         let remaining = planned.saturating_sub(failed);
         if remaining > 0 {
             self.clock.abandon_unexecuted_steps(remaining);
@@ -1034,6 +1198,7 @@ impl SubStepScheduler {
         report.accumulator_nanos = self.clock.accumulator_nanos();
         report.alpha = self.clock.alpha();
         report.presentation_nanos = self.clock.presentation_nanos();
+        body.end_frame(FrameSeal::from_report(&report, true));
         SubStepOutcome::Aborted(Box::new(FrameAbort {
             domain,
             step,

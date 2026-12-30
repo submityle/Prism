@@ -14,12 +14,13 @@ pub mod ecs;
 mod sdf;
 
 pub use ecs::{
-    install_physics_schedule, sdf_physics_commit_system, sdf_physics_step_system,
-    sdf_physics_writeback_system, SdfBodySignature, SdfBodyState, SdfBodyWriteback,
-    SdfColliderShape, SdfExtractError, SdfExtractPass, SdfExtractedBody, SdfPhysicsBudget,
-    SdfPhysicsBudgetKind, SdfPhysicsCapacities, SdfPhysicsCommitBarrier, SdfPhysicsConfig,
-    SdfPhysicsError, SdfPhysicsFailure, SdfPhysicsRuntime, SdfPhysicsSet, SdfPhysicsTerrain,
-    SdfPhysicsTickReport, SdfRigidBody, SdfSleepFlag,
+    apply_writeback, install_physics_schedule, sdf_physics_commit_frame, sdf_physics_commit_system,
+    sdf_physics_step_system, sdf_physics_writeback_system, SdfBarrierError, SdfBodySignature,
+    SdfBodyState, SdfBodyWriteback, SdfColliderShape, SdfExtractError, SdfExtractPass,
+    SdfExtractedBody, SdfPhysicsBudget, SdfPhysicsBudgetKind, SdfPhysicsCapacities,
+    SdfPhysicsCommitBarrier, SdfPhysicsCommitFrameError, SdfPhysicsConfig, SdfPhysicsError,
+    SdfPhysicsFailure, SdfPhysicsRuntime, SdfPhysicsSet, SdfPhysicsTerrain, SdfPhysicsTickReport,
+    SdfRigidBody, SdfSleepFlag, SdfSubStepId, SdfSubStepTicket,
 };
 pub use sdf::{
     box_box_contacts, box_capsule_contacts, box_sphere_contacts, capsule_box_contacts,

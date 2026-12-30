@@ -756,3 +756,6 @@ fn dt_constant_matches_the_default_config() {
         "the fixed timestep the tests integrate with"
     );
 }
+
+#[path = "sdf_ecs_substeps.rs"]
+mod sdf_ecs_substeps;
