@@ -8622,3 +8622,10 @@ mod tests {
         device.destroy_buffer(output);
     }
 }
+
+#[cfg(test)]
+mod light_tree_gpu_parity {
+    //! The light-tree candidate traversal on a physical GPU, held against the
+    //! CPU mirror in `prism_render_architecture::lighting::light_tree_gpu`.
+    include!("../text/unit/light_tree_gpu_parity.rs");
+}
