@@ -22,9 +22,10 @@ pub use sphere_batch::{
 };
 mod contact_cache;
 pub use contact_cache::{
-    SdfBroadPhaseGenerateReport, SdfContactCache, SdfContactCacheError, SdfContactCacheLimits,
-    SdfContactEndTickReport, SdfContactGenerateReport, SdfContactKey, SdfContactMaterial,
-    SdfContactSolveReport, SdfContactSolverConfig, SdfPersistentContact,
+    SdfBodySleep, SdfBroadPhaseGenerateReport, SdfContactCache, SdfContactCacheError,
+    SdfContactCacheLimits, SdfContactEndTickReport, SdfContactGenerateReport, SdfContactKey,
+    SdfContactMaterial, SdfContactSolveReport, SdfContactSolverConfig, SdfPersistentContact,
+    SdfSleepConfig, SdfSleepReport, SdfSolveOrder,
 };
 mod broad_phase;
 pub use broad_phase::{

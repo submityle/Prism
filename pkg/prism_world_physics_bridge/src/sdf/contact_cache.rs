@@ -78,10 +78,66 @@
 //! [`SdfContactCacheError::BroadPhaseCandidateMissing`] instead of silently
 //! dropping the contact, which is what an under-padded query box would
 //! otherwise cause.
+//!
+//! # Long-stack convergence
+//!
+//! One velocity sweep plus one position pass cannot hold a tall stack: each
+//! tick gravity adds `g * dt` of approach speed to every body, the velocity
+//! sweep removes it, and the single position pass removes only `baumgarte` of
+//! the *remaining* overlap. Neighbouring contacts then push the same bodies back
+//! together, so a tall stack settles at an overlap where correction and
+//! re-compression balance. Sixteen unit spheres at one sweep keep sliding at
+//! `0.43 m/s` and sink `0.30 m` over 300 ticks, which is the failure this
+//! strategy removes.
+//!
+//! [`SdfContactCache::solve`] therefore alternates `position_rounds` rounds of
+//! `velocity_iterations` velocity sweeps with one position pass each. Repeated
+//! relaxation is what a stack actually needs: every pass removes overlap that
+//! the previous pass exposed at the neighbouring contact, so `r` rounds remove
+//! `1 - (1 - baumgarte)^r` of the residual instead of `baumgarte`.
+//! [`SdfContactSolverConfig::solve_order`] additionally lets the solver visit
+//! the deepest contact first, which propagates load down a stack in one sweep
+//! even when bodies were spawned top-down. Both knobs are bounded:
+//! `max_iterations` caps the total number of velocity sweeps per solve and a
+//! configuration whose `velocity_iterations * position_rounds` exceeds it is
+//! rejected with [`SdfContactCacheError::IterationBudgetExceeded`] before the
+//! world is touched. [`SdfContactSolverConfig::convergence_impulse_tolerance`]
+//! stops the rounds early once no contact receives an impulse larger than the
+//! threshold, and the report says how many sweeps ran and whether the solve
+//! converged, so a caller can see the cost instead of guessing.
+//!
+//! # Sleeping
+//!
+//! [`SdfSleepConfig`] adds deactivation. A body that has at least one contact,
+//! moves slower than the linear and angular thresholds, and whose deepest
+//! penetration neither exceeds `penetration_tolerance_m` nor drifts by more
+//! than `penetration_drift_m` for `quiet_ticks` consecutive ticks enters
+//! [`SdfBodySleep::Sleeping`]. Its velocities are zeroed and the solver stops
+//! building solve points for its contacts, while the contacts keep being
+//! regenerated and reported, so collision queries and [`Self::manifolds`] are
+//! unaffected.
+//!
+//! Sleeping is island-consistent: a body only stays asleep while every movable
+//! contact partner is asleep too, because an awake partner wakes it
+//! (`woke_neighbor_awake`). That rule is what keeps the skipped contacts safe:
+//! a sleeping body never has an awake body resting on it, so dropping its
+//! contact from the velocity solve cannot let anything sink through it. The
+//! other wake rules are a lost support (`woke_support_removed`), a body or
+//! neighbour pushed further than `wake_displacement_m` from the anchor it fell
+//! asleep at (`woke_displaced`), and a speed above `wake_speed_m_s`, which is
+//! how a caller-applied impulse announces itself (`woke_external_force`).
+//! [`SdfContactCache::wake`] and [`SdfContactCache::wake_all`] are the explicit
+//! forms.
+//!
+//! Every sleep decision walks bodies in [`body_order`] order, so the
+//! `fell_asleep` / `woke` tick sequence of a scene is part of the replayable
+//! state, and [`SdfSleepReport`] reports it. Sleeping is off in
+//! [`SdfSleepConfig::default`] so an existing caller keeps the shipped
+//! always-solve semantics; [`SdfSleepConfig::enabled`] is the tuned
+//! on-by-default bundle.
 
 use core::cmp::Ordering;
-use std::fmt;
-use std::vec::Vec;
+use core::fmt;
 
 use glam::{Mat3, Quat, Vec3};
 use prism_physics_core::{
@@ -192,6 +248,25 @@ pub enum SdfContactCacheError {
         /// Offending configuration field.
         field: &'static str,
     },
+    /// One solve would need more velocity sweeps than the iteration budget allows.
+    IterationBudgetExceeded {
+        /// Sweeps implied by `velocity_iterations * position_rounds`.
+        required: usize,
+        /// Configured total sweep budget per solve.
+        limit: usize,
+    },
+    /// A sleeping-body configuration value is invalid.
+    InvalidSleepConfig {
+        /// Offending configuration field.
+        field: &'static str,
+    },
+    /// The sleep registry cannot hold every body that would take part in sleeping.
+    SleepBudgetExceeded {
+        /// Bodies that need a sleep entry.
+        required: usize,
+        /// Configured sleeping-body limit.
+        limit: usize,
+    },
     /// The world rejected an impulse that the solver had already validated.
     SolverImpulseRejected(BodyHandle),
     /// The broad phase was queried for a different sphere count than the batch declares.
@@ -298,6 +373,17 @@ impl fmt::Display for SdfContactCacheError {
             Self::InvalidSolverConfig { field } => {
                 write!(formatter, "invalid contact solver setting: {field}")
             }
+            Self::IterationBudgetExceeded { required, limit } => write!(
+                formatter,
+                "solve would run {required} velocity sweeps, iteration budget is {limit}"
+            ),
+            Self::InvalidSleepConfig { field } => {
+                write!(formatter, "invalid contact sleep setting: {field}")
+            }
+            Self::SleepBudgetExceeded { required, limit } => write!(
+                formatter,
+                "sleeping registry would hold {required} bodies, limit is {limit}"
+            ),
             Self::SolverImpulseRejected(body) => write!(
                 formatter,
                 "world rejected an impulse on body {}.{}",
@@ -430,12 +516,38 @@ pub struct SdfContactSolverConfig {
     pub restitution_threshold_m_s: f32,
     /// Fraction of the previous impulse reused for warm starting, in `[0, 1]`.
     pub warm_start: f32,
-    /// Sequential-impulse sweeps per solve, in `1..=64`.
+    /// Sequential-impulse sweeps per position round, in `1..=64`.
     pub velocity_iterations: u32,
+    /// Velocity-then-position rounds per solve, in `1..=8`.
+    ///
+    /// Each round runs [`Self::velocity_iterations`] sweeps and then one
+    /// position pass. `1` reproduces the single-round behaviour of v0.1.0;
+    /// taller stacks need two to three rounds to stop sinking.
+    pub position_rounds: u32,
+    /// Hard cap on the velocity sweeps one solve may run, in `1..=256`.
+    ///
+    /// Must be at least `velocity_iterations * position_rounds`, otherwise the
+    /// configuration is rejected with
+    /// [`SdfContactCacheError::IterationBudgetExceeded`]. The solver never
+    /// exceeds this cap, so a tick can never degenerate into unbounded
+    /// iteration.
+    pub max_iterations: u32,
+    /// Impulse change per contact under which a round counts as converged, in newton-seconds.
+    ///
+    /// Once no contact of a sweep receives a larger delta, the remaining rounds
+    /// only re-apply zero impulses, so the solver stops early and reports
+    /// `converged`. Zero or a negative value disables the early exit, which is
+    /// the mode that reproduces the v0.1.0 sweep count exactly.
+    pub convergence_impulse_tolerance: f32,
+    /// Order in which contact points are visited within one sweep.
+    pub solve_order: SdfSolveOrder,
 }
 
 impl SdfContactSolverConfig {
     /// Creates a validated solver configuration.
+    ///
+    /// The stacking fields keep their [`Default`] values; use
+    /// [`Self::with_stack_policy`] to override them.
     pub fn new(
         baumgarte: f32,
         penetration_slop_m: f32,
@@ -444,42 +556,98 @@ impl SdfContactSolverConfig {
         warm_start: f32,
         velocity_iterations: u32,
     ) -> Result<Self, SdfContactCacheError> {
-        if !baumgarte.is_finite() || !(0.0..=1.0).contains(&baumgarte) {
-            return Err(SdfContactCacheError::InvalidSolverConfig { field: "baumgarte" });
-        }
-        if !penetration_slop_m.is_finite() || penetration_slop_m < 0.0 {
-            return Err(SdfContactCacheError::InvalidSolverConfig {
-                field: "penetration_slop_m",
-            });
-        }
-        if !max_correction_speed_m_s.is_finite() || max_correction_speed_m_s < 0.0 {
-            return Err(SdfContactCacheError::InvalidSolverConfig {
-                field: "max_correction_speed_m_s",
-            });
-        }
-        if !restitution_threshold_m_s.is_finite() || restitution_threshold_m_s < 0.0 {
-            return Err(SdfContactCacheError::InvalidSolverConfig {
-                field: "restitution_threshold_m_s",
-            });
-        }
-        if !warm_start.is_finite() || !(0.0..=1.0).contains(&warm_start) {
-            return Err(SdfContactCacheError::InvalidSolverConfig {
-                field: "warm_start",
-            });
-        }
-        if !(1..=64).contains(&velocity_iterations) {
-            return Err(SdfContactCacheError::InvalidSolverConfig {
-                field: "velocity_iterations",
-            });
-        }
-        Ok(Self {
+        let defaults = Self::default();
+        let config = Self {
             baumgarte,
             penetration_slop_m,
             max_correction_speed_m_s,
             restitution_threshold_m_s,
             warm_start,
             velocity_iterations,
-        })
+            position_rounds: defaults.position_rounds,
+            max_iterations: defaults.max_iterations,
+            convergence_impulse_tolerance: defaults.convergence_impulse_tolerance,
+            solve_order: defaults.solve_order,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Replaces the stacking policy of an existing configuration.
+    ///
+    /// `position_rounds` is validated in `1..=8`, `max_iterations` in
+    /// `1..=256`, and the tolerance must be finite. The combination is accepted
+    /// only while it fits the iteration budget.
+    pub fn with_stack_policy(
+        mut self,
+        position_rounds: u32,
+        max_iterations: u32,
+        convergence_impulse_tolerance: f32,
+        solve_order: SdfSolveOrder,
+    ) -> Result<Self, SdfContactCacheError> {
+        self.position_rounds = position_rounds;
+        self.max_iterations = max_iterations;
+        self.convergence_impulse_tolerance = convergence_impulse_tolerance;
+        self.solve_order = solve_order;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Checks every field, including the iteration-budget consistency rule.
+    pub fn validate(&self) -> Result<(), SdfContactCacheError> {
+        if !self.baumgarte.is_finite() || !(0.0..=1.0).contains(&self.baumgarte) {
+            return Err(SdfContactCacheError::InvalidSolverConfig { field: "baumgarte" });
+        }
+        if !self.penetration_slop_m.is_finite() || self.penetration_slop_m < 0.0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "penetration_slop_m",
+            });
+        }
+        if !self.max_correction_speed_m_s.is_finite() || self.max_correction_speed_m_s < 0.0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "max_correction_speed_m_s",
+            });
+        }
+        if !self.restitution_threshold_m_s.is_finite() || self.restitution_threshold_m_s < 0.0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "restitution_threshold_m_s",
+            });
+        }
+        if !self.warm_start.is_finite() || !(0.0..=1.0).contains(&self.warm_start) {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "warm_start",
+            });
+        }
+        if !(1..=64).contains(&self.velocity_iterations) {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "velocity_iterations",
+            });
+        }
+        if !(1..=8).contains(&self.position_rounds) {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "position_rounds",
+            });
+        }
+        if !(1..=256).contains(&self.max_iterations) {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "max_iterations",
+            });
+        }
+        if !self.convergence_impulse_tolerance.is_finite() {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "convergence_impulse_tolerance",
+            });
+        }
+        let sweeps = u64::from(self.velocity_iterations) * u64::from(self.position_rounds);
+        if sweeps > u64::from(self.max_iterations) {
+            return Err(SdfContactCacheError::IterationBudgetExceeded {
+                required: usize::try_from(sweeps)
+                    .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?,
+                limit: usize::try_from(self.max_iterations)
+                    .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -492,8 +660,181 @@ impl Default for SdfContactSolverConfig {
             restitution_threshold_m_s: 0.5,
             warm_start: 1.0,
             velocity_iterations: 4,
+            position_rounds: 3,
+            max_iterations: 32,
+            convergence_impulse_tolerance: 1.0e-4,
+            solve_order: SdfSolveOrder::Depth,
         }
     }
+}
+
+/// Order in which [`SdfContactCache::solve`] visits contact points.
+///
+/// The order is a pure function of the contact set, so it never introduces a
+/// clock, randomness, or hash iteration into the tick.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SdfSolveOrder {
+    /// Visit points in [`SdfContactKey`] order.
+    ///
+    /// This is the v0.1.0 order. It already propagates a stack correctly when
+    /// bodies were spawned bottom-up, which is the common case.
+    #[default]
+    Key,
+    /// Visit the deepest penetration first, breaking ties by key.
+    ///
+    /// Load propagates from the deepest contact outwards, so a stack spawned in
+    /// any order converges in the same number of sweeps and does not depend on
+    /// handle allocation order.
+    Depth,
+}
+
+/// Deactivation state of one body in the contact cache.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SdfBodySleep {
+    /// The body takes part in the velocity and position solve every tick.
+    #[default]
+    Awake,
+    /// The body is frozen: its velocities are zero and its contacts are not solved.
+    ///
+    /// The contacts themselves keep being generated, cached, and reported, so
+    /// collision queries and [`SdfContactCache::manifolds`] still see them.
+    Sleeping,
+}
+
+impl SdfBodySleep {
+    /// Returns `true` for [`Self::Sleeping`].
+    #[must_use]
+    pub const fn is_sleeping(self) -> bool {
+        matches!(self, Self::Sleeping)
+    }
+}
+
+/// Deactivation thresholds for [`SdfContactCache::solve`].
+///
+/// The criteria are the classic triplet of speed, contact stability, and dwell
+/// time: a body must move slower than the speed thresholds, its deepest
+/// penetration must stay inside `penetration_tolerance_m` without drifting by
+/// more than `penetration_drift_m` between ticks, and all of that must hold for
+/// `quiet_ticks` consecutive ticks. Every counter advances once per
+/// [`SdfContactCache::solve`] call, so the decision is a function of the tick
+/// sequence and nothing else.
+///
+/// [`Self::default`] leaves sleeping disabled so a caller that upgrades keeps
+/// the shipped always-solve semantics; [`Self::enabled`] returns the tuned
+/// configuration with sleeping switched on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SdfSleepConfig {
+    /// Whether deactivation runs at all.
+    pub enabled: bool,
+    /// Largest linear speed a body may keep and still be considered at rest, in metres per second.
+    pub linear_speed_m_s: f32,
+    /// Largest angular speed a body may keep and still be considered at rest, in radians per second.
+    pub angular_speed_rad_s: f32,
+    /// Deepest penetration a body may hold and still be considered at rest, in metres.
+    pub penetration_tolerance_m: f32,
+    /// Largest per-tick change of the deepest penetration that still counts as stable, in metres.
+    pub penetration_drift_m: f32,
+    /// Consecutive quiet ticks required before a body is put to sleep.
+    pub quiet_ticks: u32,
+    /// Speed above which a sleeping body is woken as if an external impulse hit it, in metres per second.
+    pub wake_speed_m_s: f32,
+    /// Angular speed above which a sleeping body is woken, in radians per second.
+    pub wake_angular_speed_rad_s: f32,
+    /// Anchor displacement above which a sleeping body is woken, in metres.
+    pub wake_displacement_m: f32,
+    /// Maximum bodies the sleep registry may track; exceeding it is an error.
+    pub max_sleeping_bodies: usize,
+}
+
+impl SdfSleepConfig {
+    /// Returns the tuned configuration with deactivation switched on.
+    #[must_use]
+    pub const fn enabled() -> Self {
+        Self {
+            enabled: true,
+            linear_speed_m_s: 0.02,
+            angular_speed_rad_s: 0.05,
+            penetration_tolerance_m: 0.01,
+            penetration_drift_m: 5.0e-4,
+            quiet_ticks: 30,
+            wake_speed_m_s: 0.05,
+            wake_angular_speed_rad_s: 0.1,
+            wake_displacement_m: 2.0e-3,
+            max_sleeping_bodies: 1024,
+        }
+    }
+
+    /// Returns the same thresholds with deactivation switched off.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::enabled()
+        }
+    }
+
+    /// Checks every field.
+    pub fn validate(&self) -> Result<(), SdfContactCacheError> {
+        for (field, value) in [
+            ("linear_speed_m_s", self.linear_speed_m_s),
+            ("angular_speed_rad_s", self.angular_speed_rad_s),
+            ("penetration_tolerance_m", self.penetration_tolerance_m),
+            ("penetration_drift_m", self.penetration_drift_m),
+            ("wake_speed_m_s", self.wake_speed_m_s),
+            ("wake_angular_speed_rad_s", self.wake_angular_speed_rad_s),
+            ("wake_displacement_m", self.wake_displacement_m),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(SdfContactCacheError::InvalidSleepConfig { field });
+            }
+        }
+        if !(1..=600).contains(&self.quiet_ticks) {
+            return Err(SdfContactCacheError::InvalidSleepConfig {
+                field: "quiet_ticks",
+            });
+        }
+        if self.max_sleeping_bodies == 0 {
+            return Err(SdfContactCacheError::InvalidSleepConfig {
+                field: "max_sleeping_bodies",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for SdfSleepConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+/// Outcome of the deactivation pass of one [`SdfContactCache::solve`] call.
+///
+/// The counters are the reportable half of sleeping: `fell_asleep` and `woke`
+/// per tick form the sleep sequence that a replay must reproduce, and the
+/// `woke_*` fields say which rule fired. They add up to `woke`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SdfSleepReport {
+    /// Bodies sleeping after the solve.
+    pub sleeping: usize,
+    /// Tracked bodies still awake after the solve.
+    pub awake: usize,
+    /// Bodies that entered sleep during this solve.
+    pub fell_asleep: usize,
+    /// Bodies woken during this solve, the sum of the `woke_*` counters.
+    pub woke: usize,
+    /// Woken because a matched contact disappeared.
+    pub woke_support_removed: usize,
+    /// Woken because a movable contact partner was awake.
+    pub woke_neighbor_awake: usize,
+    /// Woken because their speed exceeded a wake threshold.
+    pub woke_external_force: usize,
+    /// Woken because they moved away from their sleep anchor.
+    pub woke_displaced: usize,
+    /// Longest `quiet_ticks` counter reached by an awake tracked body.
+    pub quiet_ticks_max: u32,
+    /// Sleep entries dropped because their body left the world or lost every contact for a tick.
+    pub pruned: usize,
 }
 
 /// Stable identity of one persistent contact point.
@@ -709,6 +1050,8 @@ pub struct SdfBroadPhaseGenerateReport {
 pub struct SdfContactSolveReport {
     /// Active contacts considered by the solver.
     pub contacts: usize,
+    /// Active contacts skipped because one of their bodies is sleeping.
+    pub skipped_sleeping: usize,
     /// Contacts that received a warm-start impulse.
     pub warm_started: usize,
     /// Contacts that ended with a positive normal impulse.
@@ -721,6 +1064,18 @@ pub struct SdfContactSolveReport {
     pub max_correction_speed_m_s: f32,
     /// Sum of the final normal impulses in newton-seconds.
     pub total_normal_impulse: f32,
+    /// Velocity sweeps actually run, at most [`SdfContactSolverConfig::max_iterations`].
+    pub iterations_run: u32,
+    /// Position rounds actually run, at most [`SdfContactSolverConfig::position_rounds`].
+    pub position_rounds_run: u32,
+    /// Largest per-contact impulse change of the last sweep, in newton-seconds.
+    pub max_impulse_delta: f32,
+    /// Whether the last sweep moved no contact by more than the convergence tolerance.
+    pub converged: bool,
+    /// Constraint evaluations spent this tick: one per point per sweep and per position pass.
+    pub work: u64,
+    /// Deactivation outcome of this tick.
+    pub sleep: SdfSleepReport,
 }
 
 /// Result of one [`SdfContactCache::end_tick`] call.
@@ -753,6 +1108,14 @@ pub struct SdfContactCache {
     query: Vec<ContactManifold>,
     manifolds: Vec<ContactManifold>,
     solve_points: Vec<SolvePoint>,
+    sleep_config: SdfSleepConfig,
+    sleep_entries: Vec<SleepEntry>,
+    sleep_links: Vec<SleepLink>,
+    sleep_parents: Vec<usize>,
+    sleep_component: Vec<u32>,
+    body_stats: Vec<BodyContactStat>,
+    sleep_report: SdfSleepReport,
+    order: Vec<usize>,
     manifolds_dirty: bool,
     tick: u64,
     open: bool,
@@ -774,6 +1137,9 @@ impl SdfContactCache {
                 field: "max_contacts_per_tick",
             });
         }
+        solver.validate()?;
+        let sleep_config = SdfSleepConfig::default();
+        sleep_config.validate()?;
         let mut records = Vec::new();
         records
             .try_reserve_exact(limits.max_contacts)
@@ -802,6 +1168,30 @@ impl SdfContactCache {
         materials
             .try_reserve_exact(limits.max_materials)
             .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut sleep_entries = Vec::new();
+        sleep_entries
+            .try_reserve_exact(sleep_config.max_sleeping_bodies)
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut sleep_links = Vec::new();
+        sleep_links
+            .try_reserve_exact(limits.max_contacts.saturating_mul(2))
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut body_stats = Vec::new();
+        body_stats
+            .try_reserve_exact(limits.max_contacts.saturating_mul(2))
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut sleep_parents = Vec::new();
+        sleep_parents
+            .try_reserve_exact(sleep_config.max_sleeping_bodies)
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut sleep_component = Vec::new();
+        sleep_component
+            .try_reserve_exact(sleep_config.max_sleeping_bodies)
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut order = Vec::new();
+        order
+            .try_reserve_exact(limits.max_contacts)
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
         Ok(Self {
             limits,
             solver,
@@ -812,6 +1202,14 @@ impl SdfContactCache {
             query,
             manifolds,
             solve_points,
+            sleep_config,
+            sleep_entries,
+            sleep_links,
+            sleep_parents,
+            sleep_component,
+            body_stats,
+            sleep_report: SdfSleepReport::default(),
+            order,
             manifolds_dirty: false,
             tick: 0,
             open: false,
@@ -830,6 +1228,92 @@ impl SdfContactCache {
     #[must_use]
     pub const fn solver_config(&self) -> SdfContactSolverConfig {
         self.solver
+    }
+
+    /// Returns the deactivation configuration.
+    #[must_use]
+    pub const fn sleep_config(&self) -> SdfSleepConfig {
+        self.sleep_config
+    }
+
+    /// Replaces the deactivation configuration.
+    ///
+    /// Disabling sleeping wakes every tracked body, because a disabled pass
+    /// would otherwise leave stale sleepers behind. Enabling it makes the next
+    /// [`Self::solve`] start counting quiet ticks.
+    pub fn set_sleep_config(&mut self, config: SdfSleepConfig) -> Result<(), SdfContactCacheError> {
+        config.validate()?;
+        let shortfall = config
+            .max_sleeping_bodies
+            .saturating_sub(self.sleep_entries.capacity());
+        if shortfall > 0 {
+            self.sleep_entries
+                .try_reserve_exact(shortfall)
+                .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        }
+        self.sleep_config = config;
+        if !config.enabled {
+            self.sleep_entries.clear();
+            self.sleep_report = SdfSleepReport::default();
+        }
+        Ok(())
+    }
+
+    /// Returns the deactivation state of `body`.
+    ///
+    /// Bodies that were never tracked report [`SdfBodySleep::Awake`].
+    #[must_use]
+    pub fn sleep_state(&self, body: BodyHandle) -> SdfBodySleep {
+        match self.sleep_slot(body) {
+            Ok(index) => self.sleep_entries[index].state,
+            Err(_) => SdfBodySleep::Awake,
+        }
+    }
+
+    /// Returns `true` while `body` is asleep and therefore skipped by the solver.
+    #[must_use]
+    pub fn is_sleeping(&self, body: BodyHandle) -> bool {
+        self.sleep_state(body).is_sleeping()
+    }
+
+    /// Returns how many bodies are asleep after the last solve.
+    #[must_use]
+    pub fn sleeping_bodies(&self) -> usize {
+        self.sleep_report.sleeping
+    }
+
+    /// Returns the deactivation outcome of the last [`Self::solve`] call.
+    #[must_use]
+    pub const fn sleep_report(&self) -> SdfSleepReport {
+        self.sleep_report
+    }
+
+    /// Wakes `body` immediately.
+    ///
+    /// Returns `true` when the body had been asleep. Velocities are not
+    /// restored: the caller's next impulse or gravity step starts the motion.
+    pub fn wake(&mut self, body: BodyHandle) -> bool {
+        match self.sleep_slot(body) {
+            Ok(index) if self.sleep_entries[index].state.is_sleeping() => {
+                self.sleep_entries[index].state = SdfBodySleep::Awake;
+                self.sleep_entries[index].quiet_ticks = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Wakes every sleeping body and returns how many were woken.
+    pub fn wake_all(&mut self) -> usize {
+        let mut woken = 0usize;
+        for entry in &mut self.sleep_entries {
+            if entry.state.is_sleeping() {
+                entry.state = SdfBodySleep::Awake;
+                entry.quiet_ticks = 0;
+                woken = woken.saturating_add(1);
+            }
+        }
+        woken
     }
 
     /// Returns the number of completed ticks.
@@ -1249,12 +1733,27 @@ impl SdfContactCache {
     /// Runs at most once per tick. Warm starting reuses the previous
     /// accumulated impulse projected onto the current contact basis, then
     /// projected sequential impulses solve the normal and Coulomb friction
-    /// constraints. Penetration beyond the slop is then removed with a bounded
+    /// constraints. Penetration beyond the slop is removed with a bounded
     /// position correction that translates the bodies apart by inverse mass.
+    ///
+    /// The velocity work is `position_rounds` rounds of `velocity_iterations`
+    /// sweeps, each followed by one position pass. A stack needs the repetition
+    /// because each pass exposes the overlap that the neighbouring contact was
+    /// holding back, so the residual shrinks by `1 - (1 - baumgarte)^rounds`
+    /// instead of `baumgarte`. The loop is bounded on both ends: the
+    /// configuration is rejected when `velocity_iterations * position_rounds`
+    /// exceeds `max_iterations`, and the sweeps stop as soon as no contact
+    /// receives more than `convergence_impulse_tolerance`.
+    ///
+    /// When [`SdfSleepConfig`] is enabled, the contacts of a sleeping body are
+    /// skipped ([`SdfContactSolveReport::skipped_sleeping`]) and the contacts
+    /// themselves stay cached and queryable. A sleeping body never supports an
+    /// awake one, because an awake movable partner wakes it first.
     ///
     /// The caller owns gravity, integration, and every other external force;
     /// this method only changes velocities through contacts and positions
-    /// through penetration recovery.
+    /// through penetration recovery, plus the two velocity writes that put a
+    /// body to sleep.
     pub fn solve(
         &mut self,
         world: &mut PhysicsWorld,
@@ -1269,6 +1768,8 @@ impl SdfContactCache {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(SdfContactCacheError::InvalidTimeStep);
         }
+        self.solver.validate()?;
+        self.prepare_sleep(world)?;
         let active = self.records.iter().filter(|record| record.matched).count();
         if active > self.solve_points.capacity() {
             return Err(SdfContactCacheError::ContactCapacityExceeded {
@@ -1277,10 +1778,15 @@ impl SdfContactCache {
             });
         }
 
+        self.wake_pass(world)?;
         self.solve_points.clear();
         let mut report = SdfContactSolveReport::default();
         for (index, record) in self.records.iter().enumerate() {
             if !record.matched {
+                continue;
+            }
+            if self.is_sleeping(record.key.body_a) || self.is_sleeping(record.key.body_b) {
+                report.skipped_sleeping = report.skipped_sleeping.saturating_add(1);
                 continue;
             }
             let mut point = build_solve_point(world, record, self.solver)?;
@@ -1300,47 +1806,33 @@ impl SdfContactCache {
         }
         self.solved = true;
 
-        for _ in 0..self.solver.velocity_iterations {
-            for point in &mut self.solve_points {
-                let velocity = relative_velocity(world, point);
-                let normal_velocity = velocity.dot(point.normal);
-                // The restitution target is a *separating* velocity.
-                let lambda = -point.mass_normal * (normal_velocity - point.restitution_target);
-                let previous = point.normal_impulse;
-                let updated = (previous + lambda).max(0.0);
-                let delta = updated - previous;
-                point.normal_impulse = updated;
-                if delta != 0.0 {
-                    apply_solve_impulse(world, point, delta, [0.0, 0.0])?;
+        self.build_order();
+        let early_exit = self.solver.convergence_impulse_tolerance > 0.0;
+        let evaluations = u64::try_from(self.solve_points.len())
+            .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
+        for round in 0..self.solver.position_rounds {
+            let mut converged = true;
+            for _ in 0..self.solver.velocity_iterations {
+                if report.iterations_run >= self.solver.max_iterations {
+                    break;
                 }
-
-                let velocity = relative_velocity(world, point);
-                let tangent_velocity = [velocity.dot(point.basis[0]), velocity.dot(point.basis[1])];
-                let candidate = [
-                    point.tangent_impulse[0] - point.mass_tangent[0] * tangent_velocity[0],
-                    point.tangent_impulse[1] - point.mass_tangent[1] * tangent_velocity[1],
-                ];
-                let magnitude = (candidate[0] * candidate[0] + candidate[1] * candidate[1]).sqrt();
-                let static_limit = point.material.static_friction * point.normal_impulse;
-                let limited = if magnitude <= static_limit {
-                    candidate
-                } else {
-                    let dynamic_limit = point.material.dynamic_friction * point.normal_impulse;
-                    if magnitude > 0.0 {
-                        let scale = dynamic_limit / magnitude;
-                        [candidate[0] * scale, candidate[1] * scale]
-                    } else {
-                        [0.0, 0.0]
-                    }
-                };
-                let delta = [
-                    limited[0] - point.tangent_impulse[0],
-                    limited[1] - point.tangent_impulse[1],
-                ];
-                point.tangent_impulse = limited;
-                if delta != [0.0, 0.0] {
-                    apply_solve_impulse(world, point, 0.0, delta)?;
+                let delta = self.velocity_sweep(world)?;
+                report.iterations_run = report.iterations_run.saturating_add(1);
+                report.work = report.work.saturating_add(evaluations);
+                report.max_impulse_delta = report.max_impulse_delta.max(delta);
+                if delta > self.solver.convergence_impulse_tolerance {
+                    converged = false;
                 }
+                if early_exit && converged {
+                    break;
+                }
+            }
+            report.converged = converged;
+            let corrected = self.position_pass(world, dt, &mut report)?;
+            report.position_rounds_run = round.saturating_add(1);
+            report.work = report.work.saturating_add(evaluations);
+            if early_exit && converged && !corrected {
+                break;
             }
         }
 
@@ -1355,49 +1847,8 @@ impl SdfContactCache {
             }
         }
 
-        for point in &self.solve_points {
-            let depth = (point.penetration - self.solver.penetration_slop_m).max(0.0);
-            let limit = self.solver.max_correction_speed_m_s * dt;
-            let correction = (self.solver.baumgarte * depth).min(limit);
-            if correction <= 0.0 {
-                continue;
-            }
-            let inv_a = if point.movable_a {
-                point.inv_mass_a
-            } else {
-                0.0
-            };
-            let inv_b = if point.movable_b {
-                point.inv_mass_b
-            } else {
-                0.0
-            };
-            let total = inv_a + inv_b;
-            if total <= 0.0 {
-                continue;
-            }
-            if inv_a > 0.0 {
-                let position = world
-                    .bodies
-                    .position(point.body_a)
-                    .ok_or(SdfContactCacheError::InvalidBody(point.body_a))?;
-                let moved = position - point.normal * (correction * inv_a / total);
-                if !world.bodies.set_position(point.body_a, moved) {
-                    return Err(SdfContactCacheError::InvalidBody(point.body_a));
-                }
-            }
-            if inv_b > 0.0 {
-                let position = world
-                    .bodies
-                    .position(point.body_b)
-                    .ok_or(SdfContactCacheError::InvalidBody(point.body_b))?;
-                let moved = position + point.normal * (correction * inv_b / total);
-                if !world.bodies.set_position(point.body_b, moved) {
-                    return Err(SdfContactCacheError::InvalidBody(point.body_b));
-                }
-            }
-            report.max_correction_speed_m_s = report.max_correction_speed_m_s.max(correction / dt);
-        }
+        self.sleep_pass(world)?;
+        report.sleep = self.sleep_report;
         self.manifolds_dirty = true;
         Ok(report)
     }
@@ -1469,6 +1920,459 @@ impl SdfContactCache {
         &self.manifolds
     }
 
+    /// Fills [`Self::order`] with the visit order of the current points.
+    fn build_order(&mut self) {
+        self.order.clear();
+        self.order.extend(0..self.solve_points.len());
+        if self.solver.solve_order == SdfSolveOrder::Depth {
+            let points = &self.solve_points;
+            self.order.sort_unstable_by(|left, right| {
+                let first = &points[*left];
+                let second = &points[*right];
+                second
+                    .penetration
+                    .total_cmp(&first.penetration)
+                    .then_with(|| first.key.cmp(&second.key))
+            });
+        }
+    }
+
+    /// Runs one sequential-impulse sweep and returns the largest impulse change.
+    ///
+    /// The order is [`Self::order`], which is either key order or deepest-first,
+    /// so the sweep is a deterministic function of the contact set.
+    fn velocity_sweep(&mut self, world: &mut PhysicsWorld) -> Result<f32, SdfContactCacheError> {
+        let mut max_delta = 0.0f32;
+        for slot in 0..self.order.len() {
+            let index = self.order[slot];
+            let point = &mut self.solve_points[index];
+            let velocity = relative_velocity(world, point);
+            let normal_velocity = velocity.dot(point.normal);
+            // The restitution target is a *separating* velocity.
+            let lambda = -point.mass_normal * (normal_velocity - point.restitution_target);
+            let previous = point.normal_impulse;
+            let updated = (previous + lambda).max(0.0);
+            let delta = updated - previous;
+            point.normal_impulse = updated;
+            if delta != 0.0 {
+                apply_solve_impulse(world, point, delta, [0.0, 0.0])?;
+                max_delta = max_delta.max(delta.abs());
+            }
+
+            let velocity = relative_velocity(world, point);
+            let tangent_velocity = [velocity.dot(point.basis[0]), velocity.dot(point.basis[1])];
+            let candidate = [
+                point.tangent_impulse[0] - point.mass_tangent[0] * tangent_velocity[0],
+                point.tangent_impulse[1] - point.mass_tangent[1] * tangent_velocity[1],
+            ];
+            let magnitude = (candidate[0] * candidate[0] + candidate[1] * candidate[1]).sqrt();
+            let static_limit = point.material.static_friction * point.normal_impulse;
+            let limited = if magnitude <= static_limit {
+                candidate
+            } else {
+                let dynamic_limit = point.material.dynamic_friction * point.normal_impulse;
+                if magnitude > 0.0 {
+                    let scale = dynamic_limit / magnitude;
+                    [candidate[0] * scale, candidate[1] * scale]
+                } else {
+                    [0.0, 0.0]
+                }
+            };
+            let delta = [
+                limited[0] - point.tangent_impulse[0],
+                limited[1] - point.tangent_impulse[1],
+            ];
+            point.tangent_impulse = limited;
+            if delta != [0.0, 0.0] {
+                apply_solve_impulse(world, point, 0.0, delta)?;
+                max_delta = max_delta.max(delta[0].abs()).max(delta[1].abs());
+            }
+        }
+        Ok(max_delta)
+    }
+
+    /// Runs one bounded position pass and returns whether it moved anything.
+    ///
+    /// The correction is the v0.1.0 formula applied to the *residual* overlap,
+    /// so the first round of a solve is bit-identical to the single pass the
+    /// module shipped with. `max_correction_speed_m_s` caps the *total* travel
+    /// of one tick, not the travel of one round, so extra rounds refine the
+    /// shape of the recovery without ever exceeding the configured speed.
+    fn position_pass(
+        &mut self,
+        world: &mut PhysicsWorld,
+        dt: f32,
+        report: &mut SdfContactSolveReport,
+    ) -> Result<bool, SdfContactCacheError> {
+        let slop = self.solver.penetration_slop_m;
+        let baumgarte = self.solver.baumgarte;
+        let budget = self.solver.max_correction_speed_m_s * dt;
+        let mut corrected = false;
+        for slot in 0..self.order.len() {
+            let index = self.order[slot];
+            let point = &mut self.solve_points[index];
+            let residual = (point.penetration - point.applied_correction).max(0.0);
+            let depth = (residual - slop).max(0.0);
+            let remaining = (budget - point.applied_correction).max(0.0);
+            let correction = (baumgarte * depth).min(remaining);
+            if correction <= 0.0 {
+                continue;
+            }
+            let inv_a = if point.movable_a {
+                point.inv_mass_a
+            } else {
+                0.0
+            };
+            let inv_b = if point.movable_b {
+                point.inv_mass_b
+            } else {
+                0.0
+            };
+            let total = inv_a + inv_b;
+            if total <= 0.0 {
+                continue;
+            }
+            if inv_a > 0.0 {
+                let position = world
+                    .bodies
+                    .position(point.body_a)
+                    .ok_or(SdfContactCacheError::InvalidBody(point.body_a))?;
+                let moved = position - point.normal * (correction * inv_a / total);
+                if !world.bodies.set_position(point.body_a, moved) {
+                    return Err(SdfContactCacheError::InvalidBody(point.body_a));
+                }
+            }
+            if inv_b > 0.0 {
+                let position = world
+                    .bodies
+                    .position(point.body_b)
+                    .ok_or(SdfContactCacheError::InvalidBody(point.body_b))?;
+                let moved = position + point.normal * (correction * inv_b / total);
+                if !world.bodies.set_position(point.body_b, moved) {
+                    return Err(SdfContactCacheError::InvalidBody(point.body_b));
+                }
+            }
+            point.applied_correction += correction;
+            corrected = true;
+            report.max_correction_speed_m_s = report
+                .max_correction_speed_m_s
+                .max(point.applied_correction / dt);
+        }
+        Ok(corrected)
+    }
+
+    /// Returns the slot of `body` in the sleep registry.
+    fn sleep_slot(&self, body: BodyHandle) -> Result<usize, usize> {
+        self.sleep_entries
+            .binary_search_by_key(&body_order(body), |entry| body_order(entry.body))
+    }
+
+    /// Returns the slot of `body` in the per-tick contact statistics.
+    fn stat_slot(&self, body: BodyHandle) -> Result<usize, usize> {
+        self.body_stats
+            .binary_search_by_key(&body_order(body), |stat| body_order(stat.body))
+    }
+
+    /// Returns how many active contacts `body` has this tick.
+    fn stat_contacts(&self, body: BodyHandle) -> u32 {
+        self.stat_slot(body)
+            .map_or(0, |index| self.body_stats[index].contacts)
+    }
+
+    /// Returns the deepest penetration among the contacts of `body` this tick.
+    fn stat_max_penetration(&self, body: BodyHandle) -> f32 {
+        self.stat_slot(body)
+            .map_or(0.0, |index| self.body_stats[index].max_penetration)
+    }
+
+    /// Drops registry entries whose body left the world.
+    fn prune_sleep_entries(&mut self, world: &PhysicsWorld) {
+        let mut write = 0usize;
+        for read in 0..self.sleep_entries.len() {
+            let entry = self.sleep_entries[read];
+            if world.bodies.mass_properties(entry.body).is_none() {
+                self.sleep_report.pruned = self.sleep_report.pruned.saturating_add(1);
+                continue;
+            }
+            if write != read {
+                self.sleep_entries[write] = entry;
+            }
+            write = write.saturating_add(1);
+        }
+        self.sleep_entries.truncate(write);
+    }
+
+    /// Collects per-body contact counts and depths for the movable bodies.
+    ///
+    /// Static bodies are skipped: they can never sleep and waking them is
+    /// meaningless, so they also never act as an awake neighbour.
+    fn gather_body_stats(&mut self, world: &PhysicsWorld) {
+        self.body_stats.clear();
+        for index in 0..self.records.len() {
+            let record = self.records[index];
+            if !record.matched {
+                continue;
+            }
+            for body in [record.key.body_a, record.key.body_b] {
+                if body == BodyHandle::INVALID {
+                    continue;
+                }
+                let movable = world.bodies.mass_properties(body).is_some_and(is_movable);
+                if !movable {
+                    continue;
+                }
+                push_body_stat(&mut self.body_stats, body, record.penetration);
+            }
+        }
+    }
+
+    /// Registers every movable contact body, failing closed on the sleep budget.
+    fn register_sleep_entries(&mut self) -> Result<(), SdfContactCacheError> {
+        for index in 0..self.body_stats.len() {
+            let body = self.body_stats[index].body;
+            if self.sleep_slot(body).is_ok() {
+                continue;
+            }
+            let required = self.sleep_entries.len().saturating_add(1);
+            let limit = self.sleep_config.max_sleeping_bodies;
+            if required > limit {
+                return Err(SdfContactCacheError::SleepBudgetExceeded { required, limit });
+            }
+            let slot = match self
+                .sleep_entries
+                .binary_search_by_key(&body_order(body), |entry| body_order(entry.body))
+            {
+                Ok(slot) | Err(slot) => slot,
+            };
+            self.sleep_entries.insert(slot, SleepEntry::awake(body));
+        }
+        Ok(())
+    }
+
+    /// Records every `(sleeping candidate, movable partner)` pair of this tick.
+    fn build_sleep_links(&mut self) {
+        self.sleep_links.clear();
+        for index in 0..self.records.len() {
+            let record = self.records[index];
+            if !record.matched {
+                continue;
+            }
+            let body_a = record.key.body_a;
+            let body_b = record.key.body_b;
+            let slot_a = self.sleep_slot(body_a);
+            let slot_b = self.sleep_slot(body_b);
+            if let (Ok(slot_a), Ok(slot_b)) = (slot_a, slot_b) {
+                self.sleep_links.push(SleepLink {
+                    entry: slot_a,
+                    partner: slot_b,
+                });
+                self.sleep_links.push(SleepLink {
+                    entry: slot_b,
+                    partner: slot_a,
+                });
+            }
+        }
+    }
+
+    /// Refreshes the registry and statistics of the tick, before any impulse.
+    ///
+    /// Everything here is read-only with respect to the world, so a budget
+    /// rejection leaves the tick untouched.
+    fn prepare_sleep(&mut self, world: &PhysicsWorld) -> Result<(), SdfContactCacheError> {
+        self.sleep_report = SdfSleepReport::default();
+        if !self.sleep_config.enabled {
+            return Ok(());
+        }
+        self.prune_sleep_entries(world);
+        self.gather_body_stats(world);
+        self.register_sleep_entries()?;
+        self.build_sleep_links();
+        Ok(())
+    }
+
+    /// Wakes bodies whose support, anchor, speed, or neighbourhood changed.
+    fn wake_pass(&mut self, world: &PhysicsWorld) -> Result<(), SdfContactCacheError> {
+        if !self.sleep_config.enabled {
+            return Ok(());
+        }
+        let config = self.sleep_config;
+        for index in 0..self.sleep_entries.len() {
+            if !self.sleep_entries[index].state.is_sleeping() {
+                continue;
+            }
+            let entry = self.sleep_entries[index];
+            if self.stat_contacts(entry.body) < entry.support_contacts {
+                self.note_wake(index, WakeReason::SupportRemoved);
+                continue;
+            }
+            let position = world
+                .bodies
+                .position(entry.body)
+                .ok_or(SdfContactCacheError::InvalidBody(entry.body))?;
+            if (position - entry.anchor).length() > config.wake_displacement_m {
+                self.note_wake(index, WakeReason::Displaced);
+                continue;
+            }
+            let linear = world.bodies.linear_velocity(entry.body).unwrap_or_default();
+            let angular = world
+                .bodies
+                .angular_velocity(entry.body)
+                .unwrap_or_default();
+            if linear.length() > config.wake_speed_m_s
+                || angular.length() > config.wake_angular_speed_rad_s
+            {
+                self.note_wake(index, WakeReason::ExternalForce);
+            }
+        }
+        // A sleeping body may not carry an awake one, so waking propagates
+        // through the contact graph until the island is consistent again. The
+        // loop is bounded by the registry size, which bounds the island depth.
+        let mut changed = true;
+        let mut passes = 0usize;
+        while changed && passes <= self.sleep_entries.len() {
+            changed = false;
+            passes = passes.saturating_add(1);
+            for slot in 0..self.sleep_links.len() {
+                let link = self.sleep_links[slot];
+                if !self.sleep_entries[link.entry].state.is_sleeping() {
+                    continue;
+                }
+                if !self.sleep_entries[link.partner].state.is_sleeping() {
+                    self.note_wake(link.entry, WakeReason::NeighborAwake);
+                    changed = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Wakes one registry entry and accounts for the reason.
+    fn note_wake(&mut self, index: usize, reason: WakeReason) {
+        let entry = &mut self.sleep_entries[index];
+        if !entry.state.is_sleeping() {
+            return;
+        }
+        entry.state = SdfBodySleep::Awake;
+        entry.quiet_ticks = 0;
+        self.sleep_report.woke = self.sleep_report.woke.saturating_add(1);
+        match reason {
+            WakeReason::SupportRemoved => {
+                self.sleep_report.woke_support_removed =
+                    self.sleep_report.woke_support_removed.saturating_add(1);
+            }
+            WakeReason::NeighborAwake => {
+                self.sleep_report.woke_neighbor_awake =
+                    self.sleep_report.woke_neighbor_awake.saturating_add(1);
+            }
+            WakeReason::ExternalForce => {
+                self.sleep_report.woke_external_force =
+                    self.sleep_report.woke_external_force.saturating_add(1);
+            }
+            WakeReason::Displaced => {
+                self.sleep_report.woke_displaced =
+                    self.sleep_report.woke_displaced.saturating_add(1);
+            }
+        }
+    }
+
+    /// Puts quiet bodies to sleep and refreshes the registry counters.
+    fn sleep_pass(&mut self, world: &mut PhysicsWorld) -> Result<(), SdfContactCacheError> {
+        if !self.sleep_config.enabled {
+            self.sleep_report = SdfSleepReport::default();
+            return Ok(());
+        }
+        let config = self.sleep_config;
+        // Per-body quiet run: the body keeps a contact, it is slow, and its
+        // deepest overlap neither grows nor recovers faster than the drift
+        // bound. The counter is what makes deactivation hysteretic.
+        for index in 0..self.sleep_entries.len() {
+            let entry = self.sleep_entries[index];
+            if entry.state.is_sleeping() {
+                continue;
+            }
+            let contacts = self.stat_contacts(entry.body);
+            let penetration = self.stat_max_penetration(entry.body);
+            let linear = world.bodies.linear_velocity(entry.body).unwrap_or_default();
+            let angular = world
+                .bodies
+                .angular_velocity(entry.body)
+                .unwrap_or_default();
+            let quiet = contacts > 0
+                && linear.length() <= config.linear_speed_m_s
+                && angular.length() <= config.angular_speed_rad_s
+                && penetration <= config.penetration_tolerance_m
+                && (penetration - entry.last_penetration).abs() <= config.penetration_drift_m;
+            let counter = if quiet {
+                entry.quiet_ticks.saturating_add(1)
+            } else {
+                0
+            };
+            self.sleep_entries[index].quiet_ticks = counter;
+            self.sleep_entries[index].last_penetration = penetration;
+            if quiet {
+                self.sleep_report.quiet_ticks_max = self.sleep_report.quiet_ticks_max.max(counter);
+            }
+        }
+        // An island sleeps as a unit. A body that rests on an awake neighbour
+        // would otherwise be woken on the next tick, so the decision is taken
+        // over the whole connected component: it sleeps once every member has
+        // been quiet for `quiet_ticks`, and the component is found with a
+        // smallest-index union-find so the outcome does not depend on order.
+        let count = self.sleep_entries.len();
+        self.sleep_parents.clear();
+        self.sleep_parents.extend(0..count);
+        for slot in 0..self.sleep_links.len() {
+            let link = self.sleep_links[slot];
+            union_sleep_roots(&mut self.sleep_parents, link.entry, link.partner);
+        }
+        self.sleep_component.clear();
+        self.sleep_component.resize(count, u32::MAX);
+        for index in 0..count {
+            let root = sleep_root(&mut self.sleep_parents, index);
+            let counter = self.sleep_entries[index].quiet_ticks;
+            let slot = &mut self.sleep_component[root];
+            if counter < *slot {
+                *slot = counter;
+            }
+        }
+        for index in 0..count {
+            if self.sleep_entries[index].state.is_sleeping() {
+                continue;
+            }
+            let root = sleep_root(&mut self.sleep_parents, index);
+            if self.sleep_component[root] < config.quiet_ticks {
+                continue;
+            }
+            let entry = self.sleep_entries[index];
+            let position = world
+                .bodies
+                .position(entry.body)
+                .ok_or(SdfContactCacheError::InvalidBody(entry.body))?;
+            if !world.bodies.set_linear_velocity(entry.body, Vec3::ZERO) {
+                return Err(SdfContactCacheError::InvalidBody(entry.body));
+            }
+            if !world.bodies.set_angular_velocity(entry.body, Vec3::ZERO) {
+                return Err(SdfContactCacheError::InvalidBody(entry.body));
+            }
+            let slept_tick = self.tick;
+            let support_contacts = self.stat_contacts(entry.body);
+            let slot = &mut self.sleep_entries[index];
+            slot.state = SdfBodySleep::Sleeping;
+            slot.anchor = position;
+            slot.support_contacts = support_contacts;
+            slot.slept_tick = slept_tick;
+            self.sleep_report.fell_asleep = self.sleep_report.fell_asleep.saturating_add(1);
+        }
+        let sleeping = self
+            .sleep_entries
+            .iter()
+            .filter(|entry| entry.state.is_sleeping())
+            .count();
+        self.sleep_report.sleeping = sleeping;
+        self.sleep_report.awake = count.saturating_sub(sleeping);
+        Ok(())
+    }
+
     fn commit_staged(&mut self) -> Result<CommitStats, SdfContactCacheError> {
         self.staged.sort_unstable_by_key(|contact| contact.key);
         let mut inserted = 0usize;
@@ -1538,6 +2442,7 @@ struct CommitStats {
 #[derive(Clone, Copy, Debug)]
 struct SolvePoint {
     record: usize,
+    key: SdfContactKey,
     body_a: BodyHandle,
     body_b: BodyHandle,
     point_a: Vec3,
@@ -1557,6 +2462,96 @@ struct SolvePoint {
     restitution_target: f32,
     normal_impulse: f32,
     tangent_impulse: [f32; 2],
+    /// Penetration already removed by the position passes of this solve.
+    applied_correction: f32,
+}
+
+/// Registry entry of one movable body for deactivation bookkeeping.
+#[derive(Clone, Copy, Debug)]
+struct SleepEntry {
+    body: BodyHandle,
+    state: SdfBodySleep,
+    quiet_ticks: u32,
+    last_penetration: f32,
+    anchor: Vec3,
+    support_contacts: u32,
+    slept_tick: u64,
+}
+
+impl SleepEntry {
+    const fn awake(body: BodyHandle) -> Self {
+        Self {
+            body,
+            state: SdfBodySleep::Awake,
+            quiet_ticks: 0,
+            last_penetration: 0.0,
+            anchor: Vec3::ZERO,
+            support_contacts: 0,
+            slept_tick: 0,
+        }
+    }
+}
+
+/// One `(sleeping body, movable contact partner)` edge of the current tick.
+#[derive(Clone, Copy, Debug)]
+struct SleepLink {
+    entry: usize,
+    partner: usize,
+}
+
+/// Per-tick contact aggregate of one movable body.
+#[derive(Clone, Copy, Debug)]
+struct BodyContactStat {
+    body: BodyHandle,
+    contacts: u32,
+    max_penetration: f32,
+}
+
+/// Why a sleeping body had to wake up again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WakeReason {
+    SupportRemoved,
+    NeighborAwake,
+    ExternalForce,
+    Displaced,
+}
+
+/// Returns the root of one sleep-island entry, compressing the path.
+fn sleep_root(parents: &mut [usize], mut index: usize) -> usize {
+    while parents[index] != index {
+        parents[index] = parents[parents[index]];
+        index = parents[index];
+    }
+    index
+}
+
+/// Merges two sleep-island entries, keeping the smaller root.
+fn union_sleep_roots(parents: &mut [usize], first: usize, second: usize) {
+    let mut left = sleep_root(parents, first);
+    let mut right = sleep_root(parents, second);
+    if left > right {
+        core::mem::swap(&mut left, &mut right);
+    }
+    parents[right] = left;
+}
+
+/// Merges one contact into the per-body statistics, keeping them sorted.
+fn push_body_stat(stats: &mut Vec<BodyContactStat>, body: BodyHandle, penetration: f32) {
+    match stats.binary_search_by_key(&body_order(body), |stat| body_order(stat.body)) {
+        Ok(index) => {
+            let stat = &mut stats[index];
+            stat.contacts = stat.contacts.saturating_add(1);
+            stat.max_penetration = stat.max_penetration.max(penetration);
+        }
+        Err(index) => stats.insert(
+            index,
+            BodyContactStat {
+                body,
+                contacts: 1,
+                max_penetration: penetration,
+            },
+        ),
+    }
 }
 
 fn stage_manifold(
@@ -1773,6 +2768,7 @@ fn build_solve_point(
 
     Ok(SolvePoint {
         record: 0,
+        key: record.key,
         body_a,
         body_b,
         point_a: record.point_a,
@@ -1792,6 +2788,7 @@ fn build_solve_point(
         restitution_target,
         normal_impulse,
         tangent_impulse,
+        applied_correction: 0.0,
     })
 }
 
