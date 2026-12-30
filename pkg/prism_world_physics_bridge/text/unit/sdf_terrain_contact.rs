@@ -1099,20 +1099,6 @@ fn spawn_tipping_box(world: &mut PhysicsWorld, centre: Vec3, orientation: Quat) 
     body
 }
 
-/// Advances the orientation by the angular velocity, exactly as a caller's
-/// integrator would.
-fn integrate_rotation(world: &mut PhysicsWorld, body: BodyHandle) {
-    let angular = world.bodies.angular_velocity(body).unwrap_or(Vec3::ZERO);
-    if angular == Vec3::ZERO {
-        return;
-    }
-    let orientation = world.bodies.orientation(body).unwrap_or(Quat::IDENTITY);
-    let step = Quat::from_scaled_axis(angular * DT);
-    let _ = world
-        .bodies
-        .set_orientation(body, (step * orientation).normalize());
-}
-
 fn tilt_angle(world: &PhysicsWorld, body: BodyHandle) -> f32 {
     let orientation = world.bodies.orientation(body).unwrap_or(Quat::IDENTITY);
     let up = orientation * Vec3::Y;
@@ -1257,7 +1243,6 @@ fn box_settles_flush_on_flat_terrain() -> Result<(), Box<dyn std::error::Error>>
         }
         cache.solve(&mut world, DT)?;
         integrate(&mut world, body);
-        integrate_rotation(&mut world, body);
         cache.end_tick()?;
         settled_depth = settled_depth.max(active_penetration(&cache));
         tallest_tilt = tallest_tilt.max(tilt_angle(&world, body));
@@ -1338,7 +1323,6 @@ fn box_slope_slip_versus_coulomb_stop() -> Result<(), Box<dyn std::error::Error>
             cache.generate_terrain(&mut batch, &world)?;
             cache.solve(&mut world, DT)?;
             integrate(&mut world, body);
-            integrate_rotation(&mut world, body);
             cache.end_tick()?;
         }
         let travel = (position(&world, body) - start).dot(tangent);
@@ -1887,7 +1871,6 @@ fn warm_starting_beats_a_cold_rebuild() -> Result<(), Box<dyn std::error::Error>
             }
             cache.solve(&mut world, DT)?;
             integrate(&mut world, body);
-            integrate_rotation(&mut world, body);
             cache.end_tick()?;
         }
         Ok((

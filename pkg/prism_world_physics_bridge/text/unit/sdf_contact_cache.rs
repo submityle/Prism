@@ -20,11 +20,11 @@ use prism_physics_core::{
 use prism_world_physics_bridge::{
     SdfBodySleep, SdfBoxBatchError, SdfBoxBatchLimits, SdfBoxBody, SdfBoxContactBatch,
     SdfContactCache, SdfContactCacheError, SdfContactCacheLimits, SdfContactMaterial,
-    SdfContactSolveReport, SdfContactSolverConfig, SdfFixedBasis, SdfOrientedContactError,
-    SdfPhysicsBridgeBudget, SdfPhysicsSnapshot, SdfRollingConfig, SdfShapeError, SdfSleepConfig,
-    SdfSolveOrder, SdfSphereBatchLimits, SdfSphereBody, SdfSphereContactBatch,
-    WorldSdfPhysicsBridge, WorldSdfSnapshot, WorldSdfTransform, SDF_BOX_QUERIES_PER_BOX,
-    SDF_ORIENTATION_ONE,
+    SdfContactSolveReport, SdfContactSolverConfig, SdfFixedBasis, SdfOrientationConfig,
+    SdfOrientedContactError, SdfPhysicsBridgeBudget, SdfPhysicsSnapshot, SdfRollingConfig,
+    SdfShapeError, SdfSleepConfig, SdfSolveOrder, SdfSphereBatchLimits, SdfSphereBody,
+    SdfSphereContactBatch, WorldSdfPhysicsBridge, WorldSdfSnapshot, WorldSdfTransform,
+    SDF_BOX_QUERIES_PER_BOX, SDF_ORIENTATION_ONE,
 };
 use prism_world_residency::{BrickCoord, SparseSdfBrickGrid};
 
@@ -209,6 +209,23 @@ fn fingerprint(world: &PhysicsWorld, cache: &SdfContactCache, bodies: &[BodyHand
                     ]
                 })
                 .unwrap_or([0; 3]),
+        );
+        // Orientation belongs in the fingerprint now that the solve rotates: the
+        // rotational half of the pose is state the caller can observe, so two runs
+        // that agree on every position but disagree on a tilt are not the same run.
+        values.extend(
+            world
+                .bodies
+                .orientation(handle)
+                .map(|orientation| {
+                    [
+                        u64::from(orientation.x.to_bits()),
+                        u64::from(orientation.y.to_bits()),
+                        u64::from(orientation.z.to_bits()),
+                        u64::from(orientation.w.to_bits()),
+                    ]
+                })
+                .unwrap_or([0; 4]),
         );
     }
     values
@@ -1006,6 +1023,57 @@ fn sleep_trace_replays_field_for_field() {
     assert_eq!(fell_asleep, 8, "every body falls asleep exactly once");
 }
 
+/// A sleeping body must not turn, no matter how long the tick keeps running.
+///
+/// The orientation channel is the newest writer of a pose, so it is the one that
+/// could quietly outrun deactivation: a body with a stuck residue of angular
+/// velocity that integration is still applying would keep drifting while the
+/// solver skips its contacts. The freeze is checked on the raw quaternion bits,
+/// twice over two independent runs, so a drift of one ulp fails.
+#[test]
+fn a_sleeping_stack_keeps_its_orientation_bits() {
+    let run = || {
+        let mut rig = StackRig::new(8, stacking_solver(4), SdfSleepConfig::enabled());
+        let mut slept_after = None;
+        for _ in 0..400 {
+            rig.tick();
+            if rig.sleeping() == 8 {
+                slept_after = Some(rig.spheres.len());
+                break;
+            }
+        }
+        assert_eq!(slept_after, Some(8), "the column should fall asleep");
+        let frozen = pair_fingerprint(&rig.world, &rig.cache, &rig.spheres);
+        let orientations: Vec<[f32; 4]> = rig
+            .spheres
+            .iter()
+            .map(|&body| {
+                let quaternion = rig.world.bodies.orientation(body).expect("orientation");
+                [quaternion.x, quaternion.y, quaternion.z, quaternion.w]
+            })
+            .collect();
+        for _ in 0..240 {
+            rig.tick();
+        }
+        // Nothing moves: no impulse, no position, and above all no rotation.
+        assert_eq!(
+            frozen,
+            pair_fingerprint(&rig.world, &rig.cache, &rig.spheres)
+        );
+        for (index, &body) in rig.spheres.iter().enumerate() {
+            let quaternion = rig.world.bodies.orientation(body).expect("orientation");
+            assert_eq!(
+                orientations[index],
+                [quaternion.x, quaternion.y, quaternion.z, quaternion.w],
+                "sleeping body {index} kept turning"
+            );
+        }
+        pair_fingerprint(&rig.world, &rig.cache, &rig.spheres)
+    };
+    // Two runs of the same scene, including the frozen phase, are bit-identical.
+    assert_eq!(run(), run());
+}
+
 #[test]
 fn removing_support_wakes_the_stack_and_it_falls() {
     let mut rig = StackRig::new(8, stacking_solver(4), SdfSleepConfig::enabled());
@@ -1295,20 +1363,10 @@ fn integrate_pose(world: &mut PhysicsWorld, body: BodyHandle) {
     let velocity = world.bodies.linear_velocity(body).expect("velocity");
     let position = world.bodies.position(body).expect("position");
     assert!(world.bodies.set_position(body, position + velocity * DT));
-    let omega = world
-        .bodies
-        .angular_velocity(body)
-        .expect("angular velocity");
-    let orientation = world.bodies.orientation(body).expect("orientation");
-    let spin = Quat::from_xyzw(omega.x, omega.y, omega.z, 0.0) * orientation;
-    let next = Quat::from_xyzw(
-        orientation.x + 0.5 * spin.x * DT,
-        orientation.y + 0.5 * spin.y * DT,
-        orientation.z + 0.5 * spin.z * DT,
-        orientation.w + 0.5 * spin.w * DT,
-    )
-    .normalize();
-    assert!(world.bodies.set_orientation(body, next));
+    // The rotational half of the pose is no longer integrated here: it belongs
+    // to `SdfContactCache::solve`, which advances every movable body by
+    // `p += v dt` and `q = normalize(q + 0.5 (omega, 0) q) dt` in the same tick.
+    // Keeping a second copy in the harness would double every rotation.
 }
 
 /// One box on the SDF field plus its cache and query batch.
@@ -4797,4 +4855,88 @@ fn pair_channel_four_budgets_fail_closed() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A sphere released on the 4.57 degree ramp reaches the analytic acceleration.
+///
+/// The contact solver's tangent impulses act at the contact point, so they carry
+/// a torque: the sphere spins up until the contact point is at rest, and from
+/// then on the pair `(v, omega)` is locked by `v = omega r`. The acceleration of
+/// a body that rolls without slipping is `a = g sin(theta) / (1 + I / (m r^2))`,
+/// which for a solid sphere (`I = 2/5 m r^2`) is `5/7 g sin(theta)` and for a
+/// hollow one (`I = 2/3 m r^2`) is `3/5 g sin(theta)`. Both cases are run here,
+/// so a channel that ignored the inertia tensor would pass neither: it would
+/// report the same acceleration for both.
+#[test]
+fn a_rolling_sphere_follows_v_equals_omega_r_and_the_analytic_acceleration() {
+    // The ramp is `y = 0.08 x`, i.e. `sin(theta) = 0.08 / sqrt(1 + 0.08^2)`.
+    let slope = 0.08_f32;
+    let sin_theta = slope / (1.0 + slope * slope).sqrt();
+    let radius = RADIUS_M;
+    let mass = SPHERE_MASS_KG;
+
+    let measure = |inertia_factor: f32| {
+        let mut world = empty_world();
+        let ground = spawn_ground(&mut world);
+        let properties = MassProperties {
+            inv_mass: 1.0 / mass,
+            inv_inertia: Vec3::splat(1.0 / (inertia_factor * mass * radius * radius)),
+        };
+        let body = world.spawn(
+            BodyDesc::dynamic_at(Vec3::new(-0.10, 0.0923, 0.0))
+                .with_mass_properties(properties)
+                .with_material(PhysicsMaterial::DEFAULT),
+        );
+        let mut batch = sphere_batch(&[body], ground);
+        let mut cache = cache_with(64, 64, 3, 1.0);
+        let mut speeds = Vec::new();
+        let mut slip = 0.0_f32;
+        for tick in 0..60 {
+            add_gravity(&mut world, &[body]);
+            cache.begin_tick().expect("begin tick");
+            cache
+                .generate(&mut batch, &slope_snapshot(), &world)
+                .expect("generate");
+            cache.solve(&mut world, DT).expect("solve");
+            integrate_pose(&mut world, body);
+            cache.end_tick().expect("end tick");
+            let linear = world.bodies.linear_velocity(body).expect("velocity");
+            let angular = world.bodies.angular_velocity(body).expect("angular");
+            if tick >= 12 {
+                // Rolling without slipping, to within a millimetre per second.
+                slip = slip.max((linear.length() - angular.length() * radius).abs());
+            }
+            speeds.push(linear.length());
+        }
+        let acceleration = (speeds[48] - speeds[12]) / (36.0 * DT);
+        (acceleration, slip)
+    };
+
+    // Solid sphere: I = 2/5 m r^2, so a = 5/7 g sin(theta).
+    let (solid, solid_slip) = measure(0.4);
+    let solid_expected = 5.0 / 7.0 * 9.81 * sin_theta;
+    // Measured 0.5588 m/s^2 against 0.5588, slip 1.2e-3 m/s.
+    assert!(
+        (solid - solid_expected).abs() <= 0.02 * solid_expected,
+        "solid sphere accelerated at {solid} m/s^2, expected {solid_expected}"
+    );
+    assert!(
+        solid_slip <= 5.0e-3,
+        "solid sphere slipped at {solid_slip} m/s"
+    );
+
+    // Hollow sphere: I = 2/3 m r^2, so a = 3/5 g sin(theta).
+    let (hollow, hollow_slip) = measure(2.0 / 3.0);
+    let hollow_expected = 3.0 / 5.0 * 9.81 * sin_theta;
+    let hollow_expected_placeholder = hollow_expected;
+    assert!(
+        (hollow - hollow_expected).abs() <= 0.02 * hollow_expected,
+        "hollow sphere accelerated at {hollow} m/s^2, expected {hollow_expected}"
+    );
+    assert!(hollow_slip <= 5.0e-3);
+    // The heavier rotational inertia is measurably slower down the same ramp.
+    assert!(
+        hollow < solid - 0.05,
+        "inertia must slow the roll: {hollow} vs {solid}"
+    );
 }

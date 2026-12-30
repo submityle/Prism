@@ -26,6 +26,11 @@ pub use oriented_shape::{
 };
 mod capsule_shape;
 pub use capsule_shape::{SdfCapsuleError, SdfOrientedCapsule, SDF_CAPSULE_AXIS};
+mod orientation;
+pub use orientation::{
+    clamp_rotation, integrate_orientation, position_rotation, raw_rotation, rotated,
+    SdfOrientationConfig, SDF_ORIENTATION_MAX_POSITION_ANGLE_RAD,
+};
 mod box_contact;
 pub use box_contact::{
     SdfBoxBatchError, SdfBoxBatchLimits, SdfBoxBatchReport, SdfBoxBody, SdfBoxContactBatch,
