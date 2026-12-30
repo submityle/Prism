@@ -676,3 +676,28 @@ cell 表本身不可见：composite 仍按像素读自己 cell 的 `gi`，画面
 - `ZERO_OUTPUT`/`ZERO_HISTORY` 是 const 数组，容量涨到 MiB 级后必须改成运行时 `zero_fill(len)`。
 - `lighting.rs` 的容量检查从未乘 `MAX_TRACED_VIEWS`，而 `prepare_view_lanes` 不校验就直接建 lane buffer——容量变大后这是第一个漏网点。
 - `GI_TEMPORAL_SHADER_VERSION` 必须在 P2/P3 各抬一次，`reconcile_gi_history_epochs` 会自动把所有 lane 的 history 归零，避免新旧语义混用。
+
+## 23. 2026-12-30 检查点（十三）：为什么"超预算 tile 改走 tree 采样"不是下一步
+
+计划里有一条待办叫 `ml-integrate`：light tree 与 forward+ 合并，超预算的 tile 改走树采样。复核语义后**决定不做**，理由与 tree 真正的角色如下。
+
+### 23.1 超预算 tile 的正确行为不是"少选几盏"
+
+forward+ 的 tile 列表在超预算时整块退回全量（`LIGHT_CULL_TILE_FULL`），这不是偷懒，而是**唯一无偏的选择**：tile 里那 N 盏灯的贡献都超过了 `LIGHT_CULL_AREA_EPSILON`，少算任何一盏都会产生可见的、随相机移动而闪烁的能量损失。用树按重要性取 top-64 会变成一种偏置截断（bias），在画面上的表现是"灯多的地方暗一块、相机一动那块就跳"。所以这一条不做。
+
+tree 的 `power = max(r,g,b)` 上界在 tile 剔除里也没有优势：cull 已经用**精确**的包围盒 + 逆平方上界 + 逐灯 epsilon 判定，比树的上界更紧。树能带来的只有"跳过整棵子树"的遍历加速，而 cull 的瓶颈从来不是遍历，是每 tile 的 token 预算。
+
+### 23.2 tree 真正的角色
+
+它已经在做的事（`e0bed1a2b4`、docs §17）：**每个接收点**在"灯的数量超过该点能负担的采样数"时，用保守剪枝把灯表缩到上界可证的部分（`power / d²` 低于阈值的直接剪掉），并保证三条不变式：
+
+- 剪枝只砍"上界可证低于阈值"的灯，不砍"看起来不重要"的灯；
+- 任何 overflow（`candidate_overflow`/`visit_overflow`）都必须**回退全量循环**，因为树给的是遍历序前缀，不是样本集；
+- 不加 `1/p` 权重：这是集合缩减（做了会静默改变能量）。
+
+这条路径的代价是覆盖率而不是正确性，且已用"剪枝后与全量逐位相等"钉住（1024 盏灯剪掉 99.6%，radiance 位相等）。
+
+### 23.3 仍然值得做、但不在本轮的两条
+
+- **区域光的逐灯阴影可见度 AOV**：现在 `ShadowVisibility` 通道是照度加权的标量，看不出"哪盏区域光被挡了"；要做需要每灯一条通道，EXR 契约会变（多 part 或更宽的通道表）。
+- **胶囊的区域光阴影**：`AreaLightShape` 没有 tube radius，阴影 atlas 也没给 capsule 分槽；要做先得让形状携带管半径（是 ABI 变更），再做切片。
