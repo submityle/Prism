@@ -12,8 +12,8 @@
 // by argument.
 
 use super::{
-    gi_cell_bytes, gi_cell_surface_id, parse_gi_cell_records, GiCellGrid, GiCellSample,
-    GI_CELL_RECORD_BYTES, GI_CELL_WORKGROUP_X,
+    gi_cell_bytes, gi_cell_surface_id, parse_gi_cell_records, GiCellGrid, GiCellSample, GiViewKey,
+    GI_CELL_RECORD_BYTES, GI_CELL_WORKGROUP_X, GI_HISTORY_SLOT_BYTES,
     GiCellSurfaces, LightingGpuState, GI_CELL_NO_SURFACE_ID, GI_CANDIDATES_PER_SURFACE,
     GI_MAX_RAYS_PER_CELL, GI_OUTPUT_SLOT_BYTES, LIGHTING_PARAMS_BYTES, MAX_GI_CELLS,
 };
@@ -373,6 +373,75 @@ impl GpuFixture {
         self.read(pass.gi_output, slots as u64 * GI_OUTPUT_SLOT_BYTES)
     }
 
+    /// Dispatches this frame's temporal blend over the view's lane.
+    fn blend(&self, view: GiViewKey, surfaces: u32) {
+        let pass = self
+            .lighting
+            .temporal_pass_for_view(view, surfaces)
+            .expect("the view owns a temporal lane");
+        let mut encoder = rhi::CommandEncoder::new();
+        encoder.push_compute_pass(
+            Some("prism-test-gi-cell-temporal".into()),
+            vec![
+                rhi::ComputeCommand::SetPipeline(pass.pipeline),
+                rhi::ComputeCommand::SetBindGroup {
+                    index: 0,
+                    bind_group: pass.bind_group,
+                    dynamic_offsets: Vec::new(),
+                },
+                rhi::ComputeCommand::Dispatch {
+                    x: pass.workgroups(),
+                    y: 1,
+                    z: 1,
+                },
+            ],
+        );
+        self.runtime.queue().submit(&[encoder.finish()]);
+        assert!(self.runtime.wait_idle(), "the blend completes on the GPU");
+    }
+
+    /// The temporal history slot the view's lane published for `index`.
+    fn history_full(&self, view: GiViewKey, surfaces: u32, index: u64) -> [u32; 4] {
+        let pass = self
+            .lighting
+            .temporal_pass_for_view(view, surfaces)
+            .expect("the view owns a temporal lane");
+        let bytes = self.read(pass.history, (index + 1) * GI_HISTORY_SLOT_BYTES);
+        let slot = &bytes[index as usize * GI_HISTORY_SLOT_BYTES as usize..];
+        [
+            u32::from_le_bytes(slot[16..20].try_into().expect("id low word")),
+            u32::from_le_bytes(slot[20..24].try_into().expect("id high word")),
+            u32::from_le_bytes(slot[24..28].try_into().expect("sample word")),
+            u32::from_le_bytes(slot[28..32].try_into().expect("valid word")),
+        ]
+    }
+
+    /// The `candidate_range.zw` word of one published surface, polled.
+    fn read_surface_identity(&self, index: usize) -> [u32; 2] {
+        let size = (index as u64 + 1) * 80;
+        let mut ticket = self
+            .runtime
+            .queue()
+            .request_buffer_readback(
+                &[rhi::BufferReadbackRange {
+                    buffer: self.lighting.bundle.current().surfaces,
+                    offset: 0,
+                    size,
+                }],
+                size,
+            )
+            .expect("the surfaces buffer is readable");
+        for _ in 0..200 {
+            assert!(self.runtime.wait_idle(), "the readback completes");
+            if let Some(mut ranges) = ticket.try_complete().expect("readback ticket") {
+                let bytes = ranges.pop().expect("one range");
+                let slot = &bytes[index * 80..];
+                return bytemuck::pod_read_unaligned(&slot[64..72]);
+            }
+        }
+        panic!("the surfaces readback never completed");
+    }
+
     /// The admission word the frame actually published.
     fn gi_word(&self) -> [u32; 4] {
         let bytes = self.read(self.lighting.bundle.current().params, LIGHTING_PARAMS_BYTES);
@@ -618,4 +687,117 @@ fn the_cell_pass_is_recorded_only_for_a_cell_frame() {
             .is_none(),
         "switching the receiver set back to materials drops the cell pass"
     );
+}
+
+/// The temporal invariant the receipt asks for: a cell's history is matched by
+/// the identity of its world point, so three frames of one camera accumulate,
+/// and the frame after the point moves starts over.
+#[test]
+fn a_cell_keeps_its_history_until_its_world_point_moves() {
+    let Some(fixture) = gpu_fixture() else {
+        return;
+    };
+    let grid = GiCellGrid::for_extent(16, 16);
+    let view = GiViewKey::new(
+        prism_ecs::prelude::Entity::from_bits((1u64 << 32) | 5).expect("entity"),
+        11,
+    );
+    let radiance = [1.0f32, 2.0, 4.0, 1.0];
+
+    let mut cells_id = 0u64;
+    let mut published = Vec::new();
+    for (frame, position) in [1u64, 2, 3].into_iter().zip([[0.0f32; 3]; 3]) {
+        let cells = cell_table(grid, position);
+        cells_id = cells.surface_ids[0];
+        let inputs = ExtractedLightingInputs {
+            surfaces: vec![surface(position, [0.5, 0.5, 0.5])],
+            surface_material_indices: vec![0],
+            trace_scene: Some(scene(cells.surface_ids.clone(), GI_MAX_RAYS_PER_CELL)),
+            ..Default::default()
+        };
+        fixture
+            .lighting
+            .prepare_with_gi_cells(&plan(), &inputs, Some(&cells), frame, &fixture.runtime)
+            .expect("the cell frame prepares");
+        // Production order: the lanes are reconciled against the bundle the
+        // frame just published, so a bundle swap cannot leave a lane bound to
+        // the previous one.
+        fixture.lighting.prepare_view_lanes(&[view], &fixture.runtime);
+        let output = fixture
+            .lighting
+            .pass_for_view(&plan(), view)
+            .expect("the view owns an output lane")
+            .gi_output;
+        fixture
+            .runtime
+            .queue()
+            .write_buffer(output, 0, bytes_of(&radiance));
+        fixture.blend(view, grid.cell_count);
+        published.push(fixture.history_full(view, grid.cell_count, 0));
+    }
+    let identity = [cells_id as u32, (cells_id >> 32) as u32];
+    assert_eq!(
+        published,
+        [
+            [identity[0], identity[1], 1, 1],
+            [identity[0], identity[1], 2, 1],
+            [identity[0], identity[1], 3, 1],
+        ],
+        "the same world point accumulates instead of restarting"
+    );
+
+    // One metre to the side is a different point, hence a different identity:
+    // the slot is reused, the history is not.
+    let moved = cell_table(grid, [1.0, 0.0, 0.0]);
+    let inputs = ExtractedLightingInputs {
+        surfaces: vec![surface([1.0, 0.0, 0.0], [0.5, 0.5, 0.5])],
+        surface_material_indices: vec![0],
+        trace_scene: Some(scene(moved.surface_ids.clone(), GI_MAX_RAYS_PER_CELL)),
+        ..Default::default()
+    };
+    fixture
+        .lighting
+        .prepare_with_gi_cells(&plan(), &inputs, Some(&moved), 4, &fixture.runtime)
+        .expect("the moved cell frame prepares");
+    fixture.lighting.prepare_view_lanes(&[view], &fixture.runtime);
+    let output = fixture
+        .lighting
+        .pass_for_view(&plan(), view)
+        .expect("the view owns an output lane")
+        .gi_output;
+    fixture
+        .runtime
+        .queue()
+        .write_buffer(output, 0, bytes_of(&radiance));
+    assert_eq!(
+        fixture.gi_word(),
+        [grid.cells_x, grid.cells_y, grid.cell_count, grid.cell_size],
+        "the moved frame still publishes the whole grid"
+    );
+    fixture.blend(view, grid.cell_count);
+    assert_eq!(
+        fixture.history_full(view, grid.cell_count, 0),
+        [
+            moved.surface_ids[0] as u32,
+            (moved.surface_ids[0] >> 32) as u32,
+            1,
+            1,
+        ],
+        "a moved world point restarts the history in the reused slot"
+    );
+}
+
+/// A dense cell table whose first cell is a receiver at `position`; every other
+/// cell is background.
+fn cell_table(grid: GiCellGrid, position: [f32; 3]) -> GiCellSurfaces {
+    let samples: Vec<_> = (0..grid.cell_count)
+        .map(|cell| {
+            if cell == 0 {
+                sample(cell, position, [0.8, 0.2, 0.2], true)
+            } else {
+                sample(cell, [0.0; 3], [0.0; 3], false)
+            }
+        })
+        .collect();
+    GiCellSurfaces::from_samples(&samples, grid).expect("the table matches the grid")
 }

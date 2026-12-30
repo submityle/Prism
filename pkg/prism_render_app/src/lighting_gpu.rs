@@ -973,8 +973,15 @@ struct BlendParams {
 @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
 // The published surface table already carries the stable identity in the
 // `candidate_range.zw` words, so the blend reads it instead of a second upload
-// that could disagree with what the trace used.
-@group(0) @binding(2) var<storage, read> surfaces: array<vec4<u32>>;
+// that could disagree with what the trace used. One record is five words
+// (`position, normal, albedo, ambient, candidate_range`), so the array element
+// is the record and not the word: addressing it as `array<vec4<u32>>` would
+// stride sixteen bytes and read the identity out of `position.z`.
+struct SurfaceWords {
+    words: array<vec4<u32>, 5>,
+};
+
+@group(0) @binding(2) var<storage, read> surfaces: array<SurfaceWords>;
 @group(0) @binding(3) var<uniform> params: BlendParams;
 
 @compute @workgroup_size(64)
@@ -984,7 +991,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let n_cap = max(params.counts.y, 1u);
-    let identity = surfaces[index].zw;
+    let identity = surfaces[index].words[4].zw;
     let current = output[index];
     var slot = history[index];
     let reusable = params.counts.z == 0u
