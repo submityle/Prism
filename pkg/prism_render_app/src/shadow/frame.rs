@@ -493,6 +493,7 @@ mod tests {
                 center: Vec3::new(0.0, 3.0, 0.0),
                 emission_normal: Vec3::NEG_Y,
                 emitter_radius: 0.5,
+                penumbra_radius: 0.5,
                 importance: 1.0,
                 cast_shadows: true,
             }],

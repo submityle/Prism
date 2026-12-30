@@ -43,7 +43,9 @@ struct MirrorSlot {
     /// Distance from the emitter to the far plane; the near plane is
     /// `depth_span / SHADOW_AREA_DEPTH_RATIO`.
     depth_span: f32,
-    /// Radius of the emitter, which widens the penumbra.
+    /// Penumbra radius, which widens the kernel. Not the fitted emitter radius
+    /// for a capsule, where the fit exists to reach the end discs and only the
+    /// tube decides the edge's softness.
     emitter_radius: f32,
 }
 

@@ -1249,7 +1249,6 @@ fn physical_gpu_disk_area_light_shadows_its_receiver() {
 /// below reproduces the gap (it fails with `area_slots=0 area_refused=0
 /// fallback=disabled`).
 #[test]
-#[ignore = "blocked on lighting_gpu::shadow_area_light_from accepting capsule (shape_kind 2); see task-37"]
 fn physical_gpu_capsule_area_light_shadows_its_receiver() {
     let Some(mut app) = hardware_app() else {
         return;
@@ -1319,13 +1318,21 @@ fn physical_gpu_capsule_area_light_shadows_its_receiver() {
         (crossing - 2.4).abs() < 0.35,
         "the tube ramp must be centred on the silhouette at 2.4 m, crossed at {crossing}"
     );
-    // The tube's own cross-section is 0.5 m, so the geometric ramp is ~1.0 m and
-    // the fitted radius (1.5 m) is not what sets the width. A width matching the
-    // radius instead would mean the kernel used the bounding sphere rather than
-    // the outline.
+    // The kernel width comes from `ShadowAreaSlot::emitter_radius`, which the
+    // planner fills from `ShadowAreaLight::penumbra_radius` -- the tube's 0.5 m
+    // cross-section for a capsule, *not* the fitted 1.5 m sphere. The geometric
+    // ramp of the cross-section is 1.0 m (2 * 0.5), of which the 5%-to-95% core
+    // measured here is ~0.6 m, the same convention under which the rect
+    // baseline measures its own 2.0 m.
+    //
+    // Reverse anchor, measured by temporarily filling the slot with
+    // `emitter_radius` instead: the ramp then starts at 1.4 m and ends at
+    // 3.5 m -- a 2.1 m core, as wide as the rect baseline, with the umbra
+    // already leaking 0.0625 at x = 1.4. That is what these bounds reject, so
+    // a green run proves the kernel followed the tube and not the fit.
     assert!(
-        bandwidth < 2.0,
-        "the tube penumbra must follow its cross-section, got {bandwidth} m"
+        bandwidth > 0.5 && bandwidth < 1.6,
+        "the tube penumbra must follow its 0.5 m cross-section (~0.6 m core), got {bandwidth} m"
     );
     assert!(
         shadowed_center < 0.5 * unshadowed_center,

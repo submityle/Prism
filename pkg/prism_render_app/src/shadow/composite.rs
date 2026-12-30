@@ -266,7 +266,10 @@ pub struct ShadowAreaSlot {
     /// Light-space depth spanned by the map, in world units. The near plane is
     /// the emitter plane, so depth `d` is the world distance `d * depth_span`.
     pub depth_span: f32,
-    /// Emitter radius, which sets how wide the penumbra may grow.
+    /// Penumbra radius, which sets how wide the kernel may grow.
+    ///
+    /// Not necessarily the fitted emitter radius: a capsule stores its tube
+    /// radius here while its fitted radius only sized the map (`depth_span`).
     pub emitter_radius: f32,
 }
 
@@ -443,13 +446,20 @@ pub struct ShadowDirectional {
 /// The planner only needs the emitter's plane and size: the map is a
 /// perspective view from [`Self::center`] down [`Self::emission_normal`], so a
 /// rect, a disc and a capsule all reduce to the same three numbers. The shape
-/// enters twice, both times through [`Self::emitter_radius`]:
+/// enters twice, through **two different radii**:
 ///
-/// - the map's reach (`AREA_SHADOW_REACH_SCALE × radius`) and therefore its
-///   texel size, which is what keeps the whole emitter footprint inside the
-///   map's `±radius / depth` cone for any receiver at or past `radius`;
-/// - the PCSS blocker-search disc and penumbra width, which are sized by the
-///   emitter's angular footprint at the receiver.
+/// - [`Self::emitter_radius`] sizes the map: the reach
+///   (`AREA_SHADOW_REACH_SCALE × radius`), the texel size and the depth span,
+///   which is what keeps the whole emitter outline inside the map's
+///   `±radius / depth` cone for any receiver at or past `radius`;
+/// - [`Self::penumbra_radius`] sizes the PCSS blocker-search disc and the
+///   penumbra width, i.e. how soft the edge is at the receiver.
+///
+/// For a rectangle and a disc the two are the same number: their silhouette is
+/// isotropic, so the widest part of the outline is also the part that softens
+/// the edge. A capsule is the case where they differ, because its *outline* is
+/// `|b - a| + 2·tube` long while the silhouette the penumbra sees across the
+/// axis is only `2·tube` wide.
 ///
 /// Build one with [`Self::rect`], [`Self::disk`] or [`Self::capsule`] rather
 /// than by hand: those constructors are where each outline is reduced to
@@ -473,8 +483,22 @@ pub struct ShadowAreaLight {
     /// it perpendicular to the axis, so a caller may pass any non-parallel
     /// direction.
     pub emission_normal: Vec3,
-    /// Radius used both to size the map's reach and to grow the penumbra.
+    /// Radius that sizes the map's reach, texel size and depth span.
+    ///
+    /// It is the radius of the sphere containing the emitter's whole outline,
+    /// so a receiver anywhere inside the reach projects onto the map. It does
+    /// **not** decide how soft the penumbra is; that is
+    /// [`Self::penumbra_radius`].
     pub emitter_radius: f32,
+    /// Radius the PCSS kernel integrates over, i.e. the penumbra's size.
+    ///
+    /// A rectangle and a disc are isotropic, so this equals
+    /// [`Self::emitter_radius`] for them. A capsule's silhouette across its
+    /// axis is only `2·tube_radius` wide, and a kernel sized by the fitted
+    /// radius would soften its edge as if the emitter were as wide as the tube
+    /// is long — so [`Self::capsule`] passes the tube radius here while
+    /// [`Self::emitter_radius`] keeps the fitted reach.
+    pub penumbra_radius: f32,
     /// Higher wins when more lights ask for a layer than the atlas has room for.
     pub importance: f32,
     /// Whether this light asked for a shadow map.
@@ -503,7 +527,15 @@ impl ShadowAreaLight {
             return None;
         }
         let radius = half_x.hypot(half_y);
-        Self::new(center, emission_normal, radius, importance, cast_shadows)
+        // Isotropic outline: the kernel radius is the fitted radius.
+        Self::new(
+            center,
+            emission_normal,
+            radius,
+            radius,
+            importance,
+            cast_shadows,
+        )
     }
 
     /// An elliptical disc emitter with `radii` (two semi-axes).
@@ -528,10 +560,13 @@ impl ShadowAreaLight {
         {
             return None;
         }
+        let radius = radius_x.max(radius_y);
+        // Isotropic outline: the kernel radius is the fitted radius.
         Self::new(
             center,
             emission_normal,
-            radius_x.max(radius_y),
+            radius,
+            radius,
             importance,
             cast_shadows,
         )
@@ -606,6 +641,11 @@ impl ShadowAreaLight {
             center,
             normal,
             radius,
+            // The penumbra is set by the tube, not by the fitted sphere: across
+            // the axis the emitter is only `2 * tube_radius` wide, so a kernel
+            // as large as `radius` would soften it like a tube as wide as it is
+            // long. The floor keeps a hair-thin tube from dividing by zero.
+            tube_radius.max(MIN_AREA_EMITTER_RADIUS),
             importance,
             cast_shadows,
         )
@@ -616,14 +656,17 @@ impl ShadowAreaLight {
         center: Vec3,
         emission_normal: Vec3,
         emitter_radius: f32,
+        penumbra_radius: f32,
         importance: f32,
         cast_shadows: bool,
     ) -> Option<Self> {
         if !center.is_finite()
             || !emission_normal.is_finite()
             || !emitter_radius.is_finite()
+            || !penumbra_radius.is_finite()
             || !importance.is_finite()
             || emitter_radius <= 0.0
+            || penumbra_radius <= 0.0
         {
             return None;
         }
@@ -631,6 +674,7 @@ impl ShadowAreaLight {
             center,
             emission_normal,
             emitter_radius,
+            penumbra_radius,
             importance,
             cast_shadows,
         })
@@ -1025,7 +1069,10 @@ impl ShadowFramePolicy {
                 depth_bias: fit.depth_bias,
                 normal_bias: fit.normal_bias,
                 depth_span: fit.depth_span,
-                emitter_radius: fit.emitter_radius,
+                // The shader's blocker search and penumbra width read this
+                // word, so a capsule's edge follows its tube while the map's
+                // reach above still follows the fitted sphere.
+                emitter_radius: areas[index].penumbra_radius,
             };
             matrices[layer as usize * 16..layer as usize * 16 + 16]
                 .copy_from_slice(&fit.view_proj.to_cols_array());
@@ -1263,7 +1310,10 @@ struct ShadowCascadeSlot {
 // One area light's dedicated layer. The map is a perspective fit from the
 // emitter's centre, so a stored depth is *not* linear in distance:
 // `shadow_area_distance` undoes the projection before two depths are compared.
-// `emitter_radius` is what turns a blocker gap into a penumbra width.
+// `emitter_radius` is the *penumbra* radius: it turns a blocker gap into a
+// penumbra width and sizes the blocker search. For a rectangle or a disc it is
+// the fitted emitter radius; for a capsule it is the tube radius, because the
+// fit is only there to reach the end discs.
 struct ShadowAreaSlot {
     light_index: u32,
     layer: u32,
@@ -1784,6 +1834,7 @@ mod tests {
             center: Vec3::new(0.0, 3.0, 0.0),
             emission_normal: Vec3::NEG_Y,
             emitter_radius: radius,
+            penumbra_radius: radius,
             importance,
             cast_shadows: true,
         }
@@ -2107,6 +2158,10 @@ mod tests {
         let disc = ShadowAreaLight::disk(Vec3::ZERO, Vec3::NEG_Y, [0.5, 2.0], 1.0, true)
             .expect("an elliptical emitter is well formed");
         assert_eq!(disc.emitter_radius, 2.0);
+        // Both isotropic outlines soften their edge by the same radius they are
+        // fitted with, so the kernel radius is not a second decision for them.
+        assert_eq!(rect.penumbra_radius, rect.emitter_radius);
+        assert_eq!(disc.penumbra_radius, disc.emitter_radius);
         // A capsule is reduced to the sphere around its midpoint that reaches a
         // rim point of either end disc: half the segment plus the tube.
         let capsule = ShadowAreaLight::capsule(
@@ -2120,6 +2175,13 @@ mod tests {
         .expect("a capsule emitter is well formed");
         assert_eq!(capsule.center, Vec3::new(0.0, 3.0, 0.0));
         assert_eq!(capsule.emitter_radius, 2.5);
+        // ... but its kernel is only as wide as the tube: the fit radius exists
+        // to reach the end discs, and softening by it would make a 2 m tube as
+        // soft as a 2 m ball.
+        assert_eq!(
+            capsule.penumbra_radius, 0.5,
+            "the capsule kernel follows its tube, not the fitted sphere"
+        );
         assert_eq!(
             capsule.emission_normal, Vec3::NEG_Y,
             "a perpendicular normal is already the map's forward"
@@ -2199,6 +2261,23 @@ mod tests {
         assert!(
             ShadowAreaLight::capsule(Vec3::ZERO, Vec3::Z, -0.5, Vec3::NEG_Y, 1.0, true).is_none()
         );
+        // A non-finite tube or endpoint must fail here rather than reach the
+        // fit as a NaN matrix.
+        assert!(
+            ShadowAreaLight::capsule(Vec3::ZERO, Vec3::Z, f32::NAN, Vec3::NEG_Y, 1.0, true)
+                .is_none()
+        );
+        assert!(
+            ShadowAreaLight::capsule(
+                Vec3::ZERO,
+                Vec3::new(f32::INFINITY, 0.0, 1.0),
+                0.5,
+                Vec3::NEG_Y,
+                1.0,
+                true
+            )
+            .is_none()
+        );
         // A normal down the capsule's own axis sees neither side of the tube.
         assert!(
             ShadowAreaLight::capsule(
@@ -2271,7 +2350,13 @@ mod tests {
                 SHADOW_CASCADE_SLOTS as u32 + slot_index as u32,
                 "one emitter owns one layer, in ranking order"
             );
-            assert_eq!(slot.emitter_radius, lights[light_index].emitter_radius);
+            // The slot publishes the *penumbra* radius, which only differs from
+            // the fitted radius for the capsule among these three.
+            assert_eq!(
+                slot.emitter_radius,
+                lights[light_index].penumbra_radius,
+                "the slot must size the kernel by the penumbra radius"
+            );
             assert!(plan.layer_occupied(slot.layer));
         }
         // The extent covers the reserved cascade block, but only the fitted
