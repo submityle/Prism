@@ -403,6 +403,183 @@ pub(crate) fn gi_cell_center_texel(
     Some((center_x.min(width - 1), center_y.min(height - 1)))
 }
 
+/// Largest world-space depth difference, in metres, that still lets a
+/// neighbouring cell contribute to a pixel's GI.
+///
+/// Mirrors `GI_BILATERAL_DEPTH_METRES` in [`LIGHTING_COMPOSITE_WGSL`]. The gate
+/// is a hard one: a neighbour on the far side of a silhouette carries no
+/// transport for this pixel, so its weight is exactly zero and no amount of
+/// bilinear fraction can leak light across the edge.
+pub(crate) const GI_BILATERAL_DEPTH_METRES: f32 = 0.05;
+
+/// Smallest normal agreement, as a cosine, that still lets a neighbour
+/// contribute. `cos(30°)`: two surfaces more than 30° apart are treated as
+/// different surfaces, not as one bent one.
+///
+/// Mirrors `GI_BILATERAL_NORMAL_COS` in [`LIGHTING_COMPOSITE_WGSL`].
+pub(crate) const GI_BILATERAL_NORMAL_COS: f32 = 0.866_025_4;
+
+/// One neighbour cell as the bilateral gate sees it: the surface sample at the
+/// cell's centre texel, which is the point that cell's radiance was traced
+/// from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GiBilateralTap {
+    /// World-space position of the cell's centre texel.
+    pub position: [f32; 3],
+    /// World-space normal of the cell's centre texel.
+    pub normal: [f32; 3],
+    /// Whether the centre texel carried a surface at all.
+    ///
+    /// An uncovered centre has no geometry to gate against, so it contributes
+    /// nothing: the cell's radiance was traced from a background point and is
+    /// not this pixel's transport. Dropping it is what stops a thin foreground
+    /// object from losing its GI to a background cell centre.
+    pub covered: bool,
+}
+
+/// The four cells a pixel's GI upsample reads, in
+/// `[(i0,j0), (i1,j0), (i0,j1), (i1,j1)]` order.
+///
+/// CPU mirror of the index arithmetic in `composite_gi_bilateral`: bilinear in
+/// cell space, with the *unclamped* floor used for the fraction so the
+/// interpolant still reaches each cell's centre exactly, and the two indices
+/// clamped to the grid so the border cells replicate instead of falling off.
+pub(crate) fn gi_bilateral_taps(pixel: [u32; 2], grid: GiCellGrid) -> [u32; 4] {
+    if grid.cells_x == 0 || grid.cells_y == 0 || grid.cell_size == 0 {
+        return [0; 4];
+    }
+    let cell_size = grid.cell_size as f32;
+    let last = [grid.cells_x - 1, grid.cells_y - 1];
+    let mut index = [[0u32; 2]; 2];
+    for axis in 0..2 {
+        let local = (pixel[axis] as f32 + 0.5) / cell_size - 0.5;
+        // The fraction keeps the *unclamped* floor, so the interpolant still
+        // reaches each cell's centre; only the two indices are clamped, which
+        // makes the border cells replicate.
+        let base = local.floor();
+        let last = i64::from(last[axis]);
+        let base = base as i64;
+        index[axis][0] = u32::try_from(base.clamp(0, last)).unwrap_or(0);
+        index[axis][1] = u32::try_from((base + 1).clamp(0, last)).unwrap_or(0);
+    }
+    let [i0, i1] = index[0];
+    let [j0, j1] = index[1];
+    let cells_x = grid.cells_x;
+    [
+        j0 * cells_x + i0,
+        j0 * cells_x + i1,
+        j1 * cells_x + i0,
+        j1 * cells_x + i1,
+    ]
+}
+
+/// The four unnormalised bilateral weights for one pixel, in the tap order
+/// [`gi_bilateral_taps`] returns.
+///
+/// CPU mirror of `composite_gi_bilateral`: `w = bilinear_weight * gate`, where
+/// the gate is `0` unless the neighbour is covered, on the same side of the
+/// `GI_BILATERAL_DEPTH_METRES` depth step, and within `GI_BILATERAL_NORMAL_COS`.
+/// Every gate test is a *positive* comparison, so a NaN in the GBuffer closes
+/// the gate instead of slipping through it: `NaN <= limit` and `NaN >= limit`
+/// are both false.
+pub(crate) fn gi_bilateral_weights(
+    pixel: [u32; 2],
+    grid: GiCellGrid,
+    pixel_position: [f32; 3],
+    pixel_normal: [f32; 3],
+    taps: [GiBilateralTap; 4],
+) -> [f32; 4] {
+    if grid.cells_x == 0 || grid.cells_y == 0 || grid.cell_size == 0 {
+        return [0.0; 4];
+    }
+    let mut weights = [0.0f32; 4];
+    let pixel_orientation_is_finite = pixel_position.iter().all(|value| value.is_finite())
+        && pixel_normal.iter().all(|value| value.is_finite());
+    let Some(pixel_normal) = normalize3(pixel_normal) else {
+        return weights;
+    };
+    if !pixel_orientation_is_finite {
+        return weights;
+    }
+    let cell_size = grid.cell_size as f32;
+    let mut fraction = [0.0f32; 2];
+    for axis in 0..2 {
+        let local = (pixel[axis] as f32 + 0.5) / cell_size - 0.5;
+        fraction[axis] = local - local.floor();
+    }
+    let [fx, fy] = fraction;
+    let bilinear = [
+        (1.0 - fx) * (1.0 - fy),
+        fx * (1.0 - fy),
+        (1.0 - fx) * fy,
+        fx * fy,
+    ];
+    for ((weight, tap), bilinear) in weights.iter_mut().zip(taps.iter()).zip(bilinear.iter()) {
+        if !tap.covered {
+            continue;
+        }
+        // A tap with no finite position cannot be placed on either side of the
+        // depth step, so it is not a neighbour.
+        if !tap.position.iter().all(|value| value.is_finite()) {
+            continue;
+        }
+        if !((tap.position[2] - pixel_position[2]).abs() <= GI_BILATERAL_DEPTH_METRES) {
+            continue;
+        }
+        let Some(neighbour) = normalize3(tap.normal) else {
+            continue;
+        };
+        let cosine = pixel_normal[0] * neighbour[0]
+            + pixel_normal[1] * neighbour[1]
+            + pixel_normal[2] * neighbour[2];
+        if !(cosine >= GI_BILATERAL_NORMAL_COS) {
+            continue;
+        }
+        *weight = *bilinear;
+    }
+    weights
+}
+
+/// Normalizes a three-component direction, or `None` when it is degenerate or
+/// not finite. A missing normal closes the gate instead of guessing an axis.
+fn normalize3(value: [f32; 3]) -> Option<[f32; 3]> {
+    let length_squared = value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
+    if !length_squared.is_finite() || length_squared <= 1.0e-24 {
+        return None;
+    }
+    let inverse = 1.0 / length_squared.sqrt();
+    Some([value[0] * inverse, value[1] * inverse, value[2] * inverse])
+}
+
+/// Normalizes the four weights and blends the four radiances.
+///
+/// `None` means "no neighbour survived the gate", and the caller must fall back
+/// to the cell read it would have made before the upsample existed. That
+/// fallback is what keeps a pixel with no valid neighbour exactly as bright as
+/// it was, instead of darkening it toward zero.
+pub(crate) fn gi_bilateral_resolve(
+    weights: [f32; 4],
+    radiances: [[f32; 3]; 4],
+) -> Option<[f32; 3]> {
+    let sum = weights.iter().sum::<f32>();
+    if !(sum > 0.0) || !sum.is_finite() {
+        return None;
+    }
+    let mut resolved = [0.0f32; 3];
+    for axis in 0..3 {
+        let mut accumulated = 0.0f32;
+        for (weight, radiance) in weights.iter().zip(radiances.iter()) {
+            accumulated += weight * radiance[axis];
+        }
+        resolved[axis] = accumulated / sum;
+    }
+    if resolved.iter().all(|value| value.is_finite()) {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
 /// One cell's surface, as the build pass recorded it.
 ///
 /// The fields are exactly the surface attributes a [`LightingSurfaceInput`]
@@ -1949,6 +2126,7 @@ fn composite_evaluate_program(
     }
     if (program_kind == 3u) {
         return composite_evaluate_native_registered(
+            pixel,
             surface,
             frame,
             world_position,
@@ -2090,8 +2268,17 @@ fn composite_evaluate_program(
         // without re-running the base BRDF or double-scaling the estimate.
         let occlusion = clamp(surface.ambient_occlusion, 0.0, 1.0);
         let diffuse_weight = 1.0 - clamp(surface.metallic, 0.0, 1.0);
-        indirect_diffuse = gi[identity.lighting_surface_index].xyz
-            * (occlusion * diffuse_weight);
+        // The receiver is the pixel, not the slot: with a cell grid admitted the
+        // slot is a whole `cell_size` square, so the read is bilinearly
+        // reconstructed from the four nearest cell centres and gated on
+        // geometry. Off the cell route (`params.gi.z == 0`) this is the exact
+        // `gi[slot].xyz` read it replaced.
+        indirect_diffuse = composite_gi_bilateral(
+            pixel,
+            world_position,
+            frame.normal,
+            identity.lighting_surface_index,
+        ) * (occlusion * diffuse_weight);
     }
     // Split-sum environment reflection, added exactly once and never scaled by
     // AO or the diffuse metal weight: those only shape the diffuse lanes. The
@@ -2899,7 +3086,7 @@ fn build_composite_shader_source_with_aov(
     let light_cull_constants = light_cull_common_wgsl();
     let source = match response_link {
         Some(response_link) if !response_link.trim().is_empty() => format!(
-            "{aov_constants}{light_cull_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{response_link}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
+            "{aov_constants}{light_cull_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{response_link}\n{}\n{}\n{}\n{GI_BILATERAL_WGSL}\n{LIGHTING_COMPOSITE_WGSL}",
             NATIVE_REGISTERED_HELPERS_WGSL,
             NATIVE_REGISTERED_ADAPTER_WGSL,
             NATIVE_OPTICAL_ADAPTER_WGSL,
@@ -2908,7 +3095,7 @@ fn build_composite_shader_source_with_aov(
             let optical_link =
                 prism_render_material::response_source::linked_optical_response_wgsl(&[]);
             format!(
-            "{aov_constants}{light_cull_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{}\n{}\n{}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
+            "{aov_constants}{light_cull_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{}\n{}\n{}\n{}\n{}\n{}\n{GI_BILATERAL_WGSL}\n{LIGHTING_COMPOSITE_WGSL}",
             prism_render_material::response_source::RESPONSE_FUNCTION_ABI,
             NATIVE_REGISTERED_HELPERS_WGSL,
             NATIVE_REGISTERED_ADAPTER_WGSL,
@@ -2978,6 +3165,130 @@ fn prism_native_registered_evaluate(
 fn native_registered_shader_source(response_link: &str, bindless: bool, aov: bool) -> String {
     build_composite_shader_source_with_aov(Some(response_link), bindless, aov)
 }
+
+/// The composite's GI screen-cell bilateral upsample (P3).
+///
+/// One GI record is one trace from a cell's centre texel, temporally blended;
+/// reading it per pixel paints each cell as a constant, which is a hard grid of
+/// `cell_size` squares on every sloped surface. The reconstruction below is the
+/// standard one for a low-frequency signal sampled on a coarse grid: bilinear
+/// across the four nearest cell centres, with each neighbour gated on geometry
+/// so a cell on the far side of a depth step or around a corner contributes
+/// exactly nothing.
+///
+/// `params.gi.z == 0` (the per-material route) returns the plain slot read
+/// untouched, so a frame that admits no cell keeps writing the bytes it wrote
+/// before this existed.
+///
+/// This block is concatenated before [`LIGHTING_COMPOSITE_WGSL`], i.e. before
+/// its callers, and after [`DIRECT_LIGHTING_COMMON_WGSL`], whose `finite` and
+/// `normalize_or` it uses.
+const GI_BILATERAL_WGSL: &str = r#"
+/// Largest world-space depth difference, in metres, that still lets a
+/// neighbouring cell contribute. Mirrors `GI_BILATERAL_DEPTH_METRES` on the CPU.
+const GI_BILATERAL_DEPTH_METRES: f32 = 0.05;
+
+/// Smallest normal agreement, as a cosine (`cos(30deg)`), that still lets a
+/// neighbouring cell contribute. Mirrors `GI_BILATERAL_NORMAL_COS` on the CPU.
+const GI_BILATERAL_NORMAL_COS: f32 = 0.8660254037844386;
+
+/// Centre texel of `cell`: the texel whose surface the cell's transport was
+/// traced from. Mirror of `gi_cell_center_pixel` in the cell build pass and of
+/// `gi_cell_center_texel` on the CPU.
+fn composite_gi_cell_center(cell: u32, extent: vec2<u32>) -> vec2<i32> {
+    let cells_x = max(params.gi.x, 1u);
+    let cell_size = max(params.gi.w, 1u);
+    let origin = vec2<u32>(cell % cells_x, cell / cells_x) * cell_size;
+    let center = origin + vec2<u32>(cell_size / 2u);
+    return vec2<i32>(min(center, extent - vec2<u32>(1u)));
+}
+
+/// GI radiance for one covered pixel.
+///
+/// Bilinear over the four nearest cell centres, each neighbour gated on its
+/// centre texel's geometry, falling back to the legacy slot read when no
+/// neighbour survives. `fallback_slot` is exactly the slot the pre-P3 code read,
+/// so a pixel with no valid neighbour keeps its old radiance instead of
+/// darkening toward zero.
+fn composite_gi_bilateral(
+    pixel: vec2<u32>,
+    pixel_position: vec3<f32>,
+    pixel_normal: vec3<f32>,
+    fallback_slot: u32,
+) -> vec3<f32> {
+    let fallback = gi[fallback_slot].xyz;
+    if (params.gi.z == 0u) {
+        return fallback;
+    }
+    if (!finite(pixel_position.x) || !finite(pixel_position.y) || !finite(pixel_position.z) ||
+        !finite(pixel_normal.x) || !finite(pixel_normal.y) || !finite(pixel_normal.z)) {
+        return fallback;
+    }
+    let extent = textureDimensions(normal_gbuffer);
+    let cells = vec2<u32>(max(params.gi.x, 1u), max(params.gi.y, 1u));
+    let cell_size = max(params.gi.w, 1u);
+    // Cell-space position of the pixel centre. The fraction comes from the
+    // *unclamped* floor so the interpolant still reaches each cell centre
+    // exactly; the indices are clamped so the border cells replicate instead of
+    // addressing cells that do not exist.
+    let local = (vec2<f32>(pixel) + vec2<f32>(0.5)) / f32(cell_size) - vec2<f32>(0.5);
+    let base = floor(local);
+    let fraction = local - base;
+    let last = vec2<i32>(cells) - vec2<i32>(1);
+    let index0 = clamp(vec2<i32>(base), vec2<i32>(0), last);
+    let index1 = clamp(vec2<i32>(base) + vec2<i32>(1), vec2<i32>(0), last);
+    let weights = vec4<f32>(
+        (1.0 - fraction.x) * (1.0 - fraction.y),
+        fraction.x * (1.0 - fraction.y),
+        (1.0 - fraction.x) * fraction.y,
+        fraction.x * fraction.y,
+    );
+    let unit_normal = normalize_or(pixel_normal, vec3<f32>(0.0, 1.0, 0.0));
+    var accumulated = vec3<f32>(0.0);
+    var total = 0.0;
+    for (var tap = 0u; tap < 4u; tap += 1u) {
+        let weight = weights[tap];
+        if (!(weight > 0.0)) {
+            continue;
+        }
+        let cell_x = select(index0.x, index1.x, (tap & 1u) != 0u);
+        let cell_y = select(index0.y, index1.y, (tap & 2u) != 0u);
+        let cell = u32(cell_y) * cells.x + u32(cell_x);
+        // Defensive bounds: with the shipped publication `params.gi.z` equals
+        // the grid's cell count, so this only refuses a slot the frame never
+        // published.
+        if (cell >= params.gi.z || cell >= arrayLength(&gi)) {
+            continue;
+        }
+        let centre = composite_gi_cell_center(cell, extent);
+        let centre_sample = textureLoad(normal_gbuffer, centre, 0);
+        // A centre that sampled the background was traced from empty space: its
+        // radiance is not this pixel's transport. Dropping it is what stops a
+        // thin foreground object from losing its GI to a background centre.
+        if (!(centre_sample.w > 0.0)) {
+            continue;
+        }
+        let centre_z = textureLoad(position_z_gbuffer, centre, 0).x;
+        if (!(abs(centre_z - pixel_position.z) <= GI_BILATERAL_DEPTH_METRES)) {
+            continue;
+        }
+        let neighbour_normal = normalize_or(centre_sample.xyz, vec3<f32>(0.0, 1.0, 0.0));
+        if (!(dot(unit_normal, neighbour_normal) >= GI_BILATERAL_NORMAL_COS)) {
+            continue;
+        }
+        accumulated = accumulated + weight * gi[cell].xyz;
+        total = total + weight;
+    }
+    if (!(total > 0.0) || !finite(total)) {
+        return fallback;
+    }
+    let resolved = accumulated / total;
+    if (!finite(resolved.x) || !finite(resolved.y) || !finite(resolved.z)) {
+        return fallback;
+    }
+    return resolved;
+}
+"#;
 
 const NATIVE_REGISTERED_HELPERS_WGSL: &str = r#"
 fn registered_light_count(lighting: RegisteredLightingContext) -> u32 {
@@ -3101,6 +3412,7 @@ fn composite_registered_header(header: PrismMaterialHeader) -> RegisteredHeader 
 }
 
 fn composite_evaluate_native_registered(
+    pixel: vec2<u32>,
     surface: SurfaceSample,
     frame: ShadingFrame,
     world_position: vec3<f32>,
@@ -3126,8 +3438,15 @@ fn composite_evaluate_native_registered(
         identity.lighting_surface_index < arrayLength(&gi)) {
         let occlusion = clamp(surface.ambient_occlusion, 0.0, 1.0);
         let diffuse_weight = 1.0 - clamp(surface.metallic, 0.0, 1.0);
-        indirect_diffuse = gi[identity.lighting_surface_index].xyz
-            * (occlusion * diffuse_weight);
+        // Same receiver as the builtin arm: the pixel, reconstructed from its
+        // four nearest cell centres. `params.gi.z == 0` short-circuits to the
+        // plain slot read this replaced.
+        indirect_diffuse = composite_gi_bilateral(
+            pixel,
+            world_position,
+            frame.normal,
+            identity.lighting_surface_index,
+        ) * (occlusion * diffuse_weight);
     }
     let registered_surface = composite_registered_surface(surface);
     let registered_frame = RegisteredFrame(frame.normal, frame.view, frame.tangent, frame.bitangent);
@@ -13712,4 +14031,11 @@ mod gi_cell_build_tests {
 #[cfg(test)]
 mod gi_cell_publish_tests {
     include!("../text/unit/lighting_gpu_gi_cell_publish.rs");
+}
+
+// The bilateral upsample gate: the pure weight function (D1) and the real
+// composite reading a cell grid back from the target's HDR attachment (D2).
+#[cfg(test)]
+mod gi_bilateral_tests {
+    include!("../text/unit/gi_bilateral.rs");
 }
