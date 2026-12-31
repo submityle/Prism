@@ -54,6 +54,23 @@ pub struct NavSeamPair {
 }
 
 impl NavSeamPair {
+    /// Builds one port pair. Only the host derives ports; callers read them.
+    pub(crate) const fn new(
+        from_cell: NavCell,
+        to_cell: NavCell,
+        from_component: u32,
+        to_component: u32,
+        cost: u64,
+    ) -> Self {
+        Self {
+            from_cell,
+            to_cell,
+            from_component,
+            to_component,
+            cost,
+        }
+    }
+
     /// Cell on the leaving side.
     #[must_use]
     pub(crate) const fn departure_cell(self) -> NavCell {
@@ -92,6 +109,11 @@ pub struct NavSeam {
 }
 
 impl NavSeam {
+    /// Wraps an already ordered port list.
+    pub(crate) fn from_pairs(pairs: Vec<NavSeamPair>) -> Self {
+        Self { pairs }
+    }
+
     /// The port pairs, ordered by boundary index for deterministic selection.
     #[must_use]
     pub(crate) fn pairs(&self) -> &[NavSeamPair] {
@@ -216,8 +238,38 @@ fn check_criteria(
     })
 }
 
+/// The first criterion the two grids disagree on, if any.
+pub(crate) fn criteria_mismatch(from: &NavGrid, to: &NavGrid) -> Option<NavSeamField> {
+    if from.level() != to.level() {
+        Some(NavSeamField::Level)
+    } else if from.spacing_mm() != to.spacing_mm() {
+        Some(NavSeamField::Spacing)
+    } else if from.max_step_mm() != to.max_step_mm() {
+        Some(NavSeamField::Step)
+    } else if from.max_slope_q10() != to.max_slope_q10() {
+        Some(NavSeamField::Slope)
+    } else {
+        None
+    }
+}
+
+/// True when the plain, unresampled criterion check accepts this pair.
+pub(crate) fn criteria_match(from: &NavGrid, to: &NavGrid) -> bool {
+    criteria_mismatch(from, to).is_none()
+}
+
+/// The refusal a caller sees for a boundary it did not declare a contract for.
+pub(crate) fn criteria_mismatch_error(from: &NavGrid, to: &NavGrid) -> NavHostError {
+    let field = criteria_mismatch(from, to).unwrap_or(NavSeamField::Level);
+    NavHostError::SeamCriteriaMismatch {
+        from: from.source().tile(),
+        to: to.source().tile(),
+        field,
+    }
+}
+
 /// The grid's own rise criterion, applied to a pair of samples.
-fn rise_ok(grid: &NavGrid, first: i32, second: i32) -> bool {
+pub(crate) fn rise_ok(grid: &NavGrid, first: i32, second: i32) -> bool {
     let difference = i64::from(second) - i64::from(first);
     let rise = if difference < 0 {
         -difference
@@ -233,7 +285,7 @@ fn rise_ok(grid: &NavGrid, first: i32, second: i32) -> bool {
 }
 
 /// The cell on `edge` at boundary index `index`.
-fn edge_cell(edge: TileEdge, index: u32, cells: u32) -> NavCell {
+pub(crate) fn edge_cell(edge: TileEdge, index: u32, cells: u32) -> NavCell {
     match edge {
         TileEdge::West => NavCell::new(0, index),
         TileEdge::East => NavCell::new(cells - 1, index),
@@ -243,7 +295,7 @@ fn edge_cell(edge: TileEdge, index: u32, cells: u32) -> NavCell {
 }
 
 /// The lattice sample on `edge` at boundary index `index` (there are `cells + 1`).
-fn edge_sample(edge: TileEdge, index: u32, cells: u32) -> (u32, u32) {
+pub(crate) fn edge_sample(edge: TileEdge, index: u32, cells: u32) -> (u32, u32) {
     match edge {
         TileEdge::West => (0, index),
         TileEdge::East => (cells, index),
@@ -256,7 +308,7 @@ fn edge_sample(edge: TileEdge, index: u32, cells: u32) -> (u32, u32) {
 ///
 /// The entering cell owns the price because the mover pays for standing there: a rough
 /// cell on the far side costs its penalty exactly as it would one step further in.
-fn crossing_cost(to: &NavGrid, to_cell: NavCell) -> Result<u64, NavHostError> {
+pub(crate) fn crossing_cost(to: &NavGrid, to_cell: NavCell) -> Result<u64, NavHostError> {
     let rough = to.region_of(to_cell).is_some_and(NavRegion::is_rough);
     let penalty = if rough { NAV_ROUGH_MULTIPLIER } else { 1 };
     NAV_STRAIGHT_COST

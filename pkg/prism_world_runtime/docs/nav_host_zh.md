@@ -16,10 +16,14 @@
 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
-| `pkg/prism_world_runtime/src/nav_host.rs` | 1730 | 宿主与配置、五维预算、答案/统计/状态、查询与提交、需求表 |
-| `pkg/prism_world_runtime/src/nav_host/seam.rs` | 265 | 缝推导：边界样本配对、落差判据、缝代价 |
+| `pkg/prism_world_runtime/src/nav_host.rs` | 2391 | 宿主与配置、五维预算 + 段数维、答案/统计/状态、单点与多路点查询与提交、需求表 |
+| `pkg/prism_world_runtime/src/nav_host/seam.rs` | 317 | 缝推导：边界样本配对、落差判据、缝代价（另导出判据比较与取整工具供重采样缝复用） |
 | `pkg/prism_world_runtime/src/nav_host/route.rs` | 240 | 高层图搜索（Dijkstra over `(tile, component)`）与回溯 |
-| `pkg/prism_world_runtime/text/unit/nav_host.rs` | 537 | 13 条不变量测试 |
+| `pkg/prism_world_runtime/src/nav_host/contract.rs` | 313 | 跨 LOD / spacing 的重采样契约：声明、核对、比例解析 |
+| `pkg/prism_world_runtime/src/nav_host/resample.rs` | 221 | 保守重采样缝：逐粗索引的细组全可走判定与包络检查 |
+| `pkg/prism_world_runtime/src/nav_host/legs.rs` | 692 | 多路点请求/答案、平滑报告、段缓存与段预算 |
+| `pkg/prism_world_runtime/src/nav_host/chain.rs` | 124 | 段拼接：端点对齐、同 tile 合并、`segments == tiles == crossings + 1` |
+| `pkg/prism_world_runtime/text/unit/nav_host.rs` | 1140 | 26 条不变量测试（13 既有 + 13 本片） |
 
 数据流：
 
@@ -27,8 +31,16 @@
 NavHostRequest ──▶ plan()（只读）
                      ├─ lookup：驻留表 → &NavGrid（命中/未命中计数）
                      ├─ 同 tile：path_on_grid
-                     └─ 跨 tile：route::search ──▶ ensure_seam ──▶ seam::derive_seam
+                     └─ 跨 tile：route::search ──▶ ensure_seam ──┬─ 判据相同：seam::derive_seam
+                                                                └─ 判据不同：契约核对 ──▶ resample::derive_resampled_seam
                 ──▶ NavHostAnswer ──▶ apply()（唯一写者：计数 + 需求表）
+
+NavHostRouteRequest ──▶ plan_route()（只读）
+                     ├─ 折叠路点 → legs ──▶ 段缓存查（命中即复用未平滑路径）
+                     ├─ 每段：plan_leg（同上）
+                     ├─ 每段：可选 smooth_leg（降级只记数）
+                     └─ chain::join（端点对齐 / 同 tile 合并）
+                ──▶ NavRouteAnswer ──▶ apply_route()（唯一写者：计数 + 需求表 + 段缓存）
 ```
 
 `NavHost` 的公开面（新增，未改任何既有 API 语义）：
@@ -46,6 +58,23 @@ NavHost::grid/source/expectation/resident_bytes/grid_count/demand/demands/pendin
 NavHostRequest::new(NavTileCell, NavTileCell, NavQueryLimits)
 NavHostAnswer::{Ready(NavHostPath), NeedsTiles { tiles: Vec<NavTileNeed> }}
 NavHostPath::{tiles, segments, crossings, cost, expanded, work_units, nodes, cache_hits, cache_misses, bytes, cell_count}
+
+// 本片新增（只增不改）
+NavHostConfig::with_route_legs(usize) -> Self
+NavHostConfig::with_leg_cache(max_cached_legs: usize, max_leg_cache_bytes: usize) -> Self
+NavHost::query_route(&NavHostRouteRequest) -> Result<NavRouteAnswer, NavHostError>
+NavHost::retry_route(&NavHostRouteRequest, &[TileKey]) -> Result<NavRouteAnswer, NavHostError>
+NavHost::leg_cache_stats() -> NavLegCacheStats
+NavHostRouteRequest::new(NavTileCell, NavTileCell, NavQueryLimits)
+NavHostRouteRequest::with_waypoint / with_waypoints / with_smoothing / with_contract / with_contracts
+NavRouteAnswer::{Ready(NavRoutePath), NeedsTiles { tiles, legs, pending }}
+NavRoutePath::{tiles, segments, crossings, cost, expanded, work_units, nodes, cache_hits, cache_misses,
+               bytes, cell_count, legs, smoothing, cached_legs}
+NavSmoothingReport::{requested, smoothed, degraded, degraded_budget, degraded_refused, degraded_invariant,
+                     probes, work_units, cost_before, cost_after}
+NavSeamContract::new(from, from_level, from_spacing_mm, to, to_level, to_spacing_mm, fine)
+NavSeamContract::{between, with_reduction, tiles, levels, spacings, fine, reduction}
+NavLegCacheStats::{hits, misses, rejected, entries, bytes, evicted, hit_rate_permille}
 ```
 
 ## 3. 跨 tile 边界连通性判据（本设计最关键处）
@@ -62,7 +91,7 @@ NavHostPath::{tiles, segments, crossings, cost, expanded, work_units, nodes, cac
 
 第 3 条是复刻而不是调用：`GridCore::rise_ok` 是私有的，而它的判据只依赖上述三个公开字段；数值语义与 `pkg/prism_world_terrain/src/nav.rs:857` 的 `rise_ok` 逐项对齐（同样用 `i64` 防溢出，同样先查步高再查坡度）。这样「缝的可通行性」与「grid 内部的可通行性」是同一套物理判据，而不是另一套猜测。
 
-此外，两张 grid 的 `(level, spacing_mm, max_step_mm, max_slope_q10)` 必须逐项一致，否则 `SeamCriteriaMismatch { field }` 明确拒绝。跨 LOD 不重采样是上游设计禁令（`nav_design_zh.md` §1.5），静默降级会给出错的代价，所以这里选择拒绝。
+此外，两张 grid 的 `(level, spacing_mm, max_step_mm, max_slope_q10)` 必须逐项一致，否则 `SeamCriteriaMismatch { field }` 明确拒绝。跨 LOD 不重采样是上游设计禁令（`nav_design_zh.md` §1.5），静默降级会给出错的代价，所以默认选择拒绝；要连不同分辨率必须显式声明重采样契约，见 §10。
 
 ### 3.3 索引映射：为什么用 `neighbor_edge_index` 两次
 
@@ -118,11 +147,14 @@ NavHostPath::{tiles, segments, crossings, cost, expanded, work_units, nodes, cac
 | `max_high_level_nodes` | 本次查询发现的 `(tile, component)` 节点数 | `charge_node` 在插入前 → `HighLevelNodeLimit` |
 | `max_expanded_nodes` | 高层出堆 + 各段 nav 的 `expanded` 共享同一计数 | 段内限额由 `segment_limits()` 用剩余额度下发 → nav 内先拒并提升为宿主变体，或宿主 `ExpandedLimit` |
 | `max_bytes` | 驻留网格字节（`stats().bytes` 之和）+ 本次查询峰值（缝对表 `cells × NAV_HOST_SEAM_PAIR_BYTES`、节点记录 `NAV_HOST_NODE_BYTES`、段路径 `NavPath::bytes()`） | `charge_bytes` 写入前 → `ByteLimit` |
-| `max_work_units` | 节点 `NAV_HOST_NODE_WORK`、缝扫描 `cells × NAV_HOST_SEAM_PORT_WORK`、段内 `NavPath::work_units()` | `charge_work` 写入前 → `WorkLimit` |
+| `max_work_units` | 节点 `NAV_HOST_NODE_WORK`、缝扫描 `cells × NAV_HOST_SEAM_PORT_WORK`（重采样缝再加 `fine_cells × 4`）、段内 `NavPath::work_units()`、平滑探针工作 | `charge_work` 写入前 → `WorkLimit` |
+| `max_route_legs` | 折叠后的段数（默认 64） | 任何计费与装载之前 → `RouteLegLimit { needed, limit }` |
 
 所有比较都是 `> limit` 即拒，所以 `limit = needed - 1` 必拒（测试逐维验证）。因为拒绝发生在 `apply` 之前，`state()` 逐字段不变；提交是唯一写者，因此不存在「部分提交」。
 
 字节维度的拒绝可能以两种形状出现：宿主自己的 `ByteLimit`（缝表/节点记录），或段内 nav 的 `PathByteLimit` / `ScratchLimit`——因为宿主把「剩余字节额度」下发成段的 `max_path_bytes`，让段在自己的 A* 里更早拒绝。这是有意的：先拒比先分配更便宜，两种形状都表示同一维度已耗尽。
+
+段缓存（`max_cached_legs` / `max_leg_cache_bytes`，默认 8 条 / 16 KiB）是**另一本账**，不走查询预算：查询的 `bytes` 只统计本次真正分配的东西，缓存字节单独在 `leg_cache_stats().bytes` 里，容量满了按最旧淘汰而不是拒绝查询。
 
 实测数值（level 2、4×4 格、25 样本、A→B 走廊）：单 tile 驻留 `260` 字节（100 样本 + 96 格 + 64 并查集暂存），两 tile 驻留 `520`；单次跨 tile 查询 `bytes = 200`（2 节点 × 24 + 缝表 4 × 32 + 两段路径 2 × 12）、`work = 120`（2 × 9 节点 + 4 × 12 缝扫描 + 2 × 27 段内）、`expanded = 8`、`nodes = 2`。
 
@@ -136,15 +168,15 @@ NavHostPath::{tiles, segments, crossings, cost, expanded, work_units, nodes, cac
 
 ## 7. 证据
 
-隔离 target、`--offline`、`CARGO_TARGET_DIR=/private/tmp/prism-t-navrt`：
+隔离 target、`--offline`、`CARGO_TARGET_DIR=/private/tmp/prism-t-navml`（默认 feature 与 `--features nav_host` 各跑一次）：
 
 | 命令 | 结果 |
 | --- | --- |
 | `cargo test -p prism_world_runtime --offline` | 224 passed（既有基线不变） |
-| `... --features nav_host` | 237 passed（224 既有 + 13 新增） |
+| `... --features nav_host` | 250 passed（237 既有 + 13 本片新增；多路点/平滑/跨 LOD 契约各一组） |
 | doc-test | 0 passed |
 
-13 条新测试与它们钉住的不变量：
+13 条既有测试与它们钉住的不变量：
 
 | 测试 | 断言要点 |
 | --- | --- |
@@ -162,19 +194,120 @@ NavHostPath::{tiles, segments, crossings, cost, expanded, work_units, nodes, cac
 | `rough_landing_prices_the_crossing_with_the_penalty` | ROUGH 落地格 → 缝 20 |
 | `mismatched_criteria_refuse_the_seam` | spacing 不一致 → `SeamCriteriaMismatch { field: Spacing }` 且 `state()` 不变 |
 
-卫生：`cargo fmt -p prism_world_runtime -- --check` 退出 0；`cargo clippy -p prism_world_runtime --all-targets --offline --features nav_host` 对三个新文件零诊断；crate 内既有诊断（`text/unit/decoded_scene_host_tests.rs` 的 `unusual_byte_groupings`、`src/lib.rs` 的 `too_many_arguments` 等）本次未修。
+本片新增的 13 条（同一个 target、`--features nav_host`，250 = 237 既有 + 13）：
 
-## 8. feature 说明
+| 测试 | 断言要点 |
+| --- | --- |
+| `waypoints_join_into_one_route_with_one_segment_per_tile` | 3 个途经点 → `tiles = [A,B,D,E]`、`segments == tiles == crossings + 1`、3 个缝共 30、`cost = Σ段 + Σ缝`、每格在同段同分量 |
+| `waypoints_inside_one_tile_collapse_into_a_single_segment` | 同 tile 两段合并为 1 段（`cells.len() == 4`、cost 42）；重复途经点折叠后仍是 2 段 |
+| `a_disconnected_leg_refuses_the_whole_request` | 第二段终点被墙围死 → `Leg { leg: 1, error: NoRoute }`，`state()` 不变 |
+| `a_declared_contract_connects_a_finer_neighbour` | LOD2/1000 ↔ LOD3/500 声明后连通：1 缝、East、(3,0)→(0,0)、缝价 10 |
+| `an_undeclared_finer_neighbour_is_still_refused` | 同一对不声明 → `SeamCriteriaMismatch { field: Level }`，`state()` 不变 |
+| `conservative_reduction_refuses_a_staircase_the_endpoints_would_allow` | ratio 4 的阶梯：端点完全相等（端点读法必连）但包络拒绝 → `pairs()` 空、路由 `NoRoute`；平坦对照 4 个端口 |
+| `best_case_reduction_is_refused_outright` | `BestCase` → `SeamContractUnconservative`，`state()` 不变 |
+| `smoothing_thins_the_cell_chain_without_moving_endpoints_or_price` | 单 tile 带一个 STRUCTURE 格的请求：未平滑 5 格 / 代价 40 → 平滑 3 格 / 代价仍 40、首末格不动、`probes > 0`、`cost_after == route.cost()` |
+| `smoothing_degrades_instead_of_failing_when_the_budget_is_spent` | 工作额度恰好吃完 → `smoothed 0`、`degraded_budget > 0`、`cost_before == cost_after`、`route.work_units()` 不变 |
+| `a_cached_leg_is_not_researched` | 第二次同请求 `expanded == 0`、`work == 0`、`cached_legs == 1`、`hits 1 / misses 1`、`500‰` |
+| `demands_merge_across_every_leg_of_a_request` | 两段各缺一 tile → 一条 `NeedsTiles { tiles: [B, D] }`、`pending == [0, 1]`、`legs` 只含完成的段；补装后 `retry_route` 收敛且 `satisfied_demands == 2` |
+| `route_budgets_refuse_one_unit_short_and_change_nothing` | 3 段配 `with_route_legs(2)` → `RouteLegLimit { needed: 3, limit: 2 }`、`state()` 与缓存条目不变；`with_leg_cache(0, 0)` 合法且不缓存 |
+| `two_identical_route_scripts_produce_identical_hosts` | 两遍脚本的 `Vec<NavRouteAnswer>` / `NavHostState` / `NavLegCacheStats` 全等；`hits 4 / misses 2`、`666‰`；命中后仍平滑（`expanded == probes`） |
 
-`Cargo.toml` 新增 `nav_host = ["dep:prism_world_terrain"]`，**默认关闭**：它会为默认构建引入 terrain 依赖边，改变默认基线的依赖图与编译代价；关闭时既有 224 项测试与依赖图逐字节不变。打开后 224 → 237。
+卫生：`cargo fmt -p prism_world_runtime -- --check` 退出 0；`cargo clippy -p prism_world_runtime --all-targets --offline --features nav_host` 对 `nav_host.rs` 与 `nav_host/{seam,route,contract,resample,legs,chain}.rs` 零诊断（`grep -c nav_host` = 0）；crate 内既有诊断（`text/unit/decoded_scene_host_tests.rs` 的 `unusual_byte_groupings`、`src/lib.rs` 的 `too_many_arguments` 等）本次未修。
 
-## 9. 未完成边界
+## 8. 多路点请求
+
+`NavHostRouteRequest` 把「一串途经点」变成一次可提交的请求：
+
+```rust
+let mut request = NavHostRouteRequest::new(start, goal, limits)
+    .with_waypoint(via_a)          // 可重复调用，顺序即行进顺序
+    .with_smoothing(NavSmoothing::PerSegment)
+    .with_contract(contract);      // 见 §10
+```
+
+**分段的定义**是 `legs() = [start → wp0, wp0 → wp1, …, wpN → goal]`，每段都是独立的点对点查询（`plan_leg`）。相邻重复的途经点与零长段在入口处折叠，因此「路点写在出生点上」不会凭空多出一段；整请求 `start == goal` 退化为一段一格、代价 0。
+
+**拼接不变量**（`chain::join`，违反即 `ChainShapeInvalid` / `LegJoinMismatch`）：每段自身满足 `segments.len() == tiles.len() == crossings.len() + 1`；第 i 段的首格必须等于已拼链的末格，重复的那一格只保留一份；拼接后仍满足同一条不变量，且 `cost = Σ segment.cost + Σ crossing.cost` —— 缝是 mover 真实走的一步，不因为「没有 tile 拥有它」而免费。
+
+**两类边界情况的取舍**：
+
+| 情况 | 处理 | 理由 |
+| --- | --- | --- |
+| 上一段终点格 == 下一段起点格 | 合并，丢重复格 | 这是正常情形（路点落在格上），不是错误 |
+| 相邻两段不连通 | **整体失败** `NavHostError::Leg { leg, error }` | mover 不能消费「前缀路由」：到不了 wp1 就走不到 goal，交出半条路只会让调用方自己再拼一次，且拼错的风险更高。已完成的段仍留在 leg 缓存里，改路点后重查能直接命中 |
+
+**需求优先于错误**：所有段都会被尝试（只有真正的查询错误才 `break`），任一段返回 `NeedsTiles` 时，整个请求返回合并去重后的 `NeedsTiles { tiles, legs, pending }`。理由很实际——缺 tile 是调用方唯一能同时修好所有段的动作；若先报第二段的 `NoRoute`，调用方装载完第一段缺的 tile 后仍要再失败一次。`tiles[i].requests()` 是「该 tile 被多少个尚未完成的请求要过」，与单点请求共用同一张需求表。
+
+**段缓存**（`NavLegCache`，只在 route API 生效）：键是两端 `(tile, cell)` 四元组，值是**平滑前**的段路径与它触及的 `(tile, source)` 清单。命中要求两个条件：缓存后该段经过的每个 tile 的 `NavSource` 都没变（变了说明地形重建过，旧路径作废，记 `rejected`），以及段的格数/字节数仍在本请求 `limits` 之内。命中不重复计 `expanded`/`work_units`/`bytes`——缓存的全部意义就是不重算；平滑仍在命中后执行（平滑是廉价后处理，存两份路径反而让缓存变大）。缓存容量与查询预算分离：`with_leg_cache(max_legs, max_leg_bytes)`，默认 8 条 / 16 KiB，超出按最旧淘汰（`evicted`），`(0, 0)` 表示禁用。实测：一条 18 格的段记录 104 字节（`32 + cells*4 + segments*24`）；两次同请求 → `hits 1 / misses 1`、`hit_rate_permille() == 500`；三次（两次命中）→ `hits 4 / misses 2`、`666‰`。
+
+预算新增一维 `max_route_legs`（默认 64）：段数超限在**任何计费与装载之前**报 `RouteLegLimit { needed, limit }`，`state()` 逐字段不变。
+
+## 9. 平滑接入
+
+`NavSmoothing::{Off, PerSegment}`，默认 `Off`（既有语义不变）。**按 tile 段平滑**，不做整体平滑：
+
+- `smooth_path` 只接受一个 `NavGrid`，跨 tile 的捷径本质是跨 lattice 重采样，而宿主对重采样的立场是「必须显式声明」（§10）——静默让平滑器跨格点连线会绕开这条纪律。
+- 缝的进入格是 `NavSeamPair` 的依据：若平滑移动了段的首末格，拼接处与已缓存的缝就对不上了。按段平滑时首末格被上游保证保留。
+
+每段的流程是 `NavPath::adopt(grid, cells)`（把格链还原成带代价的路径）→ `smooth_path(grid, adopted, limits)` → 四条不变量复查：格数不增、首末格不变、每格可走且同分量、`cost_after <= cost_before`。任一步不满足或返回 `NavError` 都不失败请求，而是**保留原链并计数**：
+
+```rust
+pub fn degraded(&self) -> u64            // = degraded_budget + degraded_refused + degraded_invariant
+pub fn degraded_budget(&self) -> u64     // ExpandedLimit / WorkLimit：本段没有足够预算试捷径
+pub fn degraded_refused(&self) -> u64    // 上游拒绝或代价反而变大
+pub fn degraded_invariant(&self) -> u64  // 平滑结果违反了上面四条
+```
+
+**代价口径**（容易误读，写明）：`smooth_path` 只在「捷径代价 ≤ 原段代价」时接受捷径，所以单段代价单调不增；宿主上报的 `cost` 是**重算后**的 `Σ segment.cost + Σ crossing.cost`，既不把代价报小（缝费不退还），也不报大。因此 `smoothing().cost_after() == route.cost()` 恒成立，且 `cost_after <= cost_before`。任务书说的「平滑后代价不减」在本设计里读作「不得把仍要跨越的边界算成免费」，而不是「平滑必须让代价变大」。
+
+预算：平滑花掉的探针数记 `expanded` 维、线测试工作记 `work_units` 维、只有**增量**字节（`new_bytes > old_bytes` 时）记 `bytes` 维。降级路径不追记已花掉的尝试（有界：至多一次剩余额度），换来「失败不改变结果、只改计数」的确定性。实测走廊（A(1,1)→B(2,1)，50 = 20+10+20）：`probes 2`、`work 8`、`cost 50 → 50`、`degraded 0`；单瓦片请求 `(0,0)→(3,1)`（`(2,1)` 一个 STRUCTURE 格）：未平滑链 5 格、代价 40，平滑后 3 格、代价仍是 40，首末格不动、`probes 2`、`work 9`。
+
+**为什么代价通常只能持平、不会变小**：`path_on_grid` 的 A* 已经在同一套 `step_cost` 上取到最优，而 `smooth_path` 只在「捷径线代价 ≤ 被替换段代价」时才接受捷径，所以它的结果不可能比 A* 更便宜——平滑在这里的收益是**格数**（mover 要处理的转向/航点更少），不是价格。这也是任务里「代价不减」的准确读法：平滑不得让上报代价变小（变小就意味着少算了 mover 真实要付的东西）。
+
+## 10. 跨 LOD / 跨 spacing 的显式重采样契约
+
+未声明时**仍然拒绝**（`SeamCriteriaMismatch`，先比 `level` 再比 `spacing`）。要连接不同分辨率的邻居，调用方必须带来契约：
+
+```rust
+pub struct NavSeamContract { from, from_level, from_spacing_mm, to, to_level, to_spacing_mm,
+                             fine: NavSeamSide, reduction: NavSampleReduction }
+pub enum NavSampleReduction { WorstCase, BestCase }   // BestCase 显式拒绝
+```
+
+`NavSeamContract::new(7 参)` 默认 `WorstCase`；`between(&from, &to, fine)` 从两张已装 grid 反推声明；`covers(from, to)` 按「对称」匹配（声明方向与查询方向相反也算声明过）。
+
+**校验顺序**（都在建立任何缝之前，失败则 `state()` 不变）：
+
+1. `reduction == BestCase` → `SeamContractUnconservative`。「最好情况」重采样等于允许凭空连通，这个类型存在只是为了给调用方一个能读懂的错误，而不是被静默改写。
+2. 声明的 `level`/`spacing` 必须逐项等于**实际装着的** grid（否则 `SeamContractMismatch { field: Level|Spacing }`）——声明不是许可证，是核对。
+3. 两侧 `max_step_mm` / `max_slope_q10` 必须相等：判缝的通过条件只能有一套，两套就无法既保守又自洽。
+4. `ratio = fine.cells / coarse.cells` 必须整除且 ≥ 2，且 `coarse.spacing_mm == fine.spacing_mm * ratio`；否则 `SeamContractRatio`。
+
+**采样降级规则（保守方向）**：把粗侧边界每格映射到细侧的 `ratio` 格，逐「粗索引」判定端口，只有同时满足三条才连：
+
+1. 细组 `ratio` 格**全部**可走且**同分量**（`WorstCase`）。组里夹一个 STRUCTURE 就整组不连——免得路径从粗格中间穿墙。
+2. 两端重合样本（粗端点 ↔ 细组对应端点）过 `rise_ok`，且用**细侧**的 `spacing` 算斜率上界（更严）。
+3. 组内被跳过的细采样本必须落在**两个粗端点的 rise 包络内**（对两端都 `rise_ok`）。这一条是「保守」的核心：粗格是平坦的，细格却在阶梯上升，端点读法看不出问题，包络能。
+
+任一条不满足只丢该端口，不报错——边界变成「更少可走点」，而不是「换个方式连通」。**反例钉住**（`ratio = 4`，粗 1000mm 高差 4000/行，细 250mm 高差 1000/行）：粗索引 1 的两端样本完全相等（`(4,1)` ≡ `(0,4)` = 4000，`(4,2)` ≡ `(0,8)` = 8000），端点读法必然连通；中间 `(0,5..7)` = 5000/6000/7000，每步只爬 1000（细格合法），但相对粗起点已偏 2000 > 1000 → 包络拒绝，`pairs()` 为空，端到端 `query_route` 报 `Leg { error: NoRoute }`。同样的声明换成平坦地形则得 4 个端口，证明拒绝来自降级规则而非契约本身。
+
+**代价与实测**：`ratio` 缝的端口扫描工作 = `coarse_cells * 12 + fine_cells * 4`（比同 LOD 缝多出 `fine_cells * 4` 的探针），字节预留仍是 `coarse_cells * 32`。LOD2(1000mm) ↔ LOD3(500mm) 一条直线路由：`cost 58 = 24 + 24 + 10`、`bytes 200`、`work 152`、`expanded 8`、`nodes 2`；同几何的同 LOD 路由是 `work 120`，差额 32 恰好是 `fine_cells(8) * 4`。
+
+跨 cube face 的重采样缝暂不支持：`neighbor_edge_index` 在反转面会把索引镜像（`sample_side - 1 - index`），此时「逐索引对齐」的假设不成立，`derive_resampled_seam` 显式报 `SeamIndexMismatch` 而不是猜一种镜像规则。
+
+## 11. feature 说明
+
+`Cargo.toml` 新增 `nav_host = ["dep:prism_world_terrain"]`，**默认关闭**：它会为默认构建引入 terrain 依赖边，改变默认基线的依赖图与编译代价；关闭时既有 224 项测试与依赖图逐字节不变。打开后 224 → 237 → 250。
+
+## 12. 未完成边界
 
 - 高层启发式恒为 0（纯 Dijkstra）：窗口到数百 tile 时会明显慢于 A*。要可采纳度量，先得有跨 cube face 的距离函数，本次没做。
-- 缝只支持「同 LOD、同 spacing、同步高/坡度」：跨 LOD 需要上游先给重采样契约（`nav_design_zh.md` §1.5 明确禁止静默重采样），当前一律 `SeamCriteriaMismatch`。
+- 跨 LOD 缝只支持**索引恒等**的边界（同面四向、或未反转的邻居面）：跨 cube face 的重采样缝需要一套镜像后的对齐规则，`derive_resampled_seam` 目前报 `SeamIndexMismatch` 而不是猜。
+- `NavSampleReduction::BestCase` 不实现：保留这个变体只为让「最乐观重采样」的调用方拿到 `SeamContractUnconservative` 而不是被静默改成最坏情况。
+- 平滑只在 tile 段内：跨 tile 的整体平滑等价于跨 lattice 连捷径，与 §10「重采样必须显式声明」冲突，不做。
+- 段缓存没有时间维的老化：只按容量（`max_cached_legs` / `max_leg_cache_bytes`）与最旧淘汰，`NavSource` 变化会让记录失效但记录本身仍占位置。
 - 不做动态障碍与增量修补：网格是快照，碰撞改了必须 `expect` 新指纹 + 重建（上游 `NavGrid` 也不支持就地修改）。
-- 请求只有点对点：没有多路点（waypoint 链），也没有路径平滑（`smooth_path` 未接入宿主，每段是原始 A* 格链）。
-- 预算没有跨调用摊销：一次 `query` 必须整段算完，不保存中间状态；调用方要靠 `expanded`/`work_units` 反馈去切分请求。
+- 预算没有跨调用摊销：一次 `query` / `query_route` 必须整段算完，不保存中间搜索状态；调用方要靠 `expanded`/`work_units` 反馈去切分请求（段缓存只能省掉整段重算）。
 - 需求表没有 TTL / 老化：`retire` 能删 tile（连带删 demand 记录），但没有「多久没人要就忘掉」的策略。
-- `max_path_cells` / `max_scratch_bytes` 只是透传给段，宿主不单独设维（宿主只管自己拥有的四维 + tile 维）。
+- `max_path_cells` / `max_scratch_bytes` 只是透传给段，宿主不单独设维（宿主只管自己的四维 + tile 维 + 段数维）。
 - 未与 `streaming_tick` 驱动接线：宿主只登记需求，装载由调用方用 `pending_demands()` 驱动。接线需要 `NavSource` 的指纹来源（碰撞表面版本）与 `NavLattice` 的供给，两者都在本 crate 之外。

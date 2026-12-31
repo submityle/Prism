@@ -178,9 +178,13 @@ pub use hlod_tick_host::{
 #[cfg(feature = "nav_host")]
 pub use nav_host::{
     NavExpectReceipt, NavHost, NavHostAnswer, NavHostConfig, NavHostError, NavHostInstallReceipt,
-    NavHostPath, NavHostRequest, NavHostState, NavHostStats, NavSeamCrossing, NavSeamField,
-    NavTileCell, NavTileDemand, NavTileDemandRecord, NavTileNeed, NavTileSegment,
-    NAV_HOST_NODE_BYTES, NAV_HOST_NODE_WORK, NAV_HOST_SEAM_PAIR_BYTES, NAV_HOST_SEAM_PORT_WORK,
+    NavHostPath, NavHostRequest, NavHostRouteRequest, NavHostState, NavHostStats, NavLegCacheStats,
+    NavRouteAnswer, NavRouteLeg, NavRoutePath, NavSampleReduction, NavSeamContract,
+    NavSeamCrossing, NavSeamField, NavSeamSide, NavSmoothing, NavSmoothingReport, NavTileCell,
+    NavTileDemand, NavTileDemandRecord, NavTileNeed, NavTileSegment, NAV_HOST_DEFAULT_CACHED_LEGS,
+    NAV_HOST_DEFAULT_LEG_CACHE_BYTES, NAV_HOST_DEFAULT_ROUTE_LEGS, NAV_HOST_LEG_RECORD_BYTES,
+    NAV_HOST_LEG_SEGMENT_BYTES, NAV_HOST_NODE_BYTES, NAV_HOST_NODE_WORK,
+    NAV_HOST_RESAMPLE_PROBE_WORK, NAV_HOST_SEAM_PAIR_BYTES, NAV_HOST_SEAM_PORT_WORK,
     NAV_HOST_VERSION,
 };
 #[cfg(all(feature = "streaming_tick", feature = "scene_templates"))]
