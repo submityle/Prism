@@ -1,0 +1,78 @@
+[package]
+name = "prism_world_frame"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+description = "Deterministic fixed-step world frame orchestration across simulation, physics, streaming, and residency."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+prism_world = { path = "../prism_world", default-features = false }
+prism_world_residency = { path = "../prism_world_residency", optional = true }
+prism_world_sim = { path = "../prism_world_sim", default-features = false, optional = true }
+prism_world_physics_bridge = { path = "../prism_world_physics_bridge", optional = true }
+
+[features]
+# The orchestration core needs nothing but `prism_world`'s fixed-step clock, so
+# the whole subsystem surface is empty by default: a host that installs no stage
+# gets `WorldFrameDriver<(), (), (), ()>` and still runs a full fixed-step frame.
+default = ["simulation"]
+# Deterministic world simulation tick ([`WorldFrameSimulator`] over `WorldSim`).
+# `prism_world_sim` is `no_std` and allocation-only, so this stays the one
+# adapter a lean host can afford to link unconditionally.
+simulation = ["dep:prism_world_sim"]
+# Physics sub-step ledger ([`WorldFramePhysics`] over `SdfPhysicsCommitBarrier`).
+# Optional because `prism_world_physics_bridge` pulls the physics cores, the
+# terrain snapshot adapter and the ECS storage kernel.
+physics = ["dep:prism_world_physics_bridge"]
+# Residency and HLOD selection ([`WorldFrameResidency`] over
+# `HlodStreamingSelector`); `prism_world_residency` is `no_std`, but a host that
+# owns its own residency policy does not need it.
+residency = ["dep:prism_world_residency"]
+# Every shipped adapter. Used by the adapter test targets and by hosts that
+# compose the complete frame.
+#
+# There is deliberately no `streaming` feature: `StreamingTickDriver` borrows the
+# `World` and the `SceneTreeLedger` it publishes into for the duration of a tick,
+# so the binding has to live where those are owned. `WorldFrameStreaming` is the
+# contract a host implements against its own driver.
+all = ["simulation", "physics", "residency"]
+
+[lints]
+workspace = true
+
+[[test]]
+name = "frame_order"
+path = "text/unit/frame_order.rs"
+
+[[test]]
+name = "frame_budget"
+path = "text/unit/frame_budget.rs"
+
+[[test]]
+name = "frame_failure"
+path = "text/unit/frame_failure.rs"
+
+[[test]]
+name = "frame_determinism"
+path = "text/unit/frame_determinism.rs"
+
+[[test]]
+name = "frame_stall"
+path = "text/unit/frame_stall.rs"
+
+[[test]]
+name = "simulation_adapter"
+path = "text/unit/simulation_adapter.rs"
+required-features = ["simulation"]
+
+[[test]]
+name = "residency_adapter"
+path = "text/unit/residency_adapter.rs"
+required-features = ["residency"]
+
+[[test]]
+name = "physics_adapter"
+path = "text/unit/physics_adapter.rs"
+required-features = ["physics"]
