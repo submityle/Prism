@@ -507,8 +507,8 @@ fn codec_round_trips_the_clearing_records() {
     let encoded = encode_delta(&delta).expect("the fixture delta must encode");
     assert_eq!(
         encoded.len(),
-        14 + 8 * 4 + DISTURBANCE_ENTRY_BYTES as usize,
-        "the stream carries a header, eight counts and one clearing record"
+        14 + 9 * 4 + DISTURBANCE_ENTRY_BYTES as usize,
+        "the stream carries a header, nine counts and one clearing record"
     );
     assert_eq!(decode_delta(&encoded), Ok(delta));
     let growing = SimulationDelta {

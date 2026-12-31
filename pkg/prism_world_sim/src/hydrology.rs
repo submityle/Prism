@@ -404,6 +404,22 @@ pub(crate) struct RouteCoupling<'a> {
     /// that uses it. An ice-free cell yields the identity coefficient, which
     /// leaves the routed amount untouched.
     pub ice: Option<IceConfig>,
+    /// Routing coefficient of the ponded lake cells, or `None` when the lake
+    /// layer is disabled.
+    ///
+    /// A lake cell holds standing water, so only the configured discharge share
+    /// of the available water leaves it downhill and the rest stays ponded until
+    /// the basin overflows. The coefficient is a pure function of the lakes
+    /// extracted from the state at the start of the tick, so it is feed-forward
+    /// and cannot depend on the water this same tick routes.
+    ///
+    /// The map is applied exactly like every other coupling coefficient
+    /// ([`apply_coefficient`]), so an entry of
+    /// [`crate::NEUTRAL_COEFFICIENT`](crate::climate::NEUTRAL_COEFFICIENT) is the
+    /// exact identity and a missing entry leaves the cell untouched. A world
+    /// without the layer therefore routes bit-identically to the pre-layer
+    /// baseline.
+    pub lake: Option<&'a BTreeMap<CellCoord, u16>>,
     /// Running total of the water retained by vegetation in this tick.
     pub retained_water: &'a mut u64,
 }
@@ -928,6 +944,17 @@ impl HydrologyField {
             // outside the scar, so an undisturbed cell is bit-identical.
             let available = match coupling.disturbance {
                 Some(field) => field.runoff_at(source).apply(available),
+                None => available,
+            };
+            // Water standing in a ponded basin is not free to run off: the lake
+            // layer scales the available water of a lake cell by the configured
+            // discharge share, so the rest stays ponded until the basin spills.
+            // The coefficient is sampled from the lakes extracted at the start
+            // of the tick, and a cell outside every lake keeps the amount
+            // untouched, so a world without the layer routes bit-identically to
+            // the pre-layer baseline.
+            let available = match coupling.lake.and_then(|map| map.get(&source).copied()) {
+                Some(coefficient) => apply_coefficient(available, coefficient),
                 None => available,
             };
             let downhill = u32::try_from(

@@ -113,7 +113,7 @@ mod tests {
     use super::*;
     use crate::{
         CellCoord, DisturbanceDelta, DisturbanceKind, EcologyDelta, FlowDelta, FragmentDelta,
-        IceDelta, PopulationDelta, SnowDelta, Species, VoxelDelta,
+        IceDelta, LakeDelta, PopulationDelta, SnowDelta, Species, VoxelDelta,
     };
 
     fn sample_delta() -> SimulationDelta {
@@ -182,6 +182,11 @@ mod tests {
                 after_biomass: 0,
                 before_fertility: 60_000,
                 after_fertility: 57_599,
+            }],
+            lake_deltas: vec![LakeDelta {
+                coord: CellCoord::new(3, 0, 1),
+                before_water: 1_600,
+                after_water: 1_000,
             }],
         }
     }

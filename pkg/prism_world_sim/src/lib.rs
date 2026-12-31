@@ -43,6 +43,18 @@
 //! suitability of the cell, which is exactly secondary succession. With no
 //! configuration the layer is a structural no-op and the simulation stays
 //! bit-identical to the pre-layer baseline.
+//!
+//! A deterministic lake layer ponders where the terrain cannot drain. An integer
+//! priority flood assigns every cell the lowest level a water body covering it
+//! must reach to escape to the domain rim, the wet cells that are connected
+//! through the four horizontal neighbours form one lake with a stable identifier
+//! derived from that level and the canonically ordered cell set, and the level
+//! of the basin is a pure function of the water standing in its cells. The layer
+//! only scales the water a lake cell releases downhill with a multiplicative
+//! coefficient and moves the remaining water through an integer ledger that
+//! closes every tick (`before + inflow == after + outflow + spill_out`); a lake
+//! spills only once it stands at its spill elevation, and a storage above the
+//! capacity of the basin is legal because the surplus simply stays ponded.
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -65,6 +77,9 @@ mod cryosphere_evidence;
 #[path = "../text/unit/disturbance.rs"]
 mod disturbance_evidence;
 #[cfg(test)]
+#[path = "../text/unit/lake.rs"]
+mod lake_evidence;
+#[cfg(test)]
 #[path = "../text/unit/population.rs"]
 mod population_evidence;
 #[cfg(test)]
@@ -78,6 +93,7 @@ mod cryosphere;
 mod disturbance;
 mod ecology;
 mod hydrology;
+mod lake;
 #[cfg(feature = "persist")]
 mod persist;
 mod population;
@@ -126,6 +142,12 @@ pub use hydrology::{
     HydrologyAnalysisError, HydrologyCell, HydrologyDirection, HydrologyField,
     HydrologyRiverSegment, IceSettle, NutrientDelta, SedimentConfig, SedimentDeposit,
     SedimentExport, SedimentTransport,
+};
+pub use lake::{
+    apply_ponding, lake_id, spill_elevations, spill_elevations_in_order, Lake, LakeBudget,
+    LakeBudgetDimension, LakeBudgetExceeded, LakeConfig, LakeDelta, LakeError, LakeId, LakeReport,
+    LakeRequirement, LakeSet, LakeSnapshot, SpillMap, SpillOrder, LAKE_ENTRY_BYTES,
+    SPILL_WORK_PER_CELL,
 };
 #[cfg(feature = "persist")]
 pub use persist::{

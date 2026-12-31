@@ -22,6 +22,10 @@ use crate::hydrology::{
     plan_transport_with_covers, retained_water, ChannelSettle, FlowDelta, HydrologyCell,
     HydrologyField, IceSettle, RouteCoupling, SedimentConfig, SedimentTransport,
 };
+use crate::lake::{
+    apply_ponding, LakeBudget, LakeBudgetExceeded, LakeConfig, LakeDelta, LakeError, LakeReport,
+    LakeRequirement, LakeSet,
+};
 use crate::population::{
     population_report, take_entries, PopulationBudget, PopulationBudgetExceeded, PopulationConfig,
     PopulationDelta, PopulationField, PopulationInputs, PopulationReport, PopulationRequirement,
@@ -123,6 +127,17 @@ pub struct TickBudget {
     /// never admit a disturbance sample that outgrows the tick that owns it;
     /// [`TickBudget::with_disturbance_budget`] overrides them explicitly.
     pub disturbance: DisturbanceBudget,
+    /// Admission limits for the lake phase of one tick.
+    ///
+    /// The ponded basins are extracted once per tick from the state at the start
+    /// of the tick, and both the extraction and the ledger are admitted as a
+    /// whole before any field is written: the extracted lake count, the walked
+    /// cell count and the priority-flood work each have their own limit.
+    /// [`TickBudget::new`] derives the three limits from `work_units` and
+    /// `output_records`, so a budget can never admit a lake phase that outgrows
+    /// the tick that owns it; [`TickBudget::with_lake_budget`] overrides them
+    /// explicitly.
+    pub lake: LakeBudget,
 }
 
 impl TickBudget {
@@ -140,6 +155,7 @@ impl TickBudget {
             ice: CryosphereBudget::from_work_units(work_units, output_records),
             population: PopulationBudget::from_work_units(work_units, output_records),
             disturbance: DisturbanceBudget::from_work_units(work_units, output_records),
+            lake: LakeBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -162,6 +178,7 @@ impl TickBudget {
             ice: CryosphereBudget::from_work_units(work_units, output_records),
             population: PopulationBudget::from_work_units(work_units, output_records),
             disturbance: DisturbanceBudget::from_work_units(work_units, output_records),
+            lake: LakeBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -206,6 +223,12 @@ impl TickBudget {
         self.disturbance = disturbance;
         self
     }
+
+    /// Creates a tick budget with explicit lake-phase admission limits.
+    pub const fn with_lake_budget(mut self, lake: LakeBudget) -> Self {
+        self.lake = lake;
+        self
+    }
 }
 
 /// Work and output actually consumed by one tick.
@@ -231,6 +254,8 @@ pub struct BudgetUsage {
     pub population: PopulationRequirement,
     /// Disturbance units consumed by the event and secondary-succession phase.
     pub disturbance: DisturbanceRequirement,
+    /// Lake units consumed by the ponding and spill phase.
+    pub lake: LakeRequirement,
 }
 
 pub(crate) struct BudgetLedger {
@@ -269,6 +294,7 @@ impl BudgetLedger {
                 ice: CryosphereRequirement::ZERO,
                 population: PopulationRequirement::ZERO,
                 disturbance: DisturbanceRequirement::ZERO,
+                lake: LakeRequirement::ZERO,
             },
         }
     }
@@ -351,6 +377,17 @@ pub struct SimulationDelta {
     /// and refuses when the two disagree. An empty list is exactly the
     /// pre-disturbance delta.
     pub disturbance_deltas: Vec<DisturbanceDelta>,
+    /// Lake water changes.
+    ///
+    /// The standing water of a basin is the water of its cells, so the lake
+    /// ledger travels as net per-cell water transitions: replay validates
+    /// `before_water` against the cell the phase would have started from, then
+    /// applies `after_water`; reversal validates `after_water` and restores
+    /// `before_water`. Precipitating, evaporating and spilling touch the same
+    /// cells, so a cell appears once with its net transition and the record order
+    /// is the canonical ascending coordinate order. An empty list is exactly the
+    /// pre-lake delta.
+    pub lake_deltas: Vec<LakeDelta>,
 }
 
 /// Result of one deterministic simulation tick.
@@ -430,6 +467,15 @@ pub struct TickReport {
     /// of [`SimulationDelta`]: replay samples the same tick again from the same
     /// pure function.
     pub disturbance: Option<DisturbanceField>,
+    /// Lakes extracted for this tick and the ledger they closed, or `None`.
+    ///
+    /// The record reports, per basin, the id, the basin geometry, the level and
+    /// storage before and after the phase, and the three flows of the ledger
+    /// (`precipitation`, `evaporation`, `spill_out`), so a caller can assert
+    /// `before + inflow == after + outflow + spill_out` on real numbers. It is
+    /// not part of [`SimulationDelta`]: the transitions that produced it are, and
+    /// the totals are recomputed from the water field.
+    pub lake: Option<LakeReport>,
 }
 
 /// Configuration for the simulation owner.
@@ -506,6 +552,17 @@ pub struct WorldSimConfig {
     /// construction, because a sample without an occurrence reports
     /// [`crate::DisturbanceCoefficients::NEUTRAL`] everywhere.
     pub disturbance: Option<DisturbanceConfig>,
+    /// Optional deterministic ponded lakes fed into runoff and the water field.
+    ///
+    /// `None` disables the layer entirely: routing applies no discharge
+    /// coefficient, the delta carries no lake record, and the tick is
+    /// bit-identical to the world without the layer. Because a lake can only
+    /// exist inside a depression, a world whose terrain drains everywhere also
+    /// stays bit-identical when the layer is configured, and
+    /// [`LakeConfig::NEUTRAL`] additionally forwards the routed water unchanged
+    /// and evaporates nothing, so only the credited precipitation and the
+    /// basin's own spill remain visible.
+    pub lake: Option<LakeConfig>,
 }
 
 impl WorldSimConfig {
@@ -533,6 +590,7 @@ impl WorldSimConfig {
                 ice: None,
                 population: None,
                 disturbance: None,
+                lake: None,
             })
         }
     }
@@ -590,6 +648,12 @@ impl WorldSimConfig {
         self.disturbance = Some(disturbance);
         self
     }
+
+    /// Enables the deterministic ponded lakes.
+    pub const fn with_lake(mut self, lake: LakeConfig) -> Self {
+        self.lake = Some(lake);
+        self
+    }
 }
 
 impl Default for WorldSimConfig {
@@ -608,6 +672,7 @@ impl Default for WorldSimConfig {
             ice: None,
             population: None,
             disturbance: None,
+            lake: None,
         }
     }
 }
@@ -733,6 +798,25 @@ pub enum SimulationError {
         /// Units the budget admits.
         limit: u64,
     },
+    /// The lake phase needed more than the tick budget admits.
+    ///
+    /// The phase is rejected before any field changes, so a caller that retries
+    /// with a larger [`LakeBudget`] observes the same state. The three dimensions
+    /// are the extracted lake count, the walked cell count and the flood work.
+    LakeBudgetExceeded {
+        /// Budget dimension the lake phase overran.
+        dimension: crate::lake::LakeBudgetDimension,
+        /// Units the phase requires.
+        required: u64,
+        /// Units the budget admits.
+        limit: u64,
+    },
+    /// The lake layer failed for a reason other than its budget.
+    ///
+    /// The basin had no outlet, a level fell outside `bed ..= spill`, a domain
+    /// coordinate had no water cell, or a total did not fit the integer domain.
+    /// The tick is rejected before any field changes.
+    LakeRejected,
 }
 
 impl From<PopulationBudgetExceeded> for SimulationError {
@@ -781,6 +865,28 @@ impl From<WatershedBudgetExceeded> for SimulationError {
             dimension: error.dimension,
             required: error.required,
             limit: error.limit,
+        }
+    }
+}
+
+impl From<LakeBudgetExceeded> for SimulationError {
+    fn from(error: LakeBudgetExceeded) -> Self {
+        Self::LakeBudgetExceeded {
+            dimension: error.dimension,
+            required: error.required,
+            limit: error.limit,
+        }
+    }
+}
+
+impl From<LakeError> for SimulationError {
+    fn from(error: LakeError) -> Self {
+        match error {
+            LakeError::Budget(exceeded) => exceeded.into(),
+            LakeError::LevelOutOfRange { .. }
+            | LakeError::MissingCell { .. }
+            | LakeError::NoOutlet { .. }
+            | LakeError::CountOverflow => Self::LakeRejected,
         }
     }
 }
@@ -1121,6 +1227,42 @@ pub enum SimulationApplyError {
         /// Records the sampled tick produces.
         expected: u32,
     },
+    /// A lake record describes no transition.
+    ///
+    /// The ledger only emits a record for a cell whose water actually changed,
+    /// so a record with equal before and after values cannot be the result of
+    /// the phase it claims to belong to.
+    InvalidLakeRecord(CellCoord),
+    /// Two lake records address the same cell.
+    DuplicateLakeCoordinate(CellCoord),
+    /// Lake records are not in the canonical ascending coordinate order.
+    NonCanonicalLakeOrder {
+        /// Previous record coordinate.
+        previous: CellCoord,
+        /// Current record coordinate.
+        current: CellCoord,
+    },
+    /// A lake record references a cell absent from the receiver's hydrology field.
+    MissingLakeCell(CellCoord),
+    /// A lake record does not start (forward) or end (inverse) at the stored water.
+    ///
+    /// The forward direction requires `before_water` and the inverse direction
+    /// requires `after_water`; either way the record must name the water the
+    /// receiver actually stores, which is how a divergent replay is refused.
+    LakeTransitionMismatch {
+        /// Cell whose water cannot be reproduced.
+        coord: CellCoord,
+        /// Water the record requires.
+        expected: u32,
+        /// Water actually stored.
+        actual: u32,
+    },
+    /// The lake layer of the replayed tick could not be reconstructed.
+    ///
+    /// Replay extracts the basins from the receiver's own pre-tick water field.
+    /// A failure there means the receiver diverged from the sender before the
+    /// delta was applied, so the delta is refused.
+    LakeRejected,
 }
 
 /// Deterministic engine-neutral world simulation owner.
@@ -1244,6 +1386,7 @@ impl WorldSim {
             || self.config.ice.is_some()
             || self.config.population.is_some()
             || self.config.disturbance.is_some()
+            || self.config.lake.is_some()
         {
             Some(self.clone())
         } else {
@@ -1362,6 +1505,20 @@ impl WorldSim {
             )?),
             None => None,
         };
+        // The lakes of the tick are extracted from the same previous-tick water
+        // field the river network reads, and the extraction is admitted before
+        // the tick is published and before any field write. Routing scales its
+        // lake cells by the published set and the ledger phase balances the same
+        // basins afterwards, so both phases read exactly one extraction.
+        let lakes = match self.config.lake {
+            Some(config) => Some(LakeSet::try_extract(
+                &self.hydrology,
+                self.config.active_region,
+                config,
+                budget.lake,
+            )?),
+            None => None,
+        };
         // The snow pack of the tick is derived from this tick's climate and from
         // the pack and water field at the end of the previous tick, and it is
         // admitted before the tick is published and before any field write. The
@@ -1443,6 +1600,7 @@ impl WorldSim {
             }
             None => None,
         };
+        let lake_coefficients = lakes.as_ref().map(LakeSet::route_coefficients);
         let mut retained_water = 0u64;
         self.hydrology.route(
             RouteCoupling {
@@ -1452,6 +1610,7 @@ impl WorldSim {
                 weather: weather.as_ref(),
                 disturbance: disturbance.as_ref(),
                 ice: self.config.ice,
+                lake: lake_coefficients.as_ref(),
                 retained_water: &mut retained_water,
             },
             self.config.active_region,
@@ -1459,6 +1618,30 @@ impl WorldSim {
             &mut dirty,
             &mut delta.flow_deltas,
         );
+        // The lake ledger balances the water standing in the basins of this tick
+        // against the water routing just produced: it credits precipitation,
+        // removes evaporation, and releases the storage above the spill
+        // elevation through the outlet of each basin. The phase admits its whole
+        // write set before it touches a cell, so a rejected tick leaves the water
+        // field bit-identical. `downflow` is reported for attribution only: the
+        // route above already credited it, so it is part of `storage_before`.
+        let lake = match lakes.as_ref() {
+            Some(set) => {
+                let (records, report) = apply_ponding(
+                    set,
+                    &mut self.hydrology,
+                    climate.as_ref(),
+                    &delta.flow_deltas,
+                    budget.lake,
+                )?;
+                for record in &records {
+                    let _ = dirty.try_insert(Region::covering(record.coord, record.coord));
+                }
+                delta.lake_deltas = records;
+                Some(report)
+            }
+            None => None,
+        };
         // The protection of each covered cell is read once, before erosion
         // mutates any field, so the coefficient cannot depend on the mass it
         // protects and the borrow of the pack stays disjoint from the write.
@@ -1665,6 +1848,9 @@ impl WorldSim {
             }
             None => DisturbanceRequirement::ZERO,
         };
+        usage.lake = lake
+            .as_ref()
+            .map_or(LakeRequirement::ZERO, |report| report.requirement);
         Ok(TickReport {
             delta,
             dirty_regions: dirty.into_vec(),
@@ -1678,6 +1864,7 @@ impl WorldSim {
             ice,
             population,
             disturbance,
+            lake,
         })
     }
 
@@ -1821,6 +2008,24 @@ impl WorldSim {
 
         let mut flow_adjustments = BTreeMap::<CellCoord, i64>::new();
         let mut flow_sources = BTreeSet::new();
+        // The lakes of the replayed tick are extracted from the receiver's own
+        // pre-tick water field, exactly like the climate, vegetation, weather and
+        // disturbance samples above: the layer is a pure function of that state,
+        // so replay reaches the same basins and therefore the same routing
+        // coefficients the sender used.
+        let lake_coefficients = match self.config.lake {
+            Some(config) => Some(
+                LakeSet::try_extract(
+                    &self.hydrology,
+                    self.config.active_region,
+                    config,
+                    LakeBudget::unbounded(),
+                )
+                .map_err(|_| SimulationApplyError::LakeRejected)?
+                .route_coefficients(),
+            ),
+            None => None,
+        };
         let mut outgoing = BTreeMap::<CellCoord, u32>::new();
         let mut incoming = BTreeMap::<CellCoord, u32>::new();
         let mut previous_source = None;
@@ -1910,6 +2115,16 @@ impl WorldSim {
                 Some(field) => field.runoff_at(flow.from).apply(available),
                 None => available,
             };
+            // A ponded cell releases only the configured discharge share of its
+            // available water, so replay applies the same coefficient the sender
+            // applied, sampled from the same basins.
+            let available = match lake_coefficients
+                .as_ref()
+                .and_then(|map| map.get(&flow.from).copied())
+            {
+                Some(coefficient) => apply_coefficient(available, coefficient),
+                None => available,
+            };
             let downhill = u32::try_from(
                 i64::from(source.elevation) - i64::from(expected_destination_cell.elevation),
             )
@@ -1962,6 +2177,52 @@ impl WorldSim {
         // later stage reads the water the tick actually routed with.
         for (coord, water) in &melt_supply {
             adjust_water(&mut flow_adjustments, *coord, i64::from(*water))?;
+        }
+        // The lake ledger of the tick is validated against the water the routing
+        // above produced: every record must be unique, in canonical ascending
+        // order, and must name the water its cell held when the ledger started.
+        // The net transition then joins the same adjustment map, so the ledger is
+        // replayed exactly once and in the order the phase emitted it.
+        let mut lake_coordinates = BTreeSet::new();
+        let mut previous_lake = None;
+        for lake in &delta.lake_deltas {
+            if lake.before_water == lake.after_water {
+                return Err(SimulationApplyError::InvalidLakeRecord(lake.coord));
+            }
+            if let Some(previous) = previous_lake
+                && previous >= lake.coord
+            {
+                return Err(SimulationApplyError::NonCanonicalLakeOrder {
+                    previous,
+                    current: lake.coord,
+                });
+            }
+            previous_lake = Some(lake.coord);
+            if !lake_coordinates.insert(lake.coord) {
+                return Err(SimulationApplyError::DuplicateLakeCoordinate(lake.coord));
+            }
+            let cell = self
+                .hydrology
+                .get(lake.coord)
+                .ok_or(SimulationApplyError::MissingLakeCell(lake.coord))?;
+            let water = adjusted_water(
+                cell.water,
+                flow_adjustments.get(&lake.coord).copied().unwrap_or(0),
+            )?;
+            let water =
+                u32::try_from(water).map_err(|_| SimulationApplyError::ArithmeticOverflow)?;
+            if water != lake.before_water {
+                return Err(SimulationApplyError::LakeTransitionMismatch {
+                    coord: lake.coord,
+                    expected: lake.before_water,
+                    actual: water,
+                });
+            }
+            adjust_water(
+                &mut flow_adjustments,
+                lake.coord,
+                i64::from(lake.after_water) - i64::from(lake.before_water),
+            )?;
         }
 
         let mut voxel_coordinates = BTreeSet::new();
@@ -2567,6 +2828,52 @@ impl WorldSim {
             }
             adjust_water(&mut water_adjustments, flow.from, i64::from(flow.amount))?;
             adjust_water(&mut water_adjustments, flow.to, -i64::from(flow.amount))?;
+        }
+        // The lake ledger is reversed with the same net transition it carries:
+        // every record must end at the water the receiver stores, and the
+        // restoration subtracts exactly what the phase added. Records share the
+        // water adjustment map, so the reversal is one pass like the forward
+        // direction.
+        let mut lake_coordinates = BTreeSet::new();
+        let mut previous_lake = None;
+        for lake in &delta.lake_deltas {
+            if lake.before_water == lake.after_water {
+                return Err(SimulationApplyError::InvalidLakeRecord(lake.coord));
+            }
+            if let Some(previous) = previous_lake
+                && previous >= lake.coord
+            {
+                return Err(SimulationApplyError::NonCanonicalLakeOrder {
+                    previous,
+                    current: lake.coord,
+                });
+            }
+            previous_lake = Some(lake.coord);
+            if !lake_coordinates.insert(lake.coord) {
+                return Err(SimulationApplyError::DuplicateLakeCoordinate(lake.coord));
+            }
+            let cell = self
+                .hydrology
+                .get(lake.coord)
+                .ok_or(SimulationApplyError::MissingLakeCell(lake.coord))?;
+            let water = adjusted_water(
+                cell.water,
+                water_adjustments.get(&lake.coord).copied().unwrap_or(0),
+            )?;
+            let water =
+                u32::try_from(water).map_err(|_| SimulationApplyError::ArithmeticOverflow)?;
+            if water != lake.after_water {
+                return Err(SimulationApplyError::LakeTransitionMismatch {
+                    coord: lake.coord,
+                    expected: lake.after_water,
+                    actual: water,
+                });
+            }
+            adjust_water(
+                &mut water_adjustments,
+                lake.coord,
+                i64::from(lake.before_water) - i64::from(lake.after_water),
+            )?;
         }
 
         let mut voxel_coordinates = BTreeSet::new();

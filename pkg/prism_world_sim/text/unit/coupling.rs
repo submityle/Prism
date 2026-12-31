@@ -112,6 +112,7 @@ fn tick(sim: &mut WorldSim, budget: TickBudget) -> TickReport {
         ice: None,
         population: None,
         disturbance: None,
+        lake: None,
     })
 }
 

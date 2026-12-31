@@ -5,13 +5,14 @@ use crate::cryosphere::{IceDelta, SnowDelta};
 use crate::disturbance::{DisturbanceDelta, DisturbanceKind, DISTURBANCE_ENTRY_BYTES};
 use crate::ecology::EcologyDelta;
 use crate::hydrology::FlowDelta;
+use crate::lake::{LakeDelta, LAKE_ENTRY_BYTES};
 use crate::population::{PopulationDelta, Species, POPULATION_CEILING, POPULATION_ENTRY_BYTES};
 use crate::sim::SimulationDelta;
 use crate::types::CellCoord;
 use crate::voxel::{FragmentDelta, VoxelDelta};
 
 const MAGIC: [u8; 4] = *b"PWSM";
-const VERSION: u16 = 5;
+const VERSION: u16 = 6;
 
 /// Stable binary codec failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,6 +62,7 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
         delta.ice_deltas.len(),
         delta.population_deltas.len(),
         delta.disturbance_deltas.len(),
+        delta.lake_deltas.len(),
     ];
     for count in counts {
         u32::try_from(count).map_err(|_| CodecError::CountOverflow)?;
@@ -101,6 +103,21 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
             return Err(CodecError::InvalidRecord);
         }
     }
+    // The lake ledger only emits a record for a cell whose water really moved,
+    // and it emits the records in the canonical ascending coordinate order its
+    // replay validates, so both properties are part of the stream.
+    let mut previous_lake: Option<CellCoord> = None;
+    for item in &delta.lake_deltas {
+        if item.before_water == item.after_water {
+            return Err(CodecError::InvalidRecord);
+        }
+        if let Some(previous) = previous_lake
+            && previous >= item.coord
+        {
+            return Err(CodecError::InvalidRecord);
+        }
+        previous_lake = Some(item.coord);
+    }
     let mut output = Vec::new();
     output.extend_from_slice(&MAGIC);
     put_u16(&mut output, VERSION);
@@ -113,6 +130,7 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
     put_u32(&mut output, delta.ice_deltas.len() as u32);
     put_u32(&mut output, delta.population_deltas.len() as u32);
     put_u32(&mut output, delta.disturbance_deltas.len() as u32);
+    put_u32(&mut output, delta.lake_deltas.len() as u32);
     for item in &delta.voxel_deltas {
         put_coord(&mut output, item.coord);
         put_u16(&mut output, item.material);
@@ -179,6 +197,11 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
         put_u16(&mut output, item.before_fertility);
         put_u16(&mut output, item.after_fertility);
     }
+    for item in &delta.lake_deltas {
+        put_coord(&mut output, item.coord);
+        put_u32(&mut output, item.before_water);
+        put_u32(&mut output, item.after_water);
+    }
     Ok(output)
 }
 
@@ -211,6 +234,7 @@ pub fn decode_delta_with_limits(
     let ice_count = reader.count(36)?;
     let population_count = reader.count(POPULATION_ENTRY_BYTES as usize)?;
     let disturbance_count = reader.count(DISTURBANCE_ENTRY_BYTES as usize)?;
+    let lake_count = reader.count(LAKE_ENTRY_BYTES)?;
     let total = voxel_count
         .checked_add(fragment_count)
         .and_then(|count| count.checked_add(flow_count))
@@ -219,6 +243,7 @@ pub fn decode_delta_with_limits(
         .and_then(|count| count.checked_add(ice_count))
         .and_then(|count| count.checked_add(population_count))
         .and_then(|count| count.checked_add(disturbance_count))
+        .and_then(|count| count.checked_add(lake_count))
         .ok_or(CodecError::CountOverflow)?;
     if total > limits.max_records {
         return Err(CodecError::SizeLimit);
@@ -233,6 +258,7 @@ pub fn decode_delta_with_limits(
         ice_deltas: Vec::with_capacity(ice_count),
         population_deltas: Vec::with_capacity(population_count),
         disturbance_deltas: Vec::with_capacity(disturbance_count),
+        lake_deltas: Vec::with_capacity(lake_count),
     };
     for _ in 0..voxel_count {
         let coord = reader.coord()?;
@@ -382,6 +408,26 @@ pub fn decode_delta_with_limits(
             after_fertility,
         });
     }
+    for _ in 0..lake_count {
+        let coord = reader.coord()?;
+        let before_water = reader.u32()?;
+        let after_water = reader.u32()?;
+        // A record that names no transition, or that breaks the canonical order,
+        // is not a ledger record and is refused before it reaches the delta.
+        if before_water == after_water {
+            return Err(CodecError::InvalidRecord);
+        }
+        if let Some(previous) = delta.lake_deltas.last()
+            && previous.coord >= coord
+        {
+            return Err(CodecError::InvalidRecord);
+        }
+        delta.lake_deltas.push(LakeDelta {
+            coord,
+            before_water,
+            after_water,
+        });
+    }
     if reader.offset != input.len() {
         return Err(CodecError::TrailingBytes);
     }
@@ -497,6 +543,7 @@ fn put_coord(output: &mut Vec<u8>, value: CellCoord) {
 mod tests {
     use super::*;
     use crate::cryosphere::{IceDelta, SnowDelta};
+    use crate::lake::LakeDelta;
     use crate::sim::SimulationDelta;
     use alloc::vec;
 
@@ -567,6 +614,11 @@ mod tests {
                 after_biomass: 0,
                 before_fertility: 60_000,
                 after_fertility: 60_512,
+            }],
+            lake_deltas: vec![LakeDelta {
+                coord: CellCoord::new(3, 0, 1),
+                before_water: 40,
+                after_water: 45,
             }],
         };
         let encoded = encode_delta(&delta).unwrap();
