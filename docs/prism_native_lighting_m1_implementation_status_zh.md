@@ -1192,3 +1192,44 @@ bounds 只影响剔除包围盒 —— 想"把遮挡体挪走"必须改顶点，
   即阴影镜像落在接收者另一侧。新测试逐面比矩阵与解析投影（uv 与深度各 1e-4）。
 - 21 条 D1：面选择/并列/退化、右手三轴、uv 覆盖 9³ 网格 702 点、near/far 拒绝、
   深度单调与往返、bias 上限、遮挡 oracle 与 bias 吸收接触遮挡体。
+
+## §34 GI 击点直射的阴影：为什么不能"顺手接上"（2026-12-31 设计笔记）
+
+§14.2 已经说过：击点的直射项是**解析的**（`gi_incident_diffuse_radiance`），
+`visibility` 直接取发布值，没有阴影射线。想让它有阴影，需要三件互相牵制的事，
+所以单独记一份设计而不是塞进某一轮：
+
+### 34.1 数据从哪来
+
+击点求值发生在 `shaders/native_gi_material_evaluator.wesl` 的 LIT/NPR 循环里，
+**不在** trace 的 compute shader 里（trace 只有 5 个 storage buffer、没有任何光照代码）。
+所以阴影只能在 evaluator 侧采样，需要：
+
+| 需要 | 现状 | 结论 |
+| --- | --- | --- |
+| shadow atlas 深度图（`texture_depth_2d_array`） | atlas 只绑在 composite 的 group 3 | 新增 **1 个采样纹理**绑定；可移植下限 `max_sampled_textures_per_shader_stage = 16`，evaluator 当前只占 3（材质行纹理、bindless 数组、VT 页表），装得下 |
+| 比较采样器 | composite 用 `textureSampleCompareLevel` | 新增 **1 个 `sampler_comparison`**；采样器下限同样是 16 |
+| 槽位表 + 逆投影矩阵 | 在 `ShadowUniforms`（1040 B）与 `array<mat4x4, 32>` 里，属于 shadow 模块 | **不能**新增 storage（可移植 storage 已 8/8、带树 9）。走既有扩展机制：`incident_lighting.rs` 的**执行表后缀**（`MAGIC` 头 + 三张灯表），把影子槽表与矩阵按同样风格追加，header 的 reserved word 或 count 位扩一位表示"带影子" |
+
+后缀路线的额外好处：`validate()` 已经在那里做 fail-closed 校验，加"带影子"这一个 mode
+比新增绑定组更接近现有结构。
+
+### 34.2 语义上的两个非局部后果
+
+1. **history 必须失效**：GI 的 radiance 里现在含"被遮挡的比例"，遮挡体移动而灯不动时
+   `light_scene_epoch` 不变。要么把遮挡变化并进 scene epoch（贵：任何几何变动都清历史），
+   要么只对"遮挡体集合的 epoch"（每帧 shadow planner 会重建 layer_mask，可用它当签名）。
+2. **成本与预算**：每个击点每盏灯一次 atlas 采样。当前 1024 灯上限下不可能全做，
+   现实做法是"只对**最近 N 盏**做"，N 由按 tile 的 cull 结果给出（cull 已经把最近的灯
+   排进 token 表）—— 这也是 cull 与 GI 第一次真正对接的地方。
+
+### 34.3 为什么不与点光 cube 同轮做
+
+点光 cube（§33.6）会把 `SHADOW_UNIFORM_BYTES` 从 1040 改到 1232、层数 32→38。
+如果 GI 侧同时按今天的 1040/32 写死后缀布局与面索引，下一笔提交就要重做一遍。
+所以顺序是：点光 cube 落库 → 后缀布局定稿（含点光六面）→ GI 侧接采样。
+
+### 34.4 判定
+
+在点光 cube 与后缀布局定稿之前，GI 击点直射的 `visibility` **保持发布值**，
+本文档与 §14.2 一致地把它记成"已知缺口"，而不是当作 bug 去追。
