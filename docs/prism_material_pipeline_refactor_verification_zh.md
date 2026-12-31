@@ -4864,9 +4864,10 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test -p prism_editor_app --lib` | **154 passed / 0 failed**（基线 152） |
+| `cargo test -p prism_editor_app --lib` | **155 passed / 0 failed**（基线 152；+2 删层、+1 介质视图重排） |
 | `material_panel_deletes_a_layer_from_the_graph_view_and_keeps_the_neighbour` | 通过：无选中只报错、删除后邻居选中、revision +1、dirty、undo 复原 |
 | `material_panel_refuses_to_empty_the_stack` | 通过：单层栈删除被拒，revision/dirty/文档快照均不变 |
+| `material_panel_reorders_from_the_medium_view_with_the_same_contract` | 通过：无选中报 `select a layer before moving it`；从介质视图下移 `coat` 后顺序为 `["base","coat"]`、身份不变、revision +1、视图不变 |
 
 8.98.2 说明
 

@@ -80,6 +80,11 @@ const GRAPH_DOWN_KEY: &str = "material:view:graph:down";
 const GRAPH_DELETE_KEY: &str = "material:view:graph:delete";
 /// Medium-view deletion of the selected layer, same contract as the graph one.
 const MEDIUM_DELETE_KEY: &str = "material:view:medium:delete";
+/// Medium-view reorder actions. Ordering is a stack property, not a graph one,
+/// so the medium view offers the same move as the graph view; both go through
+/// the same workbench edit and keep the layer identity.
+const MEDIUM_UP_KEY: &str = "material:view:medium:up";
+const MEDIUM_DOWN_KEY: &str = "material:view:medium:down";
 /// Medium-view step actions. Each one is a normal stack edit of the selected
 /// layer's medium, so it bumps the revision, dirties the stack, stales a
 /// recorded validation and enters the undo history.
@@ -970,7 +975,7 @@ impl MaterialLayerStackPanel {
     /// boundary in the status line without touching the document.
     fn graph_move(&mut self, up: bool) -> Result<(), String> {
         let Some(id) = self.selected_layer_id() else {
-            self.status = "error: select a layer in the graph view before moving it".to_owned();
+            self.status = "error: select a layer before moving it".to_owned();
             return Ok(());
         };
         self.move_layer(&id, up)
@@ -1823,6 +1828,8 @@ impl MaterialLayerStackPanel {
             (MEDIUM_ABSORPTION_UP_KEY, "Absorb +", 84.0),
             (MEDIUM_THICKNESS_DOWN_KEY, "Thick -", 76.0),
             (MEDIUM_THICKNESS_UP_KEY, "Thick +", 76.0),
+            (MEDIUM_UP_KEY, "Move up", 76.0),
+            (MEDIUM_DOWN_KEY, "Move down", 84.0),
         ] {
             step_row = step_row.child(button(key, label, width));
             bindings.push((key.to_owned(), UiTrigger::Activate));
@@ -2561,6 +2568,8 @@ impl DesktopPanel for MaterialLayerStackPanel {
             GRAPH_DOWN_KEY => Action::GraphDown,
             GRAPH_DELETE_KEY => Action::GraphDelete,
             MEDIUM_DELETE_KEY => Action::GraphDelete,
+            MEDIUM_UP_KEY => Action::GraphUp,
+            MEDIUM_DOWN_KEY => Action::GraphDown,
             MEDIUM_SCATTERING_UP_KEY => Action::MediumScatteringUp,
             MEDIUM_SCATTERING_DOWN_KEY => Action::MediumScatteringDown,
             MEDIUM_ABSORPTION_UP_KEY => Action::MediumAbsorptionUp,

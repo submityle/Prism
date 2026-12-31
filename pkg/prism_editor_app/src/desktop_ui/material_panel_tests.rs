@@ -2700,7 +2700,7 @@ fn material_panel_graph_reorder_out_of_range_leaves_document_and_reports() {
         .unwrap();
     assert_eq!(
         panel.status(),
-        "error: select a layer in the graph view before moving it"
+        "error: select a layer before moving it"
     );
     assert_eq!(panel.workbench().revision(), revision);
 
@@ -3268,4 +3268,41 @@ fn material_panel_refuses_to_empty_the_stack() {
     assert_eq!(panel.workbench().revision(), revision);
     assert!(!panel.workbench().is_dirty());
     assert_eq!(format!("{:?}", panel.layer_stack().unwrap()), before);
+}
+
+#[test]
+fn material_panel_reorders_from_the_medium_view_with_the_same_contract() {
+    // Ordering is a stack property: the medium view exposes the same move, with
+    // the same out-of-range reporting and the same identity-preserving edit.
+    let mut panel = panel();
+    switch_to(&mut panel, MaterialPanelView::Medium);
+    let revision = panel.workbench().revision();
+
+    panel
+        .event("material:view:medium:up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.status(), "error: select a layer before moving it");
+    assert_eq!(panel.workbench().revision(), revision);
+
+    let coat_identity = panel
+        .layer_stack()
+        .unwrap()
+        .layer("coat")
+        .unwrap()
+        .identity();
+    panel
+        .event("material:view:medium:select:coat", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:view:medium:down", &UiEvent::Activate)
+        .unwrap();
+    let stack = panel.layer_stack().unwrap();
+    assert_eq!(
+        stack.layers().iter().map(|layer| layer.id()).collect::<Vec<_>>(),
+        ["base", "coat"]
+    );
+    // The move keeps the identity, so a state binding on the layer follows it.
+    assert_eq!(stack.layer("coat").unwrap().identity(), coat_identity);
+    assert_eq!(panel.workbench().revision(), revision + 1);
+    assert_eq!(panel.view(), MaterialPanelView::Medium);
 }
