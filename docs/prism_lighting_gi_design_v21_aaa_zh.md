@@ -460,38 +460,50 @@ Device recovery：停止新提交 → 隔离旧 generation → 创建设备与 c
 
 实施必须纵向切片，每阶段跑相应真实入口并保存 artifact；未通过退出门不能把后续阶段标 Done。允许旧生产路径在阶段间短期显式 selection，但不能自动混跑产生两套真值。公开资产格式与捕获文件的迁移要另设 schema migration，不以破坏 Rust API 为由丢数据。
 
-### 14.1 当前仓库观察（源码已更新，验证仍待完成）
+### 14.1 当前仓库观察（截至 2026-12-30 检查点）
 
-截至 2026-10-21 的源码检查，queue 已从无身份的扁平 work list 改为消费已配对的 per-camera visibility view；当前可确认的调用链是：
+> 本节写于 2026-10-21，当时的结论是"源码已更新，验证仍待完成"。2026-12-31 按实施状态记录的 §9–§31 重写：多视图 per-view 资源、真实 surface、direct/shadow/GI 主链与 D2 证据都已成立；compact surface profile、SDR/HDR 协商、虚拟阴影仍不成立。
+
+当前可确认的调用链：
 
 ```text
 PrismCamera / PrismFrustum
-  -> PrismRenderScene per-camera culling
-  -> ExtractedVisibilityViews<Entity, { view, SurfaceView, work }>
-  -> fill_queues(仅准入唯一且 camera / SurfaceView 快照匹配的 view，消费该 view.work)
-  -> RenderQueues / record（尚无 camera/view key；当前只允许单 view）
-  -> execute_frame / target_graph（单个 RenderTarget）
-  -> 单目标 GBuffer/HDR 与 readback
+  -> per-camera culling -> ExtractedVisibilityViews
+  -> fill_queues（admission 仍是三重一致：view/surface 数量、camera Entity、SurfaceView 快照）
+  -> SurfaceViewQueues / SurfaceViewTargets（key = camera + output + extent，按 device generation 隔离）
+  -> prepare_surface_view_graph_with_view_traces（每 view 各自的 trace；缺 trace 的 view 不跑 GI，也不借别人的）
+  -> composite（direct + shadow + GI 上采样 + reflection）-> HDR Rgba16Float
+  -> AOV/EXR（仅整帧单 view）或 GPU readback
 ```
 
-当前 queue admission 已验证 visibility view 与 surface view 数量均恰为一个、完整 camera `Entity` 相同、`SurfaceView` 快照完全一致，然后仅消费该 view 自己的 `work`；缺失、多视图或快照不匹配时 fail closed 并保留结构化拒绝原因。这消除了“单个 surface view 配上来源不明的全局 work”这一错配风险，但不等于多视图渲染：`RenderQueues::record` 仍没有 view key，`execute_frame` 仍只为一个 `RenderTarget` 建图，camera-to-target/output 映射、viewport 到 raster pass 的完整链路及 per-view target/history generation 仍未贯通。不得把多相机 work 合并后交给这一单 view recorder。
+- **多视图已贯通，不再是单 view**：`MAX_TRACED_VIEWS = 4`（`pkg/prism_render_app/src/lighting_trace_gpu/gi_views.rs:107`），超预算记 `SkippedBudget(ViewCount|RayCount)` 而非静默降级；每 view 有自己的 trace slot、target 与 history（`pkg/prism_render_app/src/surface_view_targets.rs:227`）。`RenderQueues::record` 仍不带 view key（`pkg/prism_render_app/src/queue.rs:1243`），所以 per-view 隔离由 `SurfaceViewQueues`/`SurfaceViewTargets` 承担，不是由 queue recorder 承担。
+- **surface 仍不是 compact profile**：`pkg/prism_render_app/src/target.rs:40-66` 是 10 张颜色平面（3 张 position + normal / albedo / surface_id / surface_data / material a·b·c），motion 单独走 `TAA_MOTION_FORMAT`（`target.rs:94`）。这与 §6.2「禁止存储高精度 world position 作为默认冗余」相反，是未完成的格式决策，不是实现细节。
+- **direct + shadow**：composite 逐像素求值；方向光走级联 + PCSS 变核，区域光走 atlas 追加层 + PCSS + 按形状 tap（状态记录 §14.1、§15、§28、§30）。点光与聚光的阴影仍未接：`pkg/prism_render_app/src/shadow/mod.rs:1` 自述只服务方向光。
+- **reflection**：CPU 按 reference 的求和顺序烘焙、GPU 做 split-sum，白炉 0.99975~0.99994（状态记录 §9.2 第 2 条）。
+- **GI**：GPU 软件 BVH trace + 按 stable surface id 的 temporal + P2 cell + P3 双边上采样 + 可选三级 à-trous；cell 与 denoise 两条都默认关（`pkg/prism_render_app/src/plugin.rs:172`、`:195`）。
+- **输出**：EXR 无压缩、无多 part、无 deep；窗口呈现路径不导出 AOV（`pkg/prism_render_app/src/aov/exr.rs:229`；状态记录 §11.1）。
 
-下一步为 queue/record/target/output 建立 generation-safe 的 view key 与独立资源映射；在开放多个 view 前，先完成真实 GBuffer/material/motion、GPU readback oracle，以及不同相机、可见集、viewport、target 的隔离测试。surface provider 与 native camera/visibility extraction 虽已有代码，queue admission 与多视图拒绝也已写入源码，但这些近期改动尚无完整构建/测试通过证据；target/provider 实际仍为六颜色附件，未达到本设计的 compact profile；真实材质采样与 GPU surface raster/readback 尚无证据。lighting/shadow/GI 算法文件存在，不等同默认 graph 已集成或最终像素正确。
+因此 M 阶段的实际位置是：M1 的退出门（真实 surface、GPU readback、multi-view/resize）在状态记录里都有对应证据（`--lib` 1426/0（1 ignored）、`--tests` 全部二进制 0 failed，见状态记录 §9.1、§12.2，数字口径为 2026-12-30 末次全量）；M2 的 directional 与 area 阴影、HDR 回读有 D2，点/聚光阴影欠着；M3 的八类语义未覆盖（胶囊无阴影槽，盘/线形不进 incident）；M4/M5 有切片；M6 只有 tile 剔除与尚未合并的树，自适应质量未接；M7/M8 未开始。
 
-因此 M1 仍是当前生产准入门：当前单视图 queue admission 是正确性闸门，不是生产照明闭环，也不是 multi-view 完成。不得跳过真实材质绑定与 GPU readback 去宣称 direct/GI 生产闭环；共享 `target` 或并行 worktree 的清理/构建需先确认不会破坏其他任务。
+### 14.2 Direct/GI GPU 主链核对（已构建，按 D 级记账）
 
-### 14.2 Direct/GI GPU 主链核对（静态检查，未构建）
+> 本节原写"静态检查，未构建"，结论是 `Experimental / Unverified`。2026-12-31 改写：主链已在真 Metal 上提交并回读，下面按"已成立 / 仍不成立"分列。
 
-当前 `pkg/prism_render_app/src/lighting_gpu.rs` 已把方向灯、点/聚光与面光的 diffuse 评价片段拼接到 per-pixel composite shader；composite 直接读取 GBuffer 位置、法线、反照率，并将 `surface_id` 仅作为无效像素标记用于 direct 路径。`frame.rs` 的独立 direct-output dispatch 已移除：直射在 composite 中按像素计算，GI 保留单独 dispatch，graph 统计按实际 pass 计数。Direct-only pass admission 不再要求 host GI surface 列表非空。上述是源码结构，不是已运行证明。
+已成立（有提交、回读与数值断言）：
 
-仍有以下实现/证据缺口：
+- WGSL 声明、composite body 与 Rust group/binding 顺序不再是"待构建验证"的未知项：`evaluator_binding_contract_matches_portable_and_bindless_descriptors` 把可移植下限 8 与上限 ≥9 两组绑定期望逐项写出（状态记录 §16.6）。
+- direct 已不是 Lambert 原型：composite 走 `composite_principled_pre`（OpenPBR），HDR `Rgba16Float` 回读断言在 `pkg/prism_render_app/tests/native_nonempty_lifecycle_acceptance.rs`。
+- GI 命中点直射按 incident 表求值，方向光、点光、矩形区域光三档都有对拍；Metal 与产品 CPU OpenPBR 的最差相对误差 2.38e-7（状态记录 §14.2、§26.4）。
+- `gi[surface_id]` 不再"默认当作稠密数组下标"：历史按 `(view lane, stable surface id)` 对齐并校验 `HistoryEpochs`，相机 cut 不作废累积（状态记录 §10.1）。
 
-- WGSL 公共声明、composite body 与 Rust group/binding 顺序目前在源码中已对齐，但 shader module 创建、pipeline 创建和跨后端布局仍未通过构建/GPU 验证；任何运行时 ABI 结论仍待证。
-- 当前直射是 Lambert diffuse 原型，不是完整 GGX/PBR；灯记录里的 visibility 标量不代表 shadow provider 已接入。per-pixel 对所有 admitted light 做线性遍历，面光每灯还采样四次，复杂度随像素数×灯数增长；这只能用于小规模正确性切片，不能作为 AAA many-light 路径或性能结论。生产 many-light 必须接入 tile/cluster light lists 或有明确质量/误差控制的采样路径，并与相同 reference 对照。
-- GI shader 仍通过 `surface_id` 访问 `gi[surface_id]`。必须证明该值与 GI 输出槽位一一对应且具有代际安全，或在 GBuffer identity 与紧凑 GI slot 之间引入显式映射；不能把材质/表面身份默认当作稠密数组下标。
-- 本轮没有由成功构建、shader/pipeline 创建、真实 GPU HDR 回读或 CPU oracle 对照证明上述路径可用。因此此代码状态只能记为 `Experimental / Unverified`，不能作为 M2 完成证据。
+仍不成立：
 
-Direct 的退出门：统一 shader source 组装与 Rust/WGSL ABI；以真实 GBuffer 像素计算并读回 HDR；覆盖方向光解析值、不同/越界 surface ID、无覆盖背景、无效法线/位置及 direct-only 空 host-surface 情况；用 CPU oracle 校验；再证明 canonical `LightScene` 更新能沿同一帧 revision 到达这些像素。GI 单独验证稳定 surface identity、候选映射与能量域。以上像素闭环通过前，文件存在、shader 字符串或 compute dispatch 均不代表生产照明已接通。
+- **复杂度仍随像素数 × 灯数增长**：tile 剔除只覆盖有距离窗的 punctual，directional 与 area 不进剔除；light tree 只服务 GI 命中点、不进 composite（状态记录 §12.1、§17.5、§23）。
+- **没有 GPU 计时**：`pkg/prism_render_app/src/stats.rs:138-139` 明写不含 GPU 时间戳，`latest_gpu_time_ms` 恒 `None`；"变快了"只能靠 pass/tap 计数间接表示。
+- **AOV 阴影仍是逐像素平均标量**，无法回答单灯遮挡（状态记录 §18.4）。
+- **证据等级**：主链现在是 D2（提交 + 回读 + oracle），不是 D0；D3/D4（场景序列、平台 envelope、GPU 分位数）没有。
+
+Direct 的退出门因此缩小为四项：点/聚光阴影、区域光解析立体角与击点 shadow ray、AOV 逐灯可见度、EXR 压缩与多 part。四项都在状态记录 §32.1 里带行号列出。文件存在、shader 字符串或 compute dispatch 依旧不算证据。
 
 ## 15. 质量、性能和生产准入
 

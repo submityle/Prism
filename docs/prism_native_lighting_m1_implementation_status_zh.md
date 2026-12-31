@@ -115,11 +115,13 @@
 
 ### 8.3 仍然缺失（不得当作已完成）
 
+> **SUPERSEDED**：见 §9.2、§10、§14.1、§26（五条全部接线：shadow、reflection、GI per-view 见 §9.2 第 1–3 条，temporal 见 §10.1，AOV/EXR 见 §10.2 与 §14.1）。下列正文是 2026-12-29 的当时状态，保留作证据。
+
 1. **shadow 只有 CPU 合同**：`pkg/prism_render_architecture/src/lighting/shadow.rs:1-5` 自述"before it is wired into the render graph"；render app 没有 cascade/shadow-map pass，composite 只吃标量 `light.visibility`(`lighting_gpu.rs:992`)。
-2. **reflection 通道恒 0**：`lighting_gpu.rs:1061-1066` 第三实参写死 `vec3<f32>(0.0)`，composite 未绑定 env/IBL；`ProbeSplitSum` 目前只有 CPU reference provider。
-3. **GI 只服务首个光照相机**：`frame/surface_views.rs:294-297` 对后续 view 强制 `pass.run_gi=false`，trace 资源仍是单个共享实例。
-4. **无 temporal 复用与降噪**：两个 GPU 光照文件都没有 history 命中。
-5. **无正式 AOV 导出**；`target.rs:90` 只有 64B/px 的 response 中间产物。
+2. **reflection 通道恒 0**（当时状态）：`lighting_gpu.rs:1061-1066` 第三实参写死 `vec3<f32>(0.0)`，composite 未绑定 env/IBL；`ProbeSplitSum` 目前只有 CPU reference provider。
+3. **GI 只服务首个光照相机**（当时状态）：`frame/surface_views.rs:294-297` 对后续 view 强制 `pass.run_gi=false`，trace 资源仍是单个共享实例。
+4. **无 temporal 复用与降噪**（当时状态）：两个 GPU 光照文件都没有 history 命中。
+5. **无正式 AOV 导出**（当时状态）；`target.rs:90` 只有 64B/px 的 response 中间产物。
 
 ### 8.4 provider 注册表已扩容，contract 测试未跟上
 
@@ -190,6 +192,8 @@
 
 ### 10.2 AOV 与 EXR 导出
 
+> **SUPERSEDED（末条"已知限制"）**：见 §11.1（`AovCapture::admit()` 的逐 composite 决策已删，改为每张输出图决策一次，`InconsistentLighting` 不再触发）。
+
 - **通道集**（`pkg/prism_render_app/src/aov.rs:65-110`）：`DirectDiffuse`、`DirectSpecular`、`Indirect`、`Reflection`、`Transmission`、`Emission`、`ShadowVisibility`。前六个的 RGB 之和**恰好**等于合成 HDR（`AovChannel::RADIANCE`）；`ShadowVisibility` 是标量（红通道复制到 RGB）。注意 `DirectDiffuse`/`DirectSpecular` 是复合里那一个 direct 值按介质 slab 能量做的**能量拆分**，不是逐 lobe 的 BSDF 求值（注释已写明）。
 - **GPU 布局**：`group 1 binding 8` 的 storage texture，行带堆叠成单张 `(width, 7 * height)` 的 `Rgba16Float`（`AovChannel::COUNT` 层）。选这个位置是因为它是 `composite_target_layout` 里唯一的空洞，且是 storage **texture** 而非 buffer，所以 `composite_storage_buffer_count`（row=8 / bindless=9）两条预算合同一字未改。上限：`7 * height ≤ 16384` ⇒ 高度 > 2340 无法捕获（`AovTarget::new` 返回 `None`，显式而非静默）。
 - **EXR**：零依赖 writer/reader（`pkg/prism_render_app/src/aov/exr.rs`），FLOAT 数据、magic `0x01312f76`、version 2、8 个必需属性、25 个 channel、扫描线偏移表；拒绝错 magic / multipart / deep / 压缩 / 截断 / 空尺寸。`AovSet::{encode_exr, decode_exr, write_exr, read_exr, from_stacked_planes, to_stacked_planes}`。
@@ -217,10 +221,12 @@
 
 ### 10.5 下一阶段门
 
+> **SUPERSEDED（第 3、4 条）**：见 §29（GI 空域降噪已落地，默认关）与 §14.1/§15/§28/§30（区域光阴影已进 atlas，并有 PCSS 变核与按形状铺 tap）。第 1 条由 §11.1 关闭；第 2 条只部分关闭（§12.1 tile 剔除、§17 树剪枝，两者未合并）。
+
 1. **AOV 解锁 per-view**：把 AOV 目标穿过 `target_pass_for_view`，整帧统一变体；`lit_views > 1` 时显式拒绝捕获（每个 view 各有自己的 target，AOV 栈只能服务一个）。验收：开启 `with_aov_output` 的完整生产帧写出 EXR，通道和 == combined（1e-3 + 1%），且关闭时逐位不变。
 2. **many-light**：>64 光源时的候选聚类与重要性采样（今天每 surface 候选上限 64、`LightTables` 线性遍历，area 光 rect/disk/capsule 只有解析积分）。验收：>1024 灯时参考图与耗时都不退化，超预算走显式状态而非静默。
-3. **GI 降噪与 AOV 的 indirect 通道**：今天 indirect 通道在 `run_gi == true` 时未单独验证；temporal 之外还没有空间滤波。
-4. **区域光阴影**：只有 directional 级联；area 光仍走标量 `light.visibility`。
+3. **GI 降噪与 AOV 的 indirect 通道**（空间滤波已由 §29 补上，默认关；AOV indirect 通道仍未单独验证）：今天 indirect 通道在 `run_gi == true` 时未单独验证；temporal 之外还没有空间滤波。
+4. **区域光阴影**（已被 §14.1/§15/§28/§30 取代：area 光已进 atlas，有 PCSS 变核与按形状 tap）：只有 directional 级联；area 光仍走标量 `light.visibility`。
 
 ## 11. 2026-12-30 检查点（三）：AOV 端到端、区域光阴影策略、光源层次
 
@@ -236,19 +242,25 @@
 
 ### 11.2 区域光软阴影：策略与 CPU 参考已定案，GPU 侧未接线
 
+> **SUPERSEDED**：见 §14.1、§15、§28、§30（区域光阴影已接线：atlas 追加层、零新增绑定、PCSS 变核、三种轮廓、按形状铺 tap）。本文的"未接线"是当时状态。
+
 - 新文件 `pkg/prism_render_architecture/src/lighting/shadow_area.rs`（`97ceef5abd`）把"区域光阴影"变成可验收的合同，而不是等待实现的模糊愿望：`AreaLightShape { kind: Rect | Disk | Capsule, center, normal, right, up, half_extent, length }`（`orthonormal()`、`bounds()`、`area()`、`emitter_radius()`）、`Occluder { min, max }`、`penumbra_width(radius, blocker_distance, receiver_distance)`（PCSS：`radius * (receiver - blocker) / blocker`，接触为 0，上限 `4 * radius`，非有限入参返回 0）、`area_sample_uv` / `area_sample_position`（分层网格 + 黄金比抖动；disk 同心映射、capsule 沿轴）、`solid_angle_pdf`、`area_visibility_reference(...)`（按 `cos · solid-angle` 加权的可见比例）、`blocker_search_offsets`（黄金角螺旋）、`ray_blocked` / `ray_hits_box`（slab 测试，零厚度也拦）。
 - 语义选择：可见比例按**立体角**加权而不是均匀平均（均匀平均会让掠射采样过度代表），所以 oracle 与未来 GPU 实现的比较对象是同一个量。`cargo test -p prism_render_architecture --lib` = 11917/0（含 14 条 D1）。
-- **未接线**：composite 今天对 area 光仍用标量 `light.visibility`；没有区域光阴影图、没有 blocker search 的 GPU 版本、没有预算/降级策略。要落 GPU，最小可行路径是「面光源中心深度图 + PCSS 核 + `area_visibility_reference` 作为 D1 对拍」。
+- **未接线**（当时状态，§14.1 起已接线）：composite 今天对 area 光仍用标量 `light.visibility`；没有区域光阴影图、没有 blocker search 的 GPU 版本、没有预算/降级策略。要落 GPU，最小可行路径是「面光源中心深度图 + PCSS 核 + `area_visibility_reference` 作为 D1 对拍」。
 
 ### 11.3 光源层次（many-light 地基）：CPU oracle 已落地，未接进 GI
+
+> **SUPERSEDED**：见 §13、§16、§17（GPU twin 的字节布局与共享遍历、接进 GI evaluator、P1 让剪枝生效）。
 
 - 新文件 `pkg/prism_render_architecture/src/lighting/light_tree.rs`（`19729210b2`）：`LIGHT_TREE_LEAF_SIZE = 32`、`LightTreeSource` / `LightTreeLeaf` / `LightTreeNode` / `LightTree` / `LightTreeStats`、`build_light_tree(&[LightTreeSource]) -> Result<LightTree, LightTreeError>`（最长 AABB 轴 + power 加权中位数，切点量化到 32 的整数倍，确定性可复现）、`sample_light(tree, point, normal, budget, seed, visit_budget) -> LightSelection`。
 - 与既有 `stochastic::select_tile_lights` 的语义**逐字节一致**：同一个 `splitmix64` / `hash3` / `unit_f32`、同一套"剩余候选 ≤ budget 时走 exact、weight = 1"的约定、重要性 `power / max(d², 1e-4)`、weight `S / (K · importance)`、重复 draw 用 `BTreeMap` 合并、输出按光源序号升序；`sampled_weights_match_stochastic_tile_selection` 用 `to_bits()` 逐位对拍。`visit_budget` 超限返回 `SkippedBudget(VisitBudget)` 而不是静默截断（截断会引入偏差）。
 - 实测规模（`three_thousand_lights_scale_is_compact`，值已写进断言）：3072 灯 → 191 节点（36 B）、96 个 leaf 块、3072 条 24 B 的 leaf 记录，合计 **80604 B ≈ 78.7 KiB ≈ 26 B/灯**、depth 7。**此前 §10.5 写的"~9 KiB / 3072 灯"是错的**：它把 96 个 leaf 块当成了 leaf 记录数；只有把光源属性放进 side buffer、只在块上存 AABB 才能到 9 KiB 量级，那需要改 `LightTreeLeaf` 的字段约定。
 - `cargo test -p prism_render_architecture --lib -- light_tree` = 14/0（覆盖性、AABB 紧并、确定性、exact 与暴力逐位相同、100k seed 频率对齐解析概率 < 2%、20k seed 无偏估计 < 1%、visit budget、非法输入、空/单灯边界）。
-- **未接线**：GI 候选仍是 `lighting_gpu.rs` 的逐 surface 64 上限 + 线性 `LightTables` 遍历；light tree 没有 GPU twin，也没有把 `visit_budget` 超限的 fallback（回落 `stochastic::select_tile_lights` 或对命中集走 exact）接进任何渲染路径。
+- **未接线**（当时状态，§13/§16/§17 已接线）：GI 候选仍是 `lighting_gpu.rs` 的逐 surface 64 上限 + 线性 `LightTables` 遍历；light tree 没有 GPU twin，也没有把 `visit_budget` 超限的 fallback（回落 `stochastic::select_tile_lights` 或对命中集走 exact）接进任何渲染路径。
 
 ### 11.4 已知的测试债务（不是产品回归）
+
+> **SUPERSEDED（第 1 段）**：见 §12.2（`lighting_m1_acceptance` 已从 0/4 修到 4/4，`--tests` 全部二进制 0 failed）。第 2 段"集成目标不在 `--lib` 里"仍然成立，且 `.github/workflows` 至今没有一条命令跑 `prism_render_app`——见 §32.3。
 
 - `pkg/prism_render_app/tests/lighting_m1_acceptance.rs` 在 HEAD 上 4/4 红，全部是**期望值与现行设计脱节**：去重纹理数仍写 6（现为 8，三张 position 平面各一张独立 `R32Float`）、`assert_target_group` 仍假设 group 1 全是 texture view（现有 13 个 entry，binding 6 是 buffer、7/8 是 HDR/AOV 视图）、且 fixture 从不发布材质（冷帧 `MaterialSnapshotUnavailable` ⇒ 没有 lighting pass ⇒ `target_groups()` 为空）。修复中，判据见 `tests/native_nonempty_lifecycle_acceptance.rs:480-510` 的发布与预热写法。
 - 结论性提醒：`cargo test -p prism_render_app --lib`（1239 用例）一直是本轮的验收口径，`tests/` 下的集成目标不在这条命令里，因此它们会静默腐烂；下一阶段门之一是把集成目标也纳入常规回归。
@@ -532,8 +544,10 @@ max(N·L, MIN_FACING) >= body_factor
 
 ### 17.5 仍然缺的
 
+> **SUPERSEDED（第 2 条）**：见 §19 与 §26（区域光已能在树里表达；incident 表也已扩出 area 记录，`lighting_mode` 升到 `3`）。仍未接线的只剩 app 侧只喂 punctual，见 §32.1。
+
 - **没有与 forward+ 合并**：tile 剔除是每像素「哪些灯可能相关」的宽相位，树是窄相位。今天的顺序是先 tile 后树才省，但两条链各自独立编译与计数，合并（树只在 tile 预选集合上建/遍历，或 tile 直接吃树的 node 访问位）还没做。
-- **area 光源不进树**：`incident_lighting.validate()` 的 fail-closed 没放松，区域光仍不进 incident 表，因此也不参与剪枝。
+- **area 光源不进树**（当时状态；树侧表达见 §19，incident 表见 §26）：`incident_lighting.validate()` 的 fail-closed 没放松，区域光仍不进 incident 表，因此也不参与剪枝。
 - **registered body 不能引用 `lt_*`**：`covered_gpu.rs` 会重编 registered body 但不注入 light-tree 文本，任何在 body 里出现的 `lt_*` 符号都会编译失败。遍历计数因此不对外发布（测试改用「枚举 count + light id 求和」观测）。
 - **没有 GPU 计时**：RHI 不给时间戳，剪枝的收益只能用 CPU 侧节点访问数与候选数间接表示。
 
@@ -589,6 +603,8 @@ GPU 侧的后果是「不剪也不丢」：`radius*radius` 溢出成 `inf` ⇒ r
 
 GI 的命中点直射来自 `incident_lighting` 打包表，而 `NativeGiIncidentLighting::validate()` 仍 fail-closed 拒绝区域光（表里没有 area 记录，`mode` 也没有第三个值）。树里放区域光会产出反向——树给出候选索引，evaluator 却解析不到对应的灯。所以接线的前置条件是 incident 表 ABI 扩出 area 记录（`mode 3`），这属破坏性 ABI 变更，单独决策。
 
+> **2026-12-31 复核**：§26 已把 area 记录扩进 incident 表（`lighting_mode = 3`），所以 19.3 说的前置条件已经满足；仍未接线的只剩 app 侧打包只喂 punctual（`pkg/prism_render_app/src/lighting_trace_gpu/light_tree_upload.rs:267`），见 §32.1。
+
 ### 19.4 证据
 
 - `-- light_tree`（architecture）= **47 / 0**（原 40 + 新 7）；`cargo test -p prism_render_architecture --lib` = **11965 / 0**。
@@ -596,7 +612,9 @@ GI 的命中点直射来自 `incident_lighting` 打包表，而 `NativeGiInciden
 
 ### 19.5 已知限制
 
-- **胶囊的管半径无法表达**：`AreaLightShape` 没有 tube radius，`bounds()`/`area()` 都按轴段算；带管半径的胶囊需要调用方先膨胀形状，否则包围球小于真实发光体、上界被破。类型上无法强制，只能写在 `for_area` 文档里。
+> **SUPERSEDED（第 1 条）**：见 §28.1（`AreaLightShape` 已新增 `tube_radius`，`area()`/`bounds()`/`emitter_radius()` 都按它算）。
+
+- **胶囊的管半径无法表达**（当时状态；§28.1 已新增 `tube_radius`）：`AreaLightShape` 没有 tube radius，`bounds()`/`area()` 都按轴段算；带管半径的胶囊需要调用方先膨胀形状，否则包围球小于真实发光体、上界被破。类型上无法强制，只能写在 `for_area` 文档里。
 - GPU 侧没有 `radiance_bound` 的着色器对应物（当前也无消费方）。
 
 ## 20. 2026-12-30 检查点（十）：光剔降级终于可见
@@ -916,7 +934,9 @@ disk 的 `LightingAreaInput.shape` 只带一个半径（`shape = [radius, 0, 0, 
 
 ### 28.6 仍缺
 
-- **按形状铺 tap 布局**（rect 网格 / disk 盘 / capsule 轴×截面）：本轮只把半影**宽度**钉准，**各向异性**没做，所以胶囊的半影仍是圆盘核。
+> **SUPERSEDED（第 1 条）**：见 §30（`penumbra_tap_frame` 按形状铺 tap，capsule 实测各向异性 `ratio = 3.0001903`）。
+
+- **按形状铺 tap 布局**（当时状态；§30 已落地，但形状只改 tap 位置不改数量）：本轮只把半影**宽度**钉准，**各向异性**没做，所以胶囊的半影仍是圆盘核。
 - AOV 的逐灯阴影可见度通道（EXR 契约会变）。
 - 胶囊只有一张半球图，背面遮蔽仍是省略项。
 
@@ -1012,3 +1032,59 @@ P3 的上采样是**逐像素**的（`composite_gi_bilateral`），不是逐 cel
   2. 开启 denoise 时把 4-tap 双线性降为最近 cell 的单 tap（三级 à-trous 已经做过跨 cell 平滑），代价是低采样帧的边缘略硬——需要 D2 对比"边界严格零光渗"这条既有断言；
   3. 把 cell 中心的位置/法线**预烘进 cell 记录**（48 B 已有位置；补法线即可省掉 tap 内的 normal load），代价是记录变宽、`SURFACE_BYTES` 涨。
 - 降采样本身仍值得做，但理由是**trace 预算**（`MAX_HOST_TRACE_RAYS = 65,536`）而不是合成耗时：它能把 1 ray/cell 提到 2 ray/cell 而总量不变。
+
+## 32. 当前真正未完成（2026-12-31 盘点）
+
+本节把 §8–§31 之后仍然成立的缺口收成一份可核对清单。入表判据只有两条：代码里存在可定位的位置（`文件:行` 或测试名），且该位置**今天**仍表达"未完成"。凡是早期小节写着"缺"、但后续检查点已接线的，一律挪到各节顶部的 `SUPERSEDED` 标注里，不在这里重复。
+
+本轮按任务约束**没有执行任何 git 命令**，因此本节不引用新的 commit hash，只用文件行号、测试名与本文档自己的检查点号；引用 `§` 号均指本文件。凡标"待复核"者，表示该条只有文档自述、没取得独立行号。
+
+### 32.1 渲染 / 光照 / GI
+
+| 项 | 为什么仍未完成 | 可验证锚点 |
+| --- | --- | --- |
+| 点光 / 聚光阴影 | 阴影只有方向光级联；composite 两处 `shadow_visibility` 调用都在 directional 循环里，点/聚光仍吃发布标量 `light.visibility` | `pkg/prism_render_app/src/shadow/mod.rs:1`（"Conventional shadow mapping for directional lights."）；`pkg/prism_render_app/src/shadow/` 下 `spot` 0 命中；`pkg/prism_render_app/src/lighting_gpu.rs:2496`、`:2652` |
+| GI 击点的可见性 | 命中点的区域光直射不做阴影射线，`visibility` 直接取发布值 | `pkg/prism_render_app/src/shaders/native_gi_material_evaluator.wesl:849`（`out.visibility=visibility;`） |
+| 区域光解析立体角 | incident 与 composite 都是固定 4 样本求积，没有解析的矩形立体角积分 | `pkg/prism_render_app/src/shaders/native_gi_material_evaluator.wesl:828`（`native_incident_area_direct_sample`，`measure*0.25*cos_source/d²`） |
+| AOV 逐灯阴影可见度 | `shadow_visibility` 是照度加权平均的**单标量**，回答不了"这盏灯被挡了多少" | `pkg/prism_render_app/src/lighting_gpu.rs:2100`（`aov_resolved_shadow_visibility()` 返回 `f32`） |
+| EXR 压缩 / 多 part / deep | writer 固定 `COMPRESSION_NONE`，reader 拒绝其它压缩；deep 与 multipart 一律拒绝 | `pkg/prism_render_app/src/aov/exr.rs:229`、`:465`、`:42` |
+| 区域光只发布矩形一档 | 盘形与线形没有 incident 记录，因此也进不了 GI 击点直射（待复核） | §26.5 第 3 条；同节 §26.1 的 `registered_area` 只按 28 词矩形行解码 |
+| 区域光进 app 侧 light tree | 树打包只喂 `inputs.punctuals`；任何 `range <= 0` 直接整帧撤销预算 | `pkg/prism_render_app/src/lighting_trace_gpu/light_tree_upload.rs:267`、`:231` |
+| cell 模式默认关 | 1080p 合成端 +6.0~6.5 ms，必须显式 `with_gi_cells()`；§27.4 明确不加"自动开"条件 | `pkg/prism_render_app/src/plugin.rs:172`；§27.1、§27.4 |
+| GI 空域降噪默认关 | 三级 à-trous 需 `with_gi_denoise()`，且只在 cell 路线内生效 | `pkg/prism_render_app/src/plugin.rs:195`；§29.4 |
+| 区域光半影的量化与缺面 | 形状只改 tap 位置不改数量，极细长胶囊中段仍有 1/16 阶梯；胶囊只有一张半球图，背面遮蔽是省略项 | §30.5；§28.6 第 3 条 |
+
+### 32.2 引擎级能力
+
+| 项 | 为什么仍未完成 | 可验证锚点 |
+| --- | --- | --- |
+| GBuffer 不是 compact profile | 10 张颜色平面里 3 张是独立 position 平面，外加 normal/albedo/surface_id/surface_data/material a/b/c；与设计 §6.2「禁止存储高精度 world position 作为默认冗余」相反，motion 也不在 GBuffer 内 | `pkg/prism_render_app/src/target.rs:40-44`、`:48-66`；motion 见 `:94`（`TAA_MOTION_FORMAT`） |
+| SDR / HDR 协商未接 | `HdrMode`/`HdrConfig`/`supports_hdr` 只存在于窗口层，渲染 app 一次都没读；输出恒 `Rgba16Float` | `pkg/prism_window/src/capabilities.rs:35`、`:51`、`:148`；`pkg/prism_render_app` 内 `HdrConfig\|HdrMode` 0 命中 |
+| DRS 未实现 | 全仓没有动态分辨率入口，resize 只有整体重建一条路 | 全仓 `dynamic_resolution\|DRS` 0 命中 |
+| 虚拟 / 页化阴影只有 legacy | native 路径只有 conventional 方向光级联；`virtual_shadow` 是配置标志位，没有 page/atlas/demand 实现 | `pkg/prism_render_app/src/config.rs:93`；实现只散在 `pkg/prism_render_scene/src/shading/`（`PrismVirtualShadowSettings`） |
+| baked probe / lightmap 资产无实现 | 只有 CPU 侧 `ProbeSplitSum` 与注释；没有磁盘→CPU→GPU 两级驻留、没有 brick、没有 bake 工作流 | 全仓 `lightmap\|probe_brick\|baked_probe` 只命中注释与 `pkg/prism_math/src/f16.rs` 文档 |
+| 自适应质量未接进 render app | `AdaptiveQualityController` 在架构 crate 里，app 侧没有任何 `quality::` 引用；`prism_time` 另有一套 | `pkg/prism_render_architecture/src/quality/controller.rs:100`；`pkg/prism_render_app` 内 `quality::` 0 命中 |
+| workload manifest 未落地 | 设计 §15.3 要求的 manifest 结构在代码里不存在，性能数字只能留在文档表格 | 全仓 `workload_manifest\|WorkloadManifest\|PerformanceManifest` 0 命中 |
+| 没有 GPU 计时与 GPU 分位数 | RHI 不给时间戳，`latest_gpu_time_ms` 恒 `None`，全仓 compute pass 都写 `timestamp_writes: None`；CPU 侧只有 record/submit/wall 的分位数 | `pkg/prism_render_app/src/stats.rs:138-139`、`:159`；CPU 分位数见 `:345`(`native_latency_stats`) |
+| 窗口呈现路径不导出 AOV | `AovCapture` 只接 offscreen/registered 输出 | §11.1 末段（该处记录了"窗口呈现路径不带 `AovCapture`"）；导出开关见 `pkg/prism_render_app/src/plugin.rs:140` |
+
+### 32.3 文档与测试常态
+
+| 项 | 为什么仍未完成 | 可验证锚点 |
+| --- | --- | --- |
+| 集成目标不在 CI | `--tests` 全绿只在本机成立：`.github/workflows/` 的 16 个 workflow 里 `prism_render_app` 0 命中（只有 `prism_ecs`/`prism_scene`/`prism_world` 有 `cargo test`） | `.github/workflows/*.yml`；`pkg/prism_render_app/tests/` 21 个目标 |
+| 本文件仍靠 `SUPERSEDED` 拼时间线 | §8–§30 有 9 处"未完成"表述已被后续检查点推翻，现在靠每节顶部的标注纠偏；还没有合并成单一时间线，读者仍要跨节对照 | 本轮新增的 `SUPERSEDED` 标注：§8.3、§10.2、§10.5、§11.2、§11.3、§11.4、§17.5、§19.5、§28.6 |
+| 设计稿结论已被推翻 | 设计 doc §14.1「验证仍待完成」与 §14.2「未构建 / `Experimental / Unverified`」已被 §9–§31 的 D2 证据推翻，本轮按现状改写 | 设计 doc §14.1、§14.2；本文 §9.1、§12.2、§14.2 |
+| 模型债仍在吃容差 | GI 直射的 CPU oracle 是 Lambert，产品 BSDF 是 OpenPBR，常数 albedo 平移 ≈7.5e-4，吃掉 GI 直射 D1 容差的 ~2.5e-3 | §14.3；`pkg/prism_render_app/src/lighting_trace_gpu.rs:297` |
+| 两族验证无 fixture | 设计 §15.2 的 `Scale/resources`（64/256/1024/4096 灯 + overlap sweep）与 `Product usability`（新手任务、导入、explain）都没有对应测试目标 | 设计 doc §15.2；`pkg/prism_render_app/tests/` 无对应文件 |
+| `ray_scene` 被未提交改动挡住 | GI 命中点直射的落点目录有第三方未提交改动，相关任务必须避让 | §12.4 第 4 条（当时记录，本轮未复核工作区状态） |
+
+### 32.4 复核后判定已完成、因此不入表的条目
+
+盘点时按任务清单逐条核对，下面三条**不**算未完成，留在表外并写清理由，避免下一轮重复清算：
+
+- **容量已经乘过 view lane**：`pkg/prism_render_app/src/lighting.rs:1113-1131` 的 `gi_frame_bytes = gi_lane_bytes * view_lanes + GI_CANDIDATE_BUFFER_BYTES + LIGHTING_SURFACE_BUFFER_BYTES`，其中 `view_lanes = GiViewBudget::default().max_views`、`gi_lane_bytes = OUTPUT_BYTES + GI_HISTORY_BYTES`；代码注释直接点名 §22.5 记的那条缺口 ⇒ 该缺陷已修，不是未完成项。
+- **CPU 侧已有分位数**：`pkg/prism_render_app/src/stats.rs:345` 的 `native_latency_stats()` 给的正是 record/submit/wall 的 P50/P95/P99，所以"没有 P50/P95/P99"只在 GPU 侧成立；真正缺的是 GPU 时间戳与 GPU 分位数，已按后者入 §32.2。
+- **`lighting_m1_acceptance` 已 4/4**：§11.4 记的 4 红已由 §12.2 关闭，不再单列；它留下的真问题是"集成目标不在 CI"，已入 §32.3。
+
+盘点口径：本轮只读代码与本文档，未跑 `cargo test`，未跑 git。§32.1/§32.2 的每一行都能用 `grep`/`read` 在表内给出的位置复核；§32.3 的六条工程债要靠流程决定（CI 编排、验证族补齐），不是改一处 shader 就能关闭的项。
