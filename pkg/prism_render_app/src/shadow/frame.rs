@@ -47,7 +47,7 @@ use super::caster::{
 };
 use super::composite::{
     ShadowAreaLight, ShadowDiagnostics, ShadowDirectional, ShadowFallback, ShadowFramePlan,
-    ShadowFramePolicy, ShadowSpotLight,
+    ShadowFramePolicy, ShadowPointLight, ShadowSpotLight,
 };
 use super::composite::{SHADOW_AREA_LAYER_BASE, SHADOW_CASCADE_SLOTS, SHADOW_TOTAL_SLOTS};
 use super::map::ShadowMapPool;
@@ -178,6 +178,10 @@ impl ShadowGpuResources {
     /// is the caller's policy decision (an artist-disabled or non-illuminating
     /// light should not pay for a cascade set).
     ///
+    /// `points` are the frame's punctual lights with no cone, in the same order
+    /// the composite indexes them, for the same reason: the cube slots are looked
+    /// up by light index, so a permuted table would sample another light's cube.
+    ///
     /// Never fails: any unavailability is reported through
     /// [`ShadowPrepared::diagnostics`] and the returned bind group is the
     /// no-shadow fallback.
@@ -190,6 +194,7 @@ impl ShadowGpuResources {
         directionals: &[ShadowDirectional],
         spots: &[ShadowSpotLight],
         areas: &[ShadowAreaLight],
+        points: &[ShadowPointLight],
         policy: &ShadowFramePolicy,
     ) -> ShadowPrepared {
         let mut state = self.lock();
@@ -234,7 +239,7 @@ impl ShadowGpuResources {
         }
         state.claim = Some((epoch, camera));
         let mut plan =
-            policy.plan_with_areas_and_spots(camera_position, directionals, spots, areas);
+            policy.plan_with_punctuals(camera_position, directionals, spots, areas, points);
 
         // `ensure` recreates the map when the shape changed and releases it when
         // the plan is inactive; either way the buffers stay resident so the
@@ -459,6 +464,7 @@ mod tests {
             &directional(),
             &[],
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(prepared.is_active());
@@ -501,6 +507,7 @@ mod tests {
                 importance: 1.0,
                 cast_shadows: true,
             }],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(prepared.is_active(), "an area light is a reason to render");
@@ -532,6 +539,7 @@ mod tests {
             &directional(),
             &[],
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(first.is_active());
@@ -541,6 +549,7 @@ mod tests {
             7,
             Vec3::new(5.0, 1.0, 0.0),
             &directional(),
+            &[],
             &[],
             &[],
             &ShadowFramePolicy::default(),
@@ -577,6 +586,7 @@ mod tests {
             &directional(),
             &[],
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         resources.begin_frame(2);
@@ -586,6 +596,7 @@ mod tests {
             7,
             Vec3::new(5.0, 1.0, 0.0),
             &directional(),
+            &[],
             &[],
             &[],
             &ShadowFramePolicy::default(),
@@ -610,6 +621,7 @@ mod tests {
             }],
             &[],
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(!prepared.is_active());
@@ -631,22 +643,25 @@ mod tests {
             &directional(),
             &[],
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(first.is_active());
         // Same device, recorded generation: the pool's own recover is a no-op.
         resources.recover(&device, 7);
-        assert!(resources.prepare(
-            &device,
-            &queue,
-            7,
-            Vec3::ZERO,
-            &directional(),
-            &[],
-            &[],
-            &ShadowFramePolicy::default(),
-        )
-        .is_active());
+        assert!(resources
+            .prepare(
+                &device,
+                &queue,
+                7,
+                Vec3::ZERO,
+                &directional(),
+                &[],
+                &[],
+                &[],
+                &ShadowFramePolicy::default(),
+            )
+            .is_active());
         // Device replacement invalidates every id the old generation owned.
         resources.recover(&device, 8);
         assert_eq!(
@@ -659,6 +674,7 @@ mod tests {
             8,
             Vec3::ZERO,
             &directional(),
+            &[],
             &[],
             &[],
             &ShadowFramePolicy::default(),

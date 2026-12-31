@@ -1413,19 +1413,32 @@ fn physical_gpu_spot_light_shadow_darkens_its_receiver() {
         // the atlas still holds exactly the spot's one layer and the spot keeps
         // sampling it while the point light rides the scalar `visibility`.
         assert_eq!(
-            diagnostics.spot_slots, 1,
+            diagnostics.spot_slots,
+            1,
             "a point light must not take a spot layer: {}",
             diagnostics.summary()
         );
         assert_eq!(
-            diagnostics.spot_refused, 0,
+            diagnostics.spot_refused,
+            0,
             "a point light is not a refused spot candidate: {}",
+            diagnostics.summary()
+        );
+        // The point light now owns a six-layer cube of its own, allocated above
+        // the point base, so the atlas holds the spot's layer *and* the cube.
+        // Before the cube landed the point light rode the scalar `visibility`
+        // and claimed no layer at all, which is why this count used to stop at
+        // the spot base.
+        assert_eq!(
+            diagnostics.point_slots,
+            1,
+            "the point light must own one cube: {}",
             diagnostics.summary()
         );
         assert_eq!(
             diagnostics.layer_count,
-            crate::shadow::SHADOW_SPOT_LAYER_BASE + 1,
-            "the atlas must still hold only the spot's layer: {}",
+            crate::shadow::SHADOW_POINT_LAYER_BASE + crate::shadow::SHADOW_CUBE_FACES as u32,
+            "the atlas must hold the spot's layer plus the point light's six: {}",
             diagnostics.summary()
         );
     }

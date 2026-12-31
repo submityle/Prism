@@ -43,11 +43,14 @@ pub use cascade::{
 };
 pub use composite::{
     AREA_SHADOW_SLOTS, SHADOW_AREA_LAYER_BASE, SHADOW_CASCADE_SLOTS, SHADOW_CASCADE_STRIDE,
-    SHADOW_MATRIX_COUNT, SHADOW_MATRIX_STRIDE, SHADOW_SPOT_DEPTH_RATIO, SHADOW_SPOT_LAYER_BASE,
+    SHADOW_CUBE_FACES, SHADOW_MATRIX_COUNT, SHADOW_MATRIX_STRIDE, SHADOW_POINT_CUBES,
+    SHADOW_POINT_LAYER_BASE, SHADOW_POINT_PCF_TAPS, SHADOW_POINT_SLOTS, SHADOW_POINT_STRIDE,
+    SHADOW_POINT_TAP_BUDGET, SHADOW_SPOT_DEPTH_RATIO, SHADOW_SPOT_LAYER_BASE,
     SHADOW_SPOT_PCF_TAPS, SHADOW_SPOT_SLOTS, SHADOW_SPOT_STRIDE, SHADOW_SPOT_TAP_BUDGET,
     SHADOW_TOTAL_SLOTS, SHADOW_UNIFORM_BYTES, ShadowAreaLight, ShadowAreaSlot, ShadowCascadeSlot,
     ShadowDiagnostics, ShadowDirectional, ShadowFallback, ShadowFramePlan, ShadowFramePolicy,
-    ShadowSpotLight, ShadowSpotSlot, ShadowUniforms, spot_cos_outer,
+    ShadowPointLight, ShadowPointSlot, ShadowSpotLight, ShadowSpotSlot, ShadowUniforms,
+    spot_cos_outer,
 };
 pub use caster::{ShadowCasterBatch, batch_shadow_casters, record_shadow_caster_batch};
 pub use frame::{ShadowGpuResources, ShadowPrepared};
@@ -74,4 +77,19 @@ mod area_mirror {
 #[cfg(test)]
 mod spot_mirror {
     include!("../../text/unit/shadow_spot_mirror.rs");
+}
+
+// The CPU mirror of the point path: face selection, the projection, the range
+// and face-square gates, and the 3x3 comparison kernel, each with the same
+// texel-read counter so "rejected before the map" is asserted, not assumed.
+#[cfg(test)]
+mod point_mirror {
+    include!("../../text/unit/shadow_point_gpu_mirror.rs");
+}
+
+// The point cube's acceptance on real Metal: one emitter, six layers, the
+// receiver darkening, and a 24-azimuth sweep across the six face seams.
+#[cfg(test)]
+mod point_gpu {
+    include!("../../text/unit/shadow_point_gpu.rs");
 }
