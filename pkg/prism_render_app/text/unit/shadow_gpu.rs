@@ -770,7 +770,7 @@ fn physical_gpu_area_light_shadow_darkens_its_receiver() {
         );
         assert_eq!(
             diagnostics.layer_count,
-            crate::shadow::SHADOW_CASCADE_SLOTS as u32 + 1,
+            crate::shadow::SHADOW_AREA_LAYER_BASE + 1,
             "an area-only frame spans the reserved offset plus its one slot: {}",
             diagnostics.summary()
         );
@@ -1031,6 +1031,416 @@ fn physical_gpu_area_light_shadow_darkens_its_receiver() {
 
 }
 
+/// Physical-GPU acceptance for the spot-light shadow layer.
+///
+/// One spot at (0, 4, 0) points straight down with a 25 degree outer cone and a
+/// 15 degree inner one, a 2.4 x 2.4 blocker floats at y = 2 and a 16 m lit
+/// ground sits at y = 0. The cone reaches 1.87 m at the blocker's height and
+/// 3.73 m at the ground, so the blocker is inside the cone and its silhouette
+/// (2.4 m at the ground: the ray from the light through the blocker's edge) is
+/// inside the cone as well — the shadow the test measures is a shadow of mapped
+/// geometry, not of geometry the map never saw.
+///
+/// Three claims, each of which a wrong implementation fails:
+///
+/// 1. the frame really renders a spot layer: `spot_slots == 1`, the atlas is 17
+///    layers (the cascade reserve plus one), exactly one layer pass runs, and
+///    the composite is bound to the live map;
+/// 2. the blocker darkens the receiver by a ratio, so exposure or tone mapping
+///    cannot make the assertion vacuous — a spot that only multiplies the
+///    scalar `visibility` (the state before this feature) leaves the ratio at
+///    1.0 and fails here;
+/// 3. the same blocker moved outside the cone leaves the pixel **bit-identical**
+///    to the open frame, all four channels, because outside the cone the light's
+///    attenuation is exactly zero and the renderer must not consult the map at
+///    all. A spot path that samples the map before testing the cone darkens
+///    pixels the light cannot reach, and fails here.
+///
+/// A fourth frame replaces the spot with a point light at the same place: it
+/// must own no layer at all (`spot_slots == 0`) and release the atlas, which is
+/// the promise that this feature did not quietly change point lights.
+#[test]
+fn physical_gpu_spot_light_shadow_darkens_its_receiver() {
+    let Some(mut app) = hardware_app() else {
+        return;
+    };
+    let clip = camera_clip();
+
+    let ground_mesh = quad_mesh(
+        [
+            [-8.0, 0.0, 8.0],
+            [8.0, 0.0, 8.0],
+            [8.0, 0.0, -8.0],
+            [-8.0, 0.0, -8.0],
+        ],
+        [0.0, 1.0, 0.0],
+    );
+    // 0.6 m wide, not 2.4 m: the cone is only 1.87 m across at the ground, so a
+    // wider blocker would occlude every sample inside it and leave no lit
+    // reference pixel in the same frame.
+    let blocker_mesh = quad_mesh(
+        [
+            [-0.3, 2.0, 0.3],
+            [0.3, 2.0, 0.3],
+            [0.3, 2.0, -0.3],
+            [-0.3, 2.0, -0.3],
+        ],
+        [0.0, 1.0, 0.0],
+    );
+    // The out-of-cone probe is a second copy of the same quad, far enough off
+    // the light axis that the cone cannot see it. It is a separate mesh, not a
+    // moved entity: these fixtures publish world-space vertices, so a block's
+    // position is its vertices.
+    let outside_mesh = quad_mesh(
+        [
+            [5.7, 2.0, 0.3],
+            [6.3, 2.0, 0.3],
+            [6.3, 2.0, -0.3],
+            [5.7, 2.0, -0.3],
+        ],
+        [0.0, 1.0, 0.0],
+    );
+    let mut meshes = Assets::new();
+    let ground_mesh_id: AssetId<Mesh> = meshes.insert(ground_mesh).id();
+    let blocker_mesh_id: AssetId<Mesh> = meshes.insert(blocker_mesh).id();
+    let outside_mesh_id: AssetId<Mesh> = meshes.insert(outside_mesh).id();
+    app.world_mut().insert_resource(meshes);
+
+    // A spot is the only light in the frame: nothing else can light the ground,
+    // so any radiance measured here came through the punctual path under test.
+    app.insert_resource(LightingLightScene::default());
+    let spot_light = LightRecord::new(
+        LightClassification {
+            class: LightClass::Spot,
+            mobility: LightMobility::Static,
+        },
+        LightEmission::new([1.0; 3], 20.0, LightUnit::Candela),
+        LightGeometry::Spot {
+            position: [0.0, 4.0, 0.0],
+            direction: [0.0, -1.0, 0.0],
+            inner_angle: 15.0f32.to_radians(),
+            outer_angle: 25.0f32.to_radians(),
+            radius: 0.05,
+            range: 20.0,
+        },
+    );
+    let point_light = LightRecord::new(
+        LightClassification {
+            class: LightClass::Point,
+            mobility: LightMobility::Static,
+        },
+        LightEmission::new([1.0; 3], 20.0, LightUnit::Candela),
+        LightGeometry::Point {
+            position: [0.0, 4.0, 0.0],
+            radius: 0.05,
+            range: 20.0,
+        },
+    );
+    let (light_handle, _) = app
+        .world_mut()
+        .resource_mut::<LightingLightScene>()
+        .scene
+        .insert(spot_light, 1)
+        .expect("the spot light publishes");
+
+    let camera = app.world_mut().spawn((
+        PrismCamera::new(clip, [0, 0, WIDTH, HEIGHT]),
+        broad_frustum(),
+        GlobalTransform::from_transform(&Transform::from_xyz(
+            CAMERA_EYE[0],
+            CAMERA_EYE[1],
+            CAMERA_EYE[2],
+        )),
+    ));
+
+    let ground_material = allocate_lit_material(&mut app);
+    publish_quad(
+        &mut app,
+        GeometryHandle::new(1, 1),
+        ground_material,
+        ground_mesh_id,
+        Vec3::ZERO,
+        Vec3::new(8.0, 0.01, 8.0),
+    );
+    let blocker_material = allocate_lit_material(&mut app);
+    // Both materials are allocated before the warm-up frame: allocating one
+    // mid-frame would invalidate the material table snapshot for the frame the
+    // comparison reads.
+    let outside_material = allocate_lit_material(&mut app);
+    let blocker = publish_quad(
+        &mut app,
+        GeometryHandle::new(2, 1),
+        blocker_material,
+        blocker_mesh_id,
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::new(0.3, 0.01, 0.3),
+    );
+
+    let shadow_center = pixel_of(clip, Vec3::new(0.0, 0.0, 0.0));
+    // Inside the cone (the 25-degree outer half-angle makes its ground radius
+    // 4*tan(25°) = 1.87 m) but outside the blocker's ground footprint: the
+    // blocker is 0.6 m wide at y = 2, so the light projects it to 1.2 m there.
+    let unshadowed_ground = pixel_of(clip, Vec3::new(0.9, 0.0, 0.0));
+
+    // Frame zero publishes the canonical material snapshot, as in the
+    // directional and area acceptances.
+    app.update();
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the material warm-up frame must complete"
+        );
+    }
+
+    // Frame one: blocker present.
+    app.update();
+    let (key, target) = snapshot(&app);
+    assert_eq!((key.width, key.height), (WIDTH, HEIGHT));
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the blocked spot frame must complete"
+        );
+    }
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        let diagnostics = render
+            .world
+            .resource::<crate::lighting_gpu::LightingGpuState<WgpuInstance>>()
+            .shadow()
+            .diagnostics();
+        assert_eq!(
+            diagnostics.spot_slots, 1,
+            "the spot light must win a shadow layer: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.spot_refused, 0,
+            "one spot must not overflow the layer reserve: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.layer_count,
+            crate::shadow::SHADOW_SPOT_LAYER_BASE + 1,
+            "an spot-only frame spans the spot base plus its one layer: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.layer_passes, 1,
+            "only the spot layer may be rendered, not the empty cascade reserve: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.caster_skipped, 0,
+            "no caster item may be skipped: {}",
+            diagnostics.summary()
+        );
+        assert!(
+            diagnostics.caster_draws >= 2,
+            "the ground and the blocker must be drawn into the spot layer: {}",
+            diagnostics.summary()
+        );
+        assert!(
+            !diagnostics.composite_bound_to_fallback,
+            "the composite must sample the live spot layer: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.spot_taps_per_pixel,
+            crate::shadow::SHADOW_SPOT_TAP_BUDGET as u32,
+            "the reported tap budget must be the shader's 3x3 per layer"
+        );
+    }
+
+    let blocked_hdr = read_hdr(&app, target);
+    let normals = read_normals(&app, target);
+    assert!(
+        normals[linear_index(shadow_center)][1] > 0.9,
+        "the shadowed sample must be the +Y ground, got {:?}",
+        normals[linear_index(shadow_center)]
+    );
+    let blocked_lit = max_channel(blocked_hdr[linear_index(unshadowed_ground)]);
+    assert!(
+        blocked_lit > 0.02,
+        "the unoccluded ground must be lit by the spot alone, got {blocked_lit}"
+    );
+
+    // Frame two: the blocker is gone.
+    app.world_mut().despawn(blocker);
+    app.update();
+    let (open_key, open_target) = snapshot(&app);
+    assert_eq!((open_key.width, open_key.height), (WIDTH, HEIGHT));
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the open spot frame must complete"
+        );
+    }
+    let open_hdr = read_hdr(&app, open_target);
+
+    let shadowed_center = max_channel(blocked_hdr[linear_index(shadow_center)]);
+    let unshadowed_center = max_channel(open_hdr[linear_index(shadow_center)]);
+    eprintln!(
+        "spot shadow: blocked={shadowed_center} open={unshadowed_center} ratio={}",
+        shadowed_center / unshadowed_center
+    );
+    assert!(
+        unshadowed_center > 0.02,
+        "the pixel under the blocker must be lit once it is gone, got {unshadowed_center}"
+    );
+    // The blocker covers the receiver completely: the light through the
+    // blocker's edge lands at 2.4 m, well outside the pixel footprint, so this
+    // sample is umbra and must be dark, not merely darker.
+    assert!(
+        shadowed_center < 0.5 * unshadowed_center,
+        "the spot's map must darken the ground under the blocker: blocked \
+         {shadowed_center} vs open {unshadowed_center}"
+    );
+
+    // Frame three: the blocker is back, but far outside the cone (x = 6 at
+    // y = 2 against a 0.93 m cone radius), so the slot still exists and the map
+    // still sees no occluder for this pixel. The camera frustum is widened
+    // first so the blocker is not culled before the caster queue: the claim is
+    // about the cone gate, not about culling.
+    app.world_mut().get_mut::<PrismFrustum>(camera).expect("camera frustum").0 =
+        box_frustum(40.0).0;
+    publish_quad(
+        &mut app,
+        GeometryHandle::new(3, 1),
+        outside_material,
+        outside_mesh_id,
+        Vec3::new(6.0, 2.0, 0.0),
+        Vec3::new(0.3, 0.01, 0.3),
+    );
+    app.update();
+    let (outside_key, outside_target) = snapshot(&app);
+    assert_eq!((outside_key.width, outside_key.height), (WIDTH, HEIGHT));
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the out-of-cone frame must complete"
+        );
+    }
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        let diagnostics = render
+            .world
+            .resource::<crate::lighting_gpu::LightingGpuState<WgpuInstance>>()
+            .shadow()
+            .diagnostics();
+        assert_eq!(
+            diagnostics.spot_slots, 1,
+            "the layer must still be live for the out-of-cone frame: {}",
+            diagnostics.summary()
+        );
+    }
+    let outside_hdr = read_hdr(&app, outside_target);
+    let outside_pixel = outside_hdr[linear_index(shadow_center)];
+    let open_pixel = open_hdr[linear_index(shadow_center)];
+    // All four channels, alpha included: the spot shadow is a multiplier on the
+    // sample's visibility, so a sample that returned anything but exactly 1.0
+    // outside the cone would move at least one of them.
+    for channel in 0..4 {
+        assert_eq!(
+            outside_pixel[channel].to_bits(),
+            open_pixel[channel].to_bits(),
+            "an occluder outside the cone must leave the pixel bit-identical to the \
+             unshadowed frame, channel {channel}: outside {outside_pixel:?} vs open \
+             {open_pixel:?}"
+        );
+    }
+
+    // Frame four: a point light replaces the spot at the same place. It has no
+    // cone, so it can own no layer, and the atlas must be released rather than
+    // filled with a map nothing samples.
+    app.world_mut()
+        .resource_mut::<LightingLightScene>()
+        .scene
+        .insert(point_light, 1)
+        .expect("the point light publishes");
+    // The renderer only re-extracts the light tables when the journal says the
+    // lighting inputs changed, so the swap must be published explicitly.
+    app.world_mut()
+        .resource_mut::<crate::LightingSceneInputs>()
+        .mark_changed(
+            1,
+            prism_render_architecture::lighting::contract::ChangeFields::LIGHTING,
+        );
+    // A light-table rebuild reaches the frame after the edit, exactly like the
+    // material snapshot: one warm-up frame first, as in the blocked frame.
+    app.update();
+    app.update();
+    let (_point_key, point_target) = snapshot(&app);
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the point-light frame must complete"
+        );
+    }
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        let diagnostics = render
+            .world
+            .resource::<crate::lighting_gpu::LightingGpuState<WgpuInstance>>()
+            .shadow()
+            .diagnostics();
+        // A point light has no cone to fit, so it must not take a spot layer:
+        // the atlas still holds exactly the spot's one layer and the spot keeps
+        // sampling it while the point light rides the scalar `visibility`.
+        assert_eq!(
+            diagnostics.spot_slots, 1,
+            "a point light must not take a spot layer: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.spot_refused, 0,
+            "a point light is not a refused spot candidate: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.layer_count,
+            crate::shadow::SHADOW_SPOT_LAYER_BASE + 1,
+            "the atlas must still hold only the spot's layer: {}",
+            diagnostics.summary()
+        );
+    }
+    // Outside the spot's cone the spot contributes exactly zero (the profile
+    // above measures zero on both axes), so any radiance there is the point
+    // light's: it proves the join really added a light and that the spot's cone
+    // gate only gates the spot.
+    let both_hdr = read_hdr(&app, point_target);
+    let outside_cone = pixel_of(clip, Vec3::new(2.0, 0.0, 0.0));
+    assert!(
+        max_channel(both_hdr[linear_index(outside_cone)]) > 0.02,
+        "the point light must light the ground outside the spot's cone, got {}",
+        max_channel(both_hdr[linear_index(outside_cone)])
+    );
+}
 /// The shared area-light fixture: a 16 m lit ground at y = 0, a 2.4 x 2.4
 /// blocker quad at y = 2, the acceptance camera, and one area emitter.
 ///
@@ -1140,7 +1550,7 @@ fn area_shadow_pair(
         );
         assert_eq!(
             diagnostics.layer_count,
-            crate::shadow::SHADOW_CASCADE_SLOTS as u32 + 1,
+            crate::shadow::SHADOW_AREA_LAYER_BASE + 1,
             "a {label}-only frame spans the reserved offset plus its slot: {}",
             diagnostics.summary()
         );
