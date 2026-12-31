@@ -6257,6 +6257,506 @@ fn physical_gpu_offscreen_host_graph_traces_builds_gi_and_composites() {
     );
 }
 
+/// The GI lane must *lose* the hit point's direct light, not merely be able to
+/// bind a comparison sampler.
+///
+/// One point light sits on the hit normal's axis, a caster plane is baked into
+/// the exact cube face that light owns, and the frame publishes that light's
+/// shadow block. Two claims follow, and a sampler-level test can make neither:
+///
+/// 1. with the caster in the atlas the hit's one-bounce response — and with it
+///    `gi_output_buffer()` — falls far below the frame whose atlas holds no
+///    caster, because the only light that reached the hit is fully hidden;
+/// 2. the same shadow block over a cleared atlas is **bit-identical** to the
+///    frame that publishes no shadow block at all, so an unoccluded frame pays
+///    nothing and loses nothing.
+///
+/// The graph is the production `target_graph_with_trace` host graph, so the
+/// material evaluator, candidate build, GI recipe, and composite all run in one
+/// submission. The atlas is written the way a caster pass writes it (a
+/// depth-attachment clear; depth formats reject `write_texture`), with the
+/// depth mapping the caster publishes (`point_hardware_depth`) on the face the
+/// shader's own face selection picks for this geometry.
+#[test]
+fn physical_gpu_gi_hit_point_loses_its_punctual_light_to_the_frame_shadow_atlas() {
+    use crate::lighting::{
+        LightingPunctualInput, LightingTraceSceneInput, LightingTriangleRadiance,
+    };
+    use crate::lighting_trace_gpu::{
+        BorrowedPackedTraceScene, LightingTraceGpu, NativeGiMaterialEvaluatorInput,
+        PackedTraceScene, TraceRay,
+    };
+    use crate::shadow::{ShadowFramePlan, ShadowFramePolicy, ShadowPointLight, ShadowSpotLight};
+    use prism_render_architecture::lighting::contract::BudgetCompiler;
+    use prism_render_architecture::lighting::shadow_point::{point_hardware_depth, CubeFace};
+    use prism_render_architecture::lighting::LightSceneHandle;
+    use prism_render_architecture::ray_scene::{
+        Bvh, GpuBvhBuffers, RayHitAttributeRecord, RayHitIdentity, Triangle,
+    };
+    use prism_render_driver::{
+        BufferDescriptor, BufferUsages, DeviceType, RenderDevice, RenderQueue,
+    };
+    use prism_render_driver_wgpu::WgpuInstance;
+
+    use prism_render_driver as rhi;
+
+    const FRAME_INDEX: u64 = 23;
+    const SURFACE_ID: u64 = 0x5A11CE;
+    /// Atlas edge. The projection is resolution independent, and the fixture
+    /// clears whole layers, so a small atlas exercises the same
+    /// depth/array/comparison path for a fraction of the memory.
+    const ATLAS_EDGE: u32 = 64;
+    /// Distance from the emitter to the caster plane along the cube's -Z axis.
+    const CASTER_DISTANCE: f32 = 2.0;
+    /// Distance from the emitter to the hit point along the same axis.
+    const HIT_DISTANCE: f32 = 4.0;
+    /// The light sits this far up the hit normal, which is +Z.
+    const EMITTER_HEIGHT: f32 = 3.0;
+
+    let extent = Extent3d::new_2d(4, 4);
+    let mut runtime = match RenderRuntime::headless(WgpuInstance::new(), extent) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            assert!(
+                !require_gpu(),
+                "PRISM_REQUIRE_GPU=1 but physical GPU runtime creation failed: {error}"
+            );
+            eprintln!("SKIPPED physical host GI shadow graph: {error}");
+            return;
+        }
+    };
+    if !matches!(
+        runtime.adapter_info().device_type,
+        DeviceType::IntegratedGpu | DeviceType::DiscreteGpu
+    ) {
+        assert!(
+            !require_gpu(),
+            "PRISM_REQUIRE_GPU=1 requires a physical GPU, found {:?} ({})",
+            runtime.adapter_info().device_type,
+            runtime.adapter_info().name
+        );
+        eprintln!(
+            "SKIPPED physical host GI shadow graph: adapter is {:?} ({})",
+            runtime.adapter_info().device_type,
+            runtime.adapter_info().name
+        );
+        return;
+    }
+
+    let triangle = Triangle::new([-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [0.0, 1.0, -1.0], 73);
+    let mut material_registry = lighting_test_material_registry();
+    let material_record = material_registry
+        .record_at(1)
+        .expect("lighting fixture publishes the scene material");
+    let material_identity = RayHitIdentity::new(11, 73, material_record.handle.generation)
+        .with_material_proof(
+            material_record.handle.index,
+            material_record.revision,
+            material_registry.snapshot().epoch,
+            material_registry
+                .execution_binding_at(material_record.handle.index)
+                .expect("lighting fixture installs execution proof")
+                .to_words(),
+        );
+    // The hit point's shading normal is the authored +Z: the ray runs down -Z
+    // into the triangle, so `N·L` towards an emitter above the hit point is 1.
+    let bvh = Arc::new(
+        GpuBvhBuffers::from_bvh(&Bvh::build(&[triangle]))
+            .with_hit_attributes(vec![RayHitAttributeRecord::new(
+                material_identity,
+                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                [[0.0, 0.0, 1.0]; 3],
+            )])
+            .expect("valid secondary shading attributes"),
+    );
+    let packed_scene = PackedTraceScene::from(&*bvh);
+    let surface = LightingSurfaceInput {
+        position: [0.0, 0.0, 0.0],
+        normal: [0.0, 0.0, -1.0],
+        albedo: [0.8, 0.5, 0.25],
+        ambient: [0.0; 3],
+    };
+    let radiance = vec![LightingTriangleRadiance {
+        primitive_id: 73,
+        rgb: [4.0, 2.0, 1.0],
+    }];
+    let trace_scene = LightingTraceSceneInput::new(
+        bvh.clone(),
+        vec![SURFACE_ID],
+        LightingReceiverFootprints::Explicit(Arc::from([None])),
+        1,
+        0.001,
+        10.0,
+        Arc::from(radiance.clone()),
+        1,
+    );
+    let rays = [TraceRay {
+        origin: surface.position,
+        t_min: trace_scene.ray_epsilon,
+        direction: [0.0, 0.0, -1.0],
+        t_max: trace_scene.ray_tmax,
+        direction_pdf: 1.0 / core::f32::consts::PI,
+        selection_u01: 0.5,
+        differentials: None,
+    }];
+    // A single point light four units up the hit normal: an unbounded-range,
+    // cone-free emitter whose only shadowed path is the point cube.
+    let emitter = [0.0, 0.0, EMITTER_HEIGHT];
+    let emitter_range = 10.0;
+    let punctual = LightingPunctualInput {
+        position: emitter,
+        range: emitter_range,
+        intensity: [1.0, 1.0, 1.0],
+        spot_scale: 0.0,
+        direction: [0.0, 0.0, -1.0],
+        spot_offset: 1.0,
+        visibility: 1.0,
+        ..LightingPunctualInput::default()
+    };
+    let mut extracted = ExtractedLightingInputs::default();
+    extracted.surfaces = vec![surface];
+    extracted.surface_material_indices = vec![0];
+    extracted.punctuals = vec![punctual];
+    // Stable-slot reconciliation keys the punctual table by scene handle, so the
+    // identity list has to cover the payload list even though this fixture never
+    // resolves a handle back into a light scene.
+    extracted.punctual_handles = vec![LightSceneHandle::new(10, 1)];
+    extracted.trace_scene = Some(trace_scene);
+    let availability = extracted.candidate_availability(runtime.device().capabilities());
+    assert_eq!(availability, GiCandidateAvailability::SoftwareBvhGpu);
+    let config = RenderAppConfig::new(extent);
+    let plan = BudgetCompiler::compile(
+        extracted.stats,
+        config.lighting_budget,
+        config.lighting_caps,
+        config.lighting_tier,
+        availability,
+    );
+    assert!(plan.recipes.contains(&RecipeId::WorldRestir));
+    assert!(plan.recipes.contains(&RecipeId::SpecializedDeterministic));
+
+    let lighting = LightingGpuState::new(&mut runtime).expect("lighting GPU bundle");
+    lighting
+        .prepare(&plan, &extracted, FRAME_INDEX, &runtime)
+        .expect("lighting tables prepare");
+    let target = RenderTarget::new(runtime.device(), extent);
+    let device_handle = runtime.device_handle();
+    let mut material_buffers =
+        MaterialParameterBuffers::new_owned(device_handle.clone(), 2, 1, 1, BufferUsages::NONE);
+    let dirty = material_registry.take_dirty();
+    material_buffers.sync_registry(runtime.device(), runtime.queue(), &material_registry, dirty);
+    let mut execution_buffers = crate::material::NativeExecutionTableBuffers::new();
+    execution_buffers
+        .sync_registry(device_handle.clone(), runtime.queue(), &material_registry)
+        .expect("canonical execution-table upload is available");
+    assert!(runtime.wait_idle(), "material snapshots publish on GPU");
+    let material_snapshot = material_buffers
+        .snapshot()
+        .expect("material allocation snapshot");
+    let execution_snapshot = execution_buffers.snapshot().expect("execution snapshot");
+    let material_bindings = crate::lighting_gpu::LightingCompositeMaterialBuffers {
+        headers: Some(material_snapshot.headers()),
+        headers_size_bytes: u64::from(material_snapshot.header_capacity())
+            * core::mem::size_of::<prism_render_material::GpuMaterialHeader>() as u64,
+        parameters: Some(material_snapshot.parameters()),
+        parameters_size_bytes: u64::from(material_snapshot.parameter_capacity_words()) * 4,
+        texture_rows: Some(material_snapshot.textures()),
+        texture_rows_size_bytes: u64::from(material_snapshot.texture_capacity_rows())
+            * core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64,
+        execution_plans: Some(execution_snapshot.plan_buffer()),
+        execution_plans_size_bytes: execution_snapshot.plan_rows().len() as u64
+            * (prism_render_material::EXECUTION_PLAN_ROW_WORDS * 4) as u64,
+        execution_programs: Some(execution_snapshot.program_buffer()),
+        execution_programs_size_bytes: execution_snapshot.program_rows().len() as u64 * 20,
+        optical_programs: Some(execution_snapshot.optical_program_buffer()),
+        optical_programs_size_bytes: execution_snapshot.optical_program_rows().len() as u64
+            * (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+        optical_nodes: Some(execution_snapshot.optical_node_buffer()),
+        optical_nodes_size_bytes: execution_snapshot.optical_node_rows().len() as u64
+            * (prism_render_material::OPTICAL_NODE_ROW_WORDS * 4) as u64,
+        material_version: material_snapshot.execution_table_version(),
+        execution_version: execution_snapshot.version(),
+        material_epoch: material_snapshot.material_epoch(),
+        vt_publication_generation: 1,
+        texture_binding_version: 1,
+        texture_image_version: 1,
+    };
+    lighting.set_composite_material_resources(Some(test_composite_material_resources(
+        &runtime,
+        &material_snapshot,
+        &execution_snapshot,
+    )));
+
+    // The shadow planner is fed the same punctual table the composite consumes:
+    // one point light owns a cube at slot 0, and the spot band holds an inactive
+    // place-holder so no later light's index shifts.
+    let spots = [ShadowSpotLight::inactive()];
+    let points = [ShadowPointLight::new(
+        prism_math::Vec3::new(emitter[0], emitter[1], emitter[2]),
+        emitter_range,
+        1.0,
+    )];
+    let shadow_plan: ShadowFramePlan = ShadowFramePolicy::default().plan_with_punctuals(
+        prism_math::Vec3::ZERO,
+        &[],
+        &spots,
+        &[],
+        &points,
+    );
+    assert!(
+        shadow_plan.is_active(),
+        "the fitted point light must publish a shadow block"
+    );
+    let slot = shadow_plan.uniforms.points[0];
+    assert_eq!(slot.light_index, 0, "slot 0 shadows punctual row 0");
+    assert!(slot.enabled > 0.5, "the cube was fitted this frame");
+    // The hit point lies on the light's -Z axis, so the shader's own face
+    // selection (largest |axis| of the light-to-point vector, positive first)
+    // picks NegativeZ. The caster covers exactly that face.
+    let face = CubeFace::NegativeZ;
+    let caster_layer = slot.layer_base + face.index() as u32;
+    assert!(shadow_plan.layer_count > caster_layer);
+    let caster_depth = point_hardware_depth(CASTER_DISTANCE, slot.far);
+    let hit_depth = point_hardware_depth(HIT_DISTANCE, slot.far);
+    assert!(
+        caster_depth < hit_depth,
+        "the caster {caster_depth} must stand in front of the hit point {hit_depth}"
+    );
+
+    let device = runtime.device();
+    let queue = runtime.queue();
+    // A depth atlas cannot be uploaded (`write_texture` rejects depth formats),
+    // so it is established the way the caster pass establishes it: a clear of
+    // the whole array to the far value, then a clear of the one occupied face
+    // to the caster plane's depth.
+    let bake_atlas = |caster: Option<(u32, f32)>| -> (rhi::TextureId, rhi::TextureViewId) {
+        let texture = device.create_texture(&rhi::TextureDescriptor {
+            label: Some("gi-hit-shadow-atlas".into()),
+            size: Extent3d {
+                width: ATLAS_EDGE,
+                height: ATLAS_EDGE,
+                depth_or_array_layers: shadow_plan.layer_count,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rhi::TextureDimension::D2,
+            format: rhi::TextureFormat::Depth32Float,
+            usage: rhi::TextureUsages::TEXTURE_BINDING | rhi::TextureUsages::RENDER_ATTACHMENT,
+        });
+        let array_view = device.create_texture_view(
+            texture,
+            &rhi::TextureViewDescriptor {
+                label: Some("gi-hit-shadow-atlas-array".into()),
+                dimension: rhi::TextureViewDimension::D2Array,
+                ..rhi::TextureViewDescriptor::default()
+            },
+        );
+        // A depth attachment cannot span an array (that needs MULTIVIEW), so
+        // every layer is cleared through its own single-layer view — the same
+        // shape the caster pass records, one pass per cube face.
+        let mut encoder = rhi::CommandEncoder::new();
+        for layer in 0..shadow_plan.layer_count {
+            let clear = match caster {
+                Some((caster_layer, depth)) if caster_layer == layer => depth,
+                _ => 1.0,
+            };
+            let layer_view = device.create_texture_view(
+                texture,
+                &rhi::TextureViewDescriptor {
+                    label: Some("gi-hit-shadow-atlas-layer".into()),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..rhi::TextureViewDescriptor::default()
+                },
+            );
+            encoder.push_render_pass(
+                rhi::RenderPassDescriptor {
+                    label: Some("gi-hit-shadow-atlas-layer".into()),
+                    color_attachments: Vec::new(),
+                    depth_stencil_attachment: Some(rhi::DepthStencilAttachment {
+                        view: layer_view,
+                        depth: Some(rhi::DepthOperations {
+                            load: rhi::DepthLoadOp::Clear(clear),
+                            store: rhi::StoreOp::Store,
+                        }),
+                        stencil: None,
+                    }),
+                },
+                Vec::new(),
+            );
+        }
+        queue.submit(&[encoder.finish()]);
+        (texture, array_view)
+    };
+    let (_caster_atlas, caster_view) = bake_atlas(Some((caster_layer, caster_depth)));
+    let (_empty_atlas, empty_view) = bake_atlas(None);
+    assert!(runtime.wait_idle(), "the fixture atlases clear on GPU");
+    // `LessEqual` is the comparison the composite's own sampler performs.
+    let comparison = device.create_sampler(&rhi::SamplerDescriptor {
+        compare: Some(rhi::CompareFunction::LessEqual),
+        ..rhi::SamplerDescriptor::default()
+    });
+
+    let owner = Arc::new(
+        crate::material::MaterialFrameSnapshotBundle::new(
+            material_snapshot.clone(),
+            execution_snapshot.clone(),
+        )
+        .expect("coherent material frame"),
+    );
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum ShadowState {
+        NoBlock,
+        Caster,
+        ClearedCaster,
+    }
+    // The evaluator's ABI requires the native lobe budget block, even though
+    // this fixture never spends from it.
+    let lobe_budget = device.create_buffer(&BufferDescriptor::new(
+        32,
+        BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    ));
+    runtime
+        .queue()
+        .write_buffer(lobe_budget, 0, bytemuck::cast_slice(&[0u32; 8]));
+    let mut readings = Vec::new();
+    for state in [
+        ShadowState::NoBlock,
+        ShadowState::Caster,
+        ShadowState::ClearedCaster,
+    ] {
+        let mut evaluator = NativeGiMaterialEvaluatorInput::from_material_bundle(&owner)
+            .with_scene_lighting(&extracted)
+            .with_lobe_sample_budget(lobe_budget);
+        match state {
+            ShadowState::NoBlock => {}
+            ShadowState::Caster => {
+                evaluator = evaluator
+                    .with_frame_shadow(shadow_plan)
+                    .with_shadow_atlas(caster_view, comparison);
+            }
+            ShadowState::ClearedCaster => {
+                evaluator = evaluator
+                    .with_frame_shadow(shadow_plan)
+                    .with_shadow_atlas(empty_view, comparison);
+            }
+        }
+        let lighting_pass = lighting
+            .target_pass(&plan, &target, &runtime, [0.0; 3], material_bindings, None)
+            .expect("GI surface admits its target-aware recipe");
+        let hit_output = device.create_buffer(&BufferDescriptor::new(
+            crate::lighting_trace_gpu::HOST_TRACE_OUTPUT_BYTES,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        ));
+        let mut trace = LightingTraceGpu::new(device_handle.clone());
+        let recorder = trace
+            .prepare_graph_with_material_evaluator(
+                runtime.queue(),
+                &BorrowedPackedTraceScene::from(&packed_scene),
+                &rays,
+                hit_output,
+                crate::lighting_trace_gpu::HOST_TRACE_OUTPUT_BYTES,
+                Some(lighting_pass.gi_candidate_target()),
+                Some(evaluator),
+                None,
+            )
+            .expect("material evaluator, shadow atlas, and GI targets prepare");
+        let queues = RenderQueues::new();
+        let functions = DrawFunctions::new();
+        let mut graph = crate::frame::target_graph_with_trace(
+            &target,
+            &queues,
+            &functions,
+            Some(lighting_pass),
+            Some(recorder),
+        );
+        graph.retain_external_owner(material_snapshot.external_owner());
+        graph.retain_external_owner(execution_snapshot.external_owner());
+        let stages = *graph
+            .blackboard()
+            .get::<crate::frame::FrameGraphStages>()
+            .expect("host frame graph publishes its stage receipt");
+        stages.assert_contract();
+        assert_eq!(stages.trace_dispatches, 1);
+        assert_eq!(stages.gi_recipes, 1);
+        let recorded = graph
+            .execute(runtime.device(), runtime.queue())
+            .expect("offscreen host graph submits on the physical GPU");
+        assert!(runtime.wait_idle(), "host graph GPU work completes");
+        drop(recorded);
+        let gi = runtime
+            .queue()
+            .read_buffer(
+                lighting.gi_output_buffer(),
+                crate::lighting_gpu::OUTPUT_BYTES,
+            )
+            .expect("host graph GI output readback must complete")
+            .chunks_exact(4)
+            .map(|bytes| f32::from_ne_bytes(bytes.try_into().expect("f32-sized output")))
+            .collect::<Vec<_>>();
+        readings.push((state, gi));
+    }
+
+    let baseline = &readings[0].1;
+    let shadowed = &readings[1].1;
+    let cleared = &readings[2].1;
+    let bits = |values: &[f32]| {
+        values
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<u32>>()
+    };
+    let digest = |values: &[f32]| {
+        values
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |accumulator, value| {
+                (accumulator ^ u64::from(value.to_bits())).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+    };
+    eprintln!(
+        "GI lane (frame shadow atlas): unshadowed {:?} digest {:#018x}, caster {:?} digest {:#018x}, cleared {:?} digest {:#018x}",
+        &baseline[..4],
+        digest(baseline),
+        &shadowed[..4],
+        digest(shadowed),
+        &cleared[..4],
+        digest(cleared),
+    );
+
+    assert!(
+        baseline.iter().any(|channel| *channel > 0.0),
+        "the unshadowed frame must carry the emitter's light: {baseline:?}"
+    );
+    // The drop has to be decisive: one fully hidden light, not a partial
+    // self-shadowing term. The 1e-4 relative tolerance the Metal fast-math path
+    // needs is three orders looser than this bound.
+    for channel in 0..3 {
+        let lit = baseline[channel];
+        let dark = shadowed[channel];
+        assert!(
+            lit > 1.0e-6,
+            "channel {channel}: the unshadowed frame must carry a measurable signal, got {lit}"
+        );
+        assert!(
+            dark < lit * 1.0e-3,
+            "channel {channel}: a caster between the emitter and the hit point must darken the GI lane \
+             (lit {lit}, shadowed {dark})"
+        );
+        assert!(
+            dark >= 0.0,
+            "channel {channel}: radiance cannot go negative"
+        );
+    }
+    // Clearing the caster face is the same frame the code produced before the
+    // block existed: bit-for-bit, not merely within tolerance.
+    assert_eq!(
+        bits(cleared),
+        bits(baseline),
+        "an unoccluded frame must reproduce the no-shadow-block frame bit for bit \
+         (cleared {cleared:?}, baseline {baseline:?})"
+    );
+}
+
 #[test]
 fn offscreen_frame_graph_runs_shared_display_transform_before_terminal_output() {
     use prism_render_architecture::lighting::ocio::{
