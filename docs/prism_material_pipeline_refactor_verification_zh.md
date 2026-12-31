@@ -4514,3 +4514,23 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
    `preset_target_reports_a_wrong_event_in_the_status_line` 全绿。
 9. 限制：预设只是程序内目录（无文件清单、无用户自定义持久化）；只有门禁级物理证据，没有整图 PT 对拍；
    `frosted_glass` 是吸收片而非体积散射介质；预设无版本/迁移机制。
+
+## 8.82 2026-12-31 L24 文档收敛与 glint GPU 对拍复核
+
+| 项 | 结果 |
+| --- | --- |
+| 编号修复 | L22 与 L23 曾同为 `## 8.80`；L23 改为 `## 8.81`（`720b0a7363`），本文件 §8.4–§8.81 连续无重号 |
+| 汇总节 | 主文档新增 §17.7.63（能力状态表 16 行、已关闭旧表述 3 条、文档缺口 3 条）与 §18.27（当前裁决清单 10 条） |
+| 过期标注 | §17.7.56.6 ③ 标“已由 L21 关闭”；§17.7.57 限制 ② 标“编辑器与时间轴已由 L19 关闭，运行时资产一半仍开放”；§17.7.59.6 ④ 改写为根因已修（`select` 臂取反） |
+| glint 用例 | `physical_gpu_glinted_layers_match_cpu_across_density_and_scale` 重新启用并通过，实测 `max_abs = 1.330e-3`、`max_rel = 6.62e-4`，对 `ROUGH_RESPONSE_TOLERANCE = 3.0e-3` 留 2.3 倍余量 |
+| 根因 | `emit_glint_reflection_lobe`/各向异性瓣把 WGSL `select(f, t, cond)`（`cond` 真取 `t`）用反，`1e6` 回退落在常规分支，瓣被压成零，只剩 `ROUGH_LIGHT[0]/pi = 1.2732395`；改为 `select(<lambda>, 1.0e6, cos <= 1e-6)`（`7d4394e7bb`） |
+| 提交 | 本节的文档改动随 `docs(material): fold the delivered slices into one open-issue ledger` 入库 |
+
+1. 该修正同时覆盖各向异性瓣的 `layer_rplv/layer_rqlv/layer_llv` 一类可见性 lambda，因此
+   “各向异性 + glint”组合也从“瓣被压成零”恢复；`material --lib` 的归一化断言（`∫ D cosθ dω = 1`）
+   在修正前后都通过，说明该缺陷只出现在**发射出的 WGSL**，不在 CPU 参考里。
+2. 复核手段：把 `layer_gr` 写死成 `0.123456` 的常量探针显示 GPU 数值逐位不变，说明偏差不在分支
+   权重；把 `density` 置 0 的探针两侧完全一致，说明不是分层机器或 quad 采样差。真正定位靠对
+   emitted body 插桩读回 8/8 守卫与 lambda 值（`1e6` 出现在常规分支）。
+3. 本节不改变“材质重构整体未完成”的结论，但把它从“一条已知实测失败”变为“无已知实测失败、只余
+   证据缺口”（主帧全链 readback、GI 硬件 parity、跨后端与性能预算；见主文档 §18.27）。
