@@ -698,6 +698,90 @@ pub fn classify_tree(
     class
 }
 
+/// Returns the AOI subject that governs replication of one scene-tree change.
+///
+/// A per-instance change (`local` is `Some`) resolves to the instance when the
+/// observer names it, then to the whole tree, then to a bound entity. A
+/// whole-tree change (`local` is `None`) resolves to the whole tree, then to the
+/// smallest instance of that tree, then to the smallest bound entity, which
+/// matches the precedence [`classify_tree`] uses to decide the change is
+/// interesting at all.
+///
+/// The whole-tree key is the fallback when no member matches, so the result is
+/// always a usable key: callers can look it up in the interest grid without a
+/// second error path for "interesting but unnameable".
+pub fn replication_subject(
+    interest: &AoiInterest,
+    residency: &ResidencyState,
+    tree: SceneTreeKey,
+    local: Option<LocalInstanceId>,
+) -> AoiTarget {
+    if let Some(local) = local {
+        let instance = AoiTarget::Instance { tree, local };
+        if interest.members.contains(&instance) {
+            return instance;
+        }
+    }
+    if interest.members.contains(&AoiTarget::Tree(tree)) {
+        return AoiTarget::Tree(tree);
+    }
+    if let Some(local) = local {
+        if let Some(entity) = bound_entity(residency, tree, Some(local)) {
+            return AoiTarget::Entity(entity);
+        }
+        return AoiTarget::Tree(tree);
+    }
+    if let Some(local) = smallest_instance_member(interest, tree) {
+        return AoiTarget::Instance { tree, local };
+    }
+    if let Some(entity) = bound_entity(residency, tree, None) {
+        return AoiTarget::Entity(entity);
+    }
+    AoiTarget::Tree(tree)
+}
+
+/// Returns the smallest bound entity of `tree`, optionally for one local id.
+fn bound_entity(
+    residency: &ResidencyState,
+    tree: SceneTreeKey,
+    local: Option<LocalInstanceId>,
+) -> Option<u64> {
+    let tree_state = residency.tree(tree)?;
+    let mut found: Option<u64> = None;
+    for binding in tree_state.bindings() {
+        if local.is_some_and(|local| binding.local != local) {
+            continue;
+        }
+        found = Some(match found {
+            Some(entity) => entity.min(binding.entity),
+            None => binding.entity,
+        });
+    }
+    found
+}
+
+/// Returns the smallest instance of `tree` that is a direct interest member.
+fn smallest_instance_member(interest: &AoiInterest, tree: SceneTreeKey) -> Option<LocalInstanceId> {
+    let mut found: Option<LocalInstanceId> = None;
+    for member in interest.members() {
+        let AoiTarget::Instance {
+            tree: member_tree,
+            local,
+        } = member
+        else {
+            continue;
+        };
+        if member_tree != tree {
+            continue;
+        }
+        found = Some(match found {
+            Some(current) => current.min(local),
+            None => local,
+        });
+    }
+    found
+}
+
 /// Projects a scene tree state onto an interest snapshot.
 ///
 /// Trees whose instances are all outside the snapshot are omitted entirely, and
@@ -866,7 +950,7 @@ fn axis_gap(value: i64, min: i64, max: i64) -> i128 {
 }
 
 /// Squared distance from `position` to the nearest point of `bounds`.
-fn nearest_distance_squared(position: GlobalPos, bounds: AabbI64) -> Option<i128> {
+pub(crate) fn nearest_distance_squared(position: GlobalPos, bounds: AabbI64) -> Option<i128> {
     let dx = axis_gap(position.x, bounds.min.x, bounds.max.x);
     let dy = axis_gap(position.y, bounds.min.y, bounds.max.y);
     let dz = axis_gap(position.z, bounds.min.z, bounds.max.z);

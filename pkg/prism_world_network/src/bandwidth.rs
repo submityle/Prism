@@ -44,10 +44,12 @@ use alloc::vec::Vec;
 use prism_world_persist::{LocalInstanceId, SceneTreeKey};
 
 use crate::aoi::{
-    classify_scene_instance, classify_tree, restrict_residency_state, restrict_scene_state,
-    AoiClass, AoiError, AoiFilter, AoiInterest, AoiObserver, AoiSubject,
+    classify_scene_instance, classify_tree, replication_subject, restrict_residency_state,
+    restrict_scene_state, AoiClass, AoiError, AoiFilter, AoiInterest, AoiObserver, AoiSubject,
+    AoiTarget,
 };
 use crate::delta_common::CHUNK_FRAME_OVERHEAD;
+use crate::interest::{InterestError, InterestGrid, InterestPreview};
 use crate::wire::MAX_TRANSPORT_PAYLOAD;
 use crate::{
     ComponentUpdate, InstanceAddition, InstanceRef, ResidencyBudget, ResidencyDelta,
@@ -340,6 +342,7 @@ pub struct AoiTickStats {
     selected_ops: usize,
     deferred_ops: usize,
     dropped_ops: usize,
+    rate_limited_ops: usize,
     bytes_used: usize,
     byte_budget: usize,
     retractions: usize,
@@ -365,6 +368,17 @@ impl AoiTickStats {
     /// Returns how many speculative ops were dropped instead of postponed.
     pub const fn dropped_ops(&self) -> usize {
         self.dropped_ops
+    }
+
+    /// Returns how many ops the interest grid held back this tick.
+    ///
+    /// These ops are neither deferred nor dropped: they never entered the
+    /// selection at all, because their subject's update-rate ring had no
+    /// window open. The work is recollected from the authoritative state on the
+    /// next tick, so a rate-limited op always ships the newest version once
+    /// its ring reopens.
+    pub const fn rate_limited_ops(&self) -> usize {
+        self.rate_limited_ops
     }
 
     /// Returns the bytes charged against the tick budget.
@@ -516,11 +530,19 @@ pub enum ReplicationError {
     SceneTree(SceneTreeError),
     /// The residency encoder rejected a delta.
     Residency(ResidencyError),
+    /// The interest grid rejected a rate round.
+    Interest(InterestError),
 }
 
 impl From<AoiError> for ReplicationError {
     fn from(error: AoiError) -> Self {
         Self::Aoi(error)
+    }
+}
+
+impl From<InterestError> for ReplicationError {
+    fn from(error: InterestError) -> Self {
+        Self::Interest(error)
     }
 }
 
@@ -632,11 +654,23 @@ impl Item {
 /// this connection successfully received, advanced by exactly the ops that were
 /// actually selected for encoding. That is what makes a deferred op reappear,
 /// unchanged, in the next tick.
+///
+/// # Update-rate gating
+///
+/// Attaching an [`InterestGrid`] makes this connection release far subjects
+/// less often. The grid runs *after* the AOI projection and *before*
+/// [`select`], so it only decides which subjects are eligible this tick: the
+/// byte budget still decides what actually fits. A subject postponed by the
+/// budget keeps its ring untouched, and a subject held back by its ring is
+/// simply recollected from the authoritative state next tick. The two limits
+/// therefore never account for the same op twice, and a refusal from either side
+/// leaves this connection byte-identical.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConnectionReplication {
     filter: AoiFilter,
     scene: SceneTreeState,
     residency: ResidencyState,
+    grid: Option<InterestGrid>,
     known: bool,
     published: u64,
     planned: u64,
@@ -649,6 +683,7 @@ impl ConnectionReplication {
             filter: AoiFilter::new(observer),
             scene: SceneTreeState::empty(SceneTreeVersion::EMPTY),
             residency: ResidencyState::empty(ResidencyVersion::EMPTY),
+            grid: None,
             known: false,
             published: 0,
             planned: 0,
@@ -695,6 +730,27 @@ impl ConnectionReplication {
     /// Returns the published residency baseline.
     pub const fn residency(&self) -> &ResidencyState {
         &self.residency
+    }
+
+    /// Returns the attached interest grid, if any.
+    pub const fn grid(&self) -> Option<&InterestGrid> {
+        self.grid.as_ref()
+    }
+
+    /// Attaches an interest grid, replacing any existing one.
+    ///
+    /// A fresh grid has no history, so every subject is classified with its
+    /// full enter thresholds and is eligible on its first tick with work. When
+    /// attaching to a connection that already replicated something, follow the
+    /// next [`Self::resync`] (or call [`InterestGrid::preview_snapshot`]
+    /// yourself) if you do not want that first tick to burst.
+    pub fn set_interest_grid(&mut self, grid: InterestGrid) {
+        self.grid = Some(grid);
+    }
+
+    /// Detaches the interest grid, restoring every-tick replication.
+    pub fn clear_interest_grid(&mut self) -> Option<InterestGrid> {
+        self.grid.take()
     }
 
     /// Forgets the client view; the next plan answers
@@ -778,6 +834,7 @@ impl ConnectionReplication {
             collect_residency_items(delta, residency, interest, &mut items)?;
         }
         items.sort_by_key(Item::sort_key);
+        let offered_ops = items.len();
 
         for item in &items {
             if item.priority == TrafficPriority::SpeculativePrefetch {
@@ -792,6 +849,12 @@ impl ConnectionReplication {
                 });
             }
         }
+
+        let rate_preview = self.rate_gate(tick, residency, interest, &items, subjects)?;
+        if let Some(preview) = &rate_preview {
+            items = apply_rate_gate(items, interest, residency, preview);
+        }
+        let rate_limited_ops = offered_ops.saturating_sub(items.len());
 
         let selection = select(&items, budget, &scene_new_trees, &residency_new_trees);
         if selection.deferred > budget.max_pending() {
@@ -851,12 +914,14 @@ impl ConnectionReplication {
         }
         self.planned = tick;
         self.filter.commit(preview);
+        self.commit_rate_preview(rate_preview);
 
         let stats = AoiTickStats {
-            offered_ops: items.len(),
+            offered_ops,
             selected_ops: selection.scene_ops.len() + selection.residency_ops.len(),
             deferred_ops: selection.deferred,
             dropped_ops: selection.dropped,
+            rate_limited_ops,
             bytes_used,
             byte_budget: budget.max_tick_bytes(),
             retractions: retractions.len(),
@@ -914,6 +979,12 @@ impl ConnectionReplication {
                 tick,
             });
         }
+        let rate_snapshot = match self.grid.as_ref() {
+            Some(grid) => {
+                Some(grid.preview_snapshot(tick, self.filter.observer().position(), subjects)?)
+            }
+            None => None,
+        };
         let scene_view =
             restrict_scene_state(scene, residency, preview.interest(), SceneTreeVersion(tick))
                 .map_err(ReplicationError::SceneTree)?;
@@ -958,6 +1029,7 @@ impl ConnectionReplication {
         self.planned = tick;
         self.known = true;
         self.filter.commit(preview);
+        self.commit_rate_preview(rate_snapshot);
 
         Ok(AoiPlan {
             scene_frames,
@@ -970,12 +1042,48 @@ impl ConnectionReplication {
                 selected_ops: scene_ops + residency_ops,
                 deferred_ops: 0,
                 dropped_ops: 0,
+                rate_limited_ops: 0,
                 bytes_used,
                 byte_budget: budget.max_tick_bytes(),
                 retractions: 0,
                 selected_by_priority,
             },
         })
+    }
+
+    /// Builds this tick's interest-grid preview, or `None` without a grid.
+    ///
+    /// Only ops that carry authoritative state changes are reported as work:
+    /// removals are never rate limited, because holding one back would let a
+    /// destroyed subject linger in the client view.
+    fn rate_gate(
+        &self,
+        tick: u64,
+        residency: &ResidencyState,
+        interest: &AoiInterest,
+        items: &[Item],
+        subjects: &[AoiSubject],
+    ) -> Result<Option<InterestPreview>, ReplicationError> {
+        let Some(grid) = self.grid.as_ref() else {
+            return Ok(None);
+        };
+        let mut worked = BTreeSet::new();
+        for item in items {
+            if !rate_gated(item.priority) {
+                continue;
+            }
+            worked.insert(item_subject(item, interest, residency));
+        }
+        let preview = grid.preview(tick, self.filter.observer().position(), subjects, &worked)?;
+        Ok(Some(preview))
+    }
+
+    /// Installs a rate preview on the attached grid, if both exist.
+    fn commit_rate_preview(&mut self, preview: Option<InterestPreview>) {
+        let (Some(preview), Some(grid)) = (preview, self.grid.as_mut()) else {
+            return;
+        };
+        grid.commit(preview);
     }
 }
 
@@ -1120,6 +1228,59 @@ struct Selection {
     deferred: usize,
     dropped: usize,
     selected_by_priority: [usize; 4],
+}
+
+/// Returns true when an op of this priority obeys the interest grid.
+///
+/// Removals and speculative prefetches are exempt. A removal must never wait
+/// for a ring window, and a prefetch op is already best-effort: it is dropped
+/// rather than deferred, so gating it could only delay a warm-up.
+const fn rate_gated(priority: TrafficPriority) -> bool {
+    matches!(
+        priority,
+        TrafficPriority::NewlyEntered | TrafficPriority::StateChanged
+    )
+}
+
+/// Resolves the interest subject one schedulable op is charged against.
+///
+/// Tree-level ops resolve through the whole-tree key; instance-level ops resolve
+/// through the instance so a per-instance interest member keeps its own ring.
+fn item_subject(item: &Item, interest: &AoiInterest, residency: &ResidencyState) -> AoiTarget {
+    let tree_level = match &item.op {
+        PlannedOp::Scene(op) => matches!(op, SceneOp::TreeAdd(_) | SceneOp::TreeRemove(_)),
+        PlannedOp::Residency(_) => true,
+    };
+    if tree_level {
+        replication_subject(interest, residency, item.tree, None)
+    } else {
+        replication_subject(
+            interest,
+            residency,
+            item.tree,
+            Some(LocalInstanceId(item.local)),
+        )
+    }
+}
+
+/// Drops every op whose subject the interest grid did not admit this tick.
+///
+/// The removed ops are not queued: the caller's baseline stays where it was, so
+/// the next tick recollects them from the authoritative state and ships whatever
+/// version is current then.
+fn apply_rate_gate(
+    items: Vec<Item>,
+    interest: &AoiInterest,
+    residency: &ResidencyState,
+    preview: &InterestPreview,
+) -> Vec<Item> {
+    items
+        .into_iter()
+        .filter(|item| {
+            !rate_gated(item.priority)
+                || preview.is_admitted(item_subject(item, interest, residency))
+        })
+        .collect()
 }
 
 /// Fills the tick budget in canonical priority order.

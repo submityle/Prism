@@ -21,6 +21,7 @@ mod crypto_transport;
 mod delta_codec;
 mod delta_common;
 mod firewall;
+mod interest;
 mod move_auth;
 #[cfg(feature = "crypto")]
 mod psk_handshake;
@@ -48,9 +49,9 @@ pub use amplification::{
     AmplificationRefusal, AmplificationStats, ResponseClass,
 };
 pub use aoi::{
-    classify_scene_instance, classify_tree, restrict_residency_state, restrict_scene_state,
-    AoiChangeSet, AoiClass, AoiCone, AoiError, AoiFilter, AoiInterest, AoiObserver, AoiPreview,
-    AoiRatio, AoiSubject, AoiTarget,
+    classify_scene_instance, classify_tree, replication_subject, restrict_residency_state,
+    restrict_scene_state, AoiChangeSet, AoiClass, AoiCone, AoiError, AoiFilter, AoiInterest,
+    AoiObserver, AoiPreview, AoiRatio, AoiSubject, AoiTarget,
 };
 pub use bandwidth::{
     AoiPlan, AoiReplicationHub, AoiResyncDirective, AoiRetraction, AoiTick, AoiTickStats,
@@ -66,6 +67,10 @@ pub use delta_codec::{
     DeltaCodecError, BODY_COUNTS_BYTES,
 };
 pub use firewall::{FirewallError, FirewallStats, FirewallVerdict, ReplicationFirewall};
+pub use interest::{
+    stagger_of, InterestBoundKind, InterestError, InterestGrid, InterestGridBounds,
+    InterestGridConfig, InterestPreview, RateTier, TierBoundary, TierRates, UpdateTier,
+};
 pub use move_auth::{
     BudgetUsage, FrameOutcome, MoveAuthBudget, MoveAuthError, MoveAuthPolicy, MoveAuthStats,
     MoveAuthority, MoveBudgetKind, MoveInput, MoveIntent, MoveState, MoveTickReport, MoveVec,
