@@ -296,7 +296,6 @@ fn a_poked_body_restores_joint_work_in_the_same_frame() {
 #[test]
 #[ignore = "timing instrument; run explicitly with --ignored --nocapture"]
 #[expect(
-    clippy::cast_precision_loss,
     clippy::print_stdout,
     reason = "the bench reports frame times as f32 milliseconds"
 )]
@@ -370,10 +369,6 @@ fn settled_joint_frame_cost() {
 
 /// Steps a settled world `frames` times and reports mean, p50 and p95 frame time
 /// in milliseconds, polling metrics once per frame as the sibling bench does.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "frame times are reported as f32 milliseconds"
-)]
 fn measure_settled(
     world: &mut GpuResidentRigidWorld,
     frames: usize,

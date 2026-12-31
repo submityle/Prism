@@ -44,60 +44,6 @@ fn context() -> Option<GpuContext> {
 fn snapshot(world: &mut GpuResidentRigidWorld) -> Vec<ResidentBodySnapshot> {
     world.read_bodies().expect("readback never faults")
 }
-
-/// Drops a sphere from `start_height` onto the ground and returns the apex height
-/// of every bounce it takes, in order.
-///
-/// The apex is the highest centre of mass between two ground contacts, so it is
-/// directly comparable to the analytic `h_{n+1} = e^2 h_n` decay of the free
-/// flight above the sphere's radius.
-fn bounce_apexes(iterations: u32, start_height: f32, radius: f32, frames: usize) -> Vec<f32> {
-    let Some(ctx) = context() else {
-        return Vec::new();
-    };
-    let bodies = vec![
-        ResidentBody::solid_sphere(Vec3::new(0.0, start_height, 0.0), radius, 1000.0)
-            .with_restitution(RESTITUTION),
-        ResidentBody::halfspace(Vec3::Y, 0.0),
-    ];
-    let config = ResidentWorldConfig {
-        restitution_iterations: iterations,
-        // A bouncing sphere crosses "quiet" at every apex; sleeping there would
-        // end the measurement rather than the bounce.
-        sleep_time: f32::MAX,
-        ..ResidentWorldConfig::default()
-    };
-    let mut world = GpuResidentRigidWorld::new(&ctx, &bodies, config)
-        .expect("a sphere on a halfspace is a supported scene");
-
-    let mut apexes = Vec::new();
-    let mut rising = false;
-    let mut best = 0.0_f32;
-    let mut touched = false;
-    for _ in 0..frames {
-        world.step().expect("a supported scene never faults");
-        let y = snapshot(&mut world)[0].position.y;
-        if y <= radius + 1.0e-4 {
-            touched = true;
-            if rising && best > radius {
-                apexes.push(best);
-            }
-            rising = false;
-            best = 0.0;
-        } else if touched {
-            if y > best {
-                best = y;
-                rising = true;
-            }
-        }
-    }
-    // The last flight may still be in the air when the sampling window ends.
-    if rising && best > radius {
-        apexes.push(best);
-    }
-    apexes.into_iter().take(6).collect()
-}
-
 /// One dropped scene, all of which isolate a different restitution hazard.
 #[derive(Clone, Copy)]
 enum Scene {
@@ -135,9 +81,7 @@ impl Rebound {
 /// turns upward, and the window is the distribution of every dynamic body's
 /// vertical speed over the 40 frames following the turn.
 fn rebound_profile(iterations: u32, scene: Scene) -> Option<Rebound> {
-    let Some(ctx) = context() else {
-        return None;
-    };
+    let ctx = context()?;
     let bodies = match scene {
         Scene::Sphere => vec![
             ResidentBody::solid_sphere(Vec3::new(0.0, 1.80, 0.0), 0.25, 1000.0)
@@ -239,6 +183,9 @@ struct Distribution {
     p50: f32,
     p95: f32,
     max: f32,
+    /// Frames in the window whose vertical speed reversed sign, i.e. the impact
+    /// still ringing: kept as evidence even when no assertion reads it.
+    #[expect(dead_code, reason = "recorded as evidence; read by the diagnostic printout")]
     ringing: usize,
 }
 
@@ -311,7 +258,9 @@ fn diagnose_flat_box_impact() {
             let snapshot = snapshot(&mut world);
             let body = snapshot[0];
             lowest = lowest.min(body.position.y);
-            if frame >= 40 && frame < 100 && (body.position.y < 0.62 || body.linear_velocity.y > 0.0) {
+            if (40..100).contains(&frame)
+                && (body.position.y < 0.62 || body.linear_velocity.y > 0.0)
+            {
                 println!(
                     "  {iterations} sweep(s) frame {frame:>3}: y {:.4} vy {:+.4} wy {:+.4}",
                     body.position.y, body.linear_velocity.y, body.angular_velocity.y
