@@ -4809,9 +4809,110 @@ out[c]     = T[c] + a[c] * (1 - T[c])  ==  1 - (sigma_a[c] / sigma_t[c]) * (1 - 
 
 ##### 17.7.65.4 仍未完成
 
-1. 三视图都是只读摘要：没有图编辑、没有介质栈编辑（介质仍只能在 XML/代码里改）。
+1. ~~三视图都是只读摘要：没有图编辑、没有介质栈编辑（介质仍只能在 XML/代码里改）。~~
+   已部分由 L26 关闭：介质视图可步进散射/吸收/厚度，图视图可选择与重排层；
+   仍不能插入/删除层，见 `§17.7.67.5`。
 2. Graph 视图只有计数与 hash，没有逐层/逐界面的连接关系图（没有拓扑边清单与层的出入射配对）。
 3. 成本/预算仍是文本行，没有可视化，也没有“超预算行高亮”以外的交互。
+
+#### 17.7.66 L26（一）：材质程序编译调度器（2026-12-31）
+
+`§17.8.6` 的 GPU 材质编译调度此前只有设计文字：谁先编译、重复请求怎么合并、缓存多大、
+可见性优先级如何生效，都没有一处可以在 CPU 上被钉住的语义。本轮把**调度决策**从设备与生成器里
+拆出来，落成 `pkg/prism_render_material/src/schedule.rs`（922 行）——它不碰 GPU、不改生成器，
+只回答“这一帧应该编译哪些变体、哪些被合并、哪些被推迟、哪些被丢弃”。
+
+##### 17.7.66.1 变体键与特征集
+
+变体身份是 `ArchetypeKey { topology_hash, features, abi_version, compiler_version }`，
+`same_variant` 逐字段相等才复用。特征集 `MaterialFeatureSet(u32)` 用位集描述能力开关
+（`FILM`/`SPECTRAL`/`SCATTERING`/…/`COVERAGE` 等），并提供 `contains`/`intersects`/`union`/
+`from_bits`（未知位返回 `None`，避免把未来位静默当成当前能力）。把 `abi_version` 与
+`compiler_version` 放进键里，意味着生成器输出格式一变、缓存自然整体失效，不依赖调用方记得清缓存。
+
+##### 17.7.66.2 准入、派发与缓存
+
+`CompileScheduler` 的三段语义：
+
+1. **请求**（`request`/`request_batch`）：命中缓存直接 `Cached`；与在队列或 in-flight 中同键的请求
+   合并成 `Coalesced`（`source_bytes` 取两者较大值，避免同键不同尺寸的抖动）；否则入队并分配单调
+   递增 `sequence`。队列满时若新请求更紧急则驱逐最弱队列项（`rank` 最大、`sequence` 最大），
+   否则新请求本身被拒，两条路径都计入 `dropped` 并出现在下一次 `tick` 的 `SchedulePlan.dropped` 里。
+2. **派发**（`tick(frame)`）：按 `RequestPriority`（`Visible` < `Prefetch` < `Idle`，声明序即派发序）
+   再按 `sequence` 出队，受 `max_per_frame`（默认 4）与 `max_in_flight`（默认 2）双重约束；
+   被 in-flight 上限挡住的项计入 `deferred`，被每帧上限挡住的**不算** stall，只是留到下一帧。
+   `Visible` 的 `deadline_frame` 是当前帧，`Prefetch` 是 `frame + 8`，让下游能区分“已经迟了”和“还早”。
+3. **完成**（`complete`）：把键放进 LRU 缓存（容量默认 512，`0` 表示禁用缓存），淘汰只计 `evicted`、
+   不混进 `dropped`；重复完成或未知键报 `DuplicateCompletion`/`UnknownRequest` 且不改变状态。
+
+`request_batch` 先按 `(priority, key, source_bytes)` 全序规范化再入队，因此**同一集合任意输入顺序
+得到同一 plan**（结果仍按输入序回填），这是“帧内多处申请编译”能确定性复现的前提；单条 `request`
+则保持到达顺序的 FIFO，因为帧内调用点本身有先后语义。
+
+##### 17.7.66.3 统计与不变量
+
+`SchedulerStats` 是 12 个累计计数器，测试脚本化 40 步断言九个累计量逐步非降，并钉住三条不变量
+（请求 = 合并 + 新建 + 丢弃、在飞 = 已完成 + 仍在飞、缓存 = 命中 + 未命中 − 淘汰）。
+两个固定种子各跑 1000 步随机操作，断言 `pending ≤ 6`、`in_flight ≤ 2`、`cached ≤ 4`、
+plan 无重复键且 `complete` 不 panic；这就是“调度器不会因为错误调用序列失控”的证据。
+
+##### 17.7.66.4 边界
+
+1. 只是决策层：不调用设备、不生成 WGSL、也没有常驻调度线程，接入 `execution`/`render_state`
+   的消费方仍需另做（这也是 `§17.8.6` 只算“半边”的原因）。
+2. `deadline_frame` 只是建议值，没有违约计数器与超时降级策略。
+3. 变体键不含纹理/采样器绑定集合，MaterialX 纹理差异仍由调用方并入 `topology_hash`。
+
+#### 17.7.67 L26（二）：图/介质视图可编辑与散射持久化（2026-12-31）
+
+L25 的三视图是只读摘要，且当时留下一个真实缺口：`MediumScattering` 进了 IR 与生成器，
+却没进文档序列化。因为 `apply_layer_stack_edit` 每次都要走 `LayerStack::from_document` →
+改 → `apply_to_document`，任何“只加编辑变体、不加序列化”的写法都是空操作——散射会在往返中
+被静默丢掉，发布产物也就丢掉了它。本轮按此把两件事一起做。
+
+##### 17.7.67.1 散射进入文档
+
+层元素新增**可选** input `medium_scattering`（`float`，只写 `sigma_s`，各向同性 `g ≡ 0` 仍不暴露）：
+
+- 只在层确实散射时写出；`sigma_s == 0` 在模型里归一到 `None`，因此**从不写出 `0`**；
+- 没有该 input 的旧文档读回 `None`，**逐字节与逐位 hash 都不变**（无散射 pin
+  `15020391633356239842`/`9603015295641688387`/`12329716152669460912` 不受影响）；
+- 非法值语义：非数字 → `InvalidXml`；负值/非 float 类型 → `MalformedDocument`；`"0"` → `None`。
+
+##### 17.7.67.2 介质视图步进
+
+选中层后三个步进（全部走 `LayerStackWorkbench` 编辑流，因此 revision +1、dirty、验证 stale、可 undo）：
+
+| 动作键 | 语义 | 夹紧 |
+| --- | --- | --- |
+| `material:view:medium:scattering:up|down` | `sigma_s` ±0.05，归零写回 `None` | `[0, 4]` |
+| `material:view:medium:absorption-up|down` | 三通道同步 ±0.05（一次编辑只 +1 revision，保持色相） | 逐通道 `[0, 64]` |
+| `material:view:medium:thickness-up|down` | 厚度 ±0.05 | `[0, 100]` |
+
+散射归零后 `program hash` 与从未设置散射时逐位相同——这是“关掉散射”不是“加一个 0 值介质量”的证据。
+
+##### 17.7.67.3 图视图选择与重排
+
+`material:view:graph:select:{id}` 选中层，`material:view:graph:up|down` 复用 `move_layer` 重排。
+越界不改文档，原因写进 status 行；重排后 `LayerIdentity` 跟随层（L22），因此状态绑定与新顺序下的
+`sample_and_apply` 仍驱动原来那一层（测试断言驱动的是 coat 而不是 base）。
+
+##### 17.7.67.4 测试与验证
+
+面板 10 项（散射步进 + revision/dirty/stale/undo、散射夹紧与 hash 回退、吸收三通道与夹紧、
+厚度夹紧、无选择报错、图选择与重排保持 identity、越界不改文档、重排后绑定仍指向原层、
+编辑与 undo 后视图不变、900 px 逐按钮真实点击）、authoring 4 项（散射 XML 往返、`sigma_s=0`
+删除 input 且 hash 逐位相同、非法值语义、workbench 编辑 bump revision 且 undo 回 hash）。
+
+计数：`prism_editor_app --lib` **146/0**（基线 136 + 10）、
+`prism_render_material_authoring --lib --tests` **280/0**（19 个目标，基线 276 + 4）、
+`prism_render_material --lib` **1151/0**（基线 1135 + 16 个调度器测试）。
+
+##### 17.7.67.5 仍未完成
+
+1. 严格旧 reader 会拒收带 `medium_scattering` 的文档（当前唯一读者是本 crate，故未加版本协商）。
+2. 散射 > 0 会改变 program hash，下游若有散射栈的 hash pin 需更新；面板只暴露各向同性 `g = 0`。
+3. 图视图仍不能插入/删除层，只能选择与重排；六个步进按钮在窄于 900 px 时可能换行，未测。
 
 ### 17.8 核心分层之后的次时代升级路线
 
@@ -5474,7 +5575,24 @@ realtime↔reference 图像与性能预算）。
 
 1. 散射是**单次散射 + 方向塌缩**，不是随机游走。`tau` 大、反照率高时高估（`tau=5, a=0.8` 约 2.5×，
    §17.7.64.2），因此不能用于厚玻璃、蜡、皮肤这类多次散射主导的介质；它们仍属 §17.8.3 的独立能力档。
-2. 三视图是**只读摘要**，不提供图编辑与介质栈编辑，也没有拓扑边清单与成本可视化。
+2. ~~三视图是**只读摘要**，不提供图编辑与介质栈编辑，也没有拓扑边清单与成本可视化。~~
+   已部分由 L26 关闭：介质视图可编辑散射/吸收/厚度、图视图可选择与重排，见 `§17.7.67`；
+   仍无插入/删除层、无拓扑边清单、无成本可视化。
 
 结论不变：材质重构仍是“局部完成、整体未完成”；与之前相比，`prism_render_app` 已**没有已知的实测
 失败用例**（glint 6% 由 `7d4394e7bb` 修掉，§8.82），剩余全部是证据缺口与能力档缺口。
+
+## 18.29 2026-12-31 裁决更新（截至 L26）
+
+L26 关闭了两条“工程化”条目的一部分，其余不变：
+
+| §18.27/§18.28 条目 | L26 后的状态 |
+| --- | --- |
+| 8. GPU 编译调度与变体预热/DDC | **决策层已交付**：`schedule.rs` 给出变体键、优先级派发、每帧/in-flight 上限、合并与 LRU 缓存、12 项统计与两条固定种子随机测试（§17.7.66）；仍未接入 `execution`/`render_state` 消费方，也没有真实异步编译与 PSO/显存报告 |
+| 9. 编辑器三视图与资产自动报告 | **视图编辑已关闭一半**：介质视图可步进散射/吸收/厚度、图视图可选层与重排（`LayerIdentity` 跟随），散射进入文档并可无损往返（§17.7.67）；仍无插入/删除层、无资产提交自动报告、无预设外部清单、发布仍非目录级原子 |
+| 5. 介质散射与折射阴影 | 散射的**持久化缺口**已关闭（L25 只进了 IR/生成器，文档往返会丢，现由 `medium_scattering` input 修复）；折射阴影/内部多次反射/GI 边界仍开放，单次散射近似的能力边界不变（§17.7.64.2） |
+| 其余（主帧全链 readback golden、完整 registered/MaskBlend/VT + GI 硬件 parity、realtime↔PT 图像 parity、跨 backend/多适配器、P50/P95/P99 预算 gate、完整 MaterialX、状态损伤联动、时空重建、光谱蓝端与光谱 glint、纤维/绒面） | 不变，仍开放 |
+
+**结论**：L26 之后材质侧“缺失的机制”进一步收敛到两条硬骨头——**证据**（主帧全链、跨后端、图像级
+parity、性能分位预算）与**物理能力档**（多次散射体积、损伤/时空、纤维与绒面）。两条都不适合再用
+单点切片糊过去，需要单独的重型工作项。

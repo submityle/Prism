@@ -4561,3 +4561,33 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
 3. 仍开放：角分布不守恒、多次散射主导高估、`MediumStack` IR 无 `g` 字段（桥接错误不可达）、
    无 `LayerParameter` 覆盖与编辑器散射行、折射阴影/内部多次反射/GI 边界语义；三视图只读且 Graph
    视图无拓扑边清单。详见主文档 §17.7.64.6 与 §17.7.65.4。
+
+## 8.84 2026-12-31 L26 编译调度器与图/介质视图编辑
+
+### 8.84.1 结果表
+
+| 维度 | 证据 |
+| --- | --- |
+| 调度器位置 | 新建 `pkg/prism_render_material/src/schedule.rs`（922 行）+ `text/unit/schedule.rs`（609 行），`lib.rs` 注册 7 行；不碰 GPU、不改生成器 |
+| 变体键 | `ArchetypeKey{topology_hash,features,abi_version,compiler_version}` + `same_variant`；`MaterialFeatureSet(u32)` 位集，`from_bits` 对未知位返回 `None` |
+| 优先级 | `RequestPriority{Visible,Prefetch,Idle}` 声明序即派发序；`deadline_frame` = 当前帧 / `frame+8` / 无 |
+| 准入 | 缓存命中 `Cached`；同键合并 `Coalesced`（`source_bytes` 取大）；队列满时更紧急者驱逐最弱队列项，否则新请求被拒，两条路径都计 `dropped` |
+| 派发 | `tick(frame)` 受 `max_per_frame`(4) 与 `max_in_flight`(2) 约束；`deferred` 只统计被 in-flight 挡住的就绪项，被每帧上限挡住不算 stall |
+| 缓存 | LRU 容量 512（`0` 禁用），淘汰只计 `evicted` 不混入 `dropped`；`complete` 对重复/未知键报 `DuplicateCompletion`/`UnknownRequest` 且不改状态 |
+| 确定性 | `request_batch` 按 `(priority,key,source_bytes)` 全序规范化，同集合任意输入序得到同一 `SchedulePlan` 与 `SchedulerStats`（结果仍按输入序回填） |
+| 统计不变量 | 40 步脚本：9 个累计量逐步非降 + 三条等式；两个固定种子 1000 步随机操作 `pending≤6`/`in_flight≤2`/`cached≤4`/无重复键/不 panic |
+| 散射持久化 | 层元素新增可选 `medium_scattering`（only-when-`Some`，`sigma_s==0` 归一到 `None` 且不写出）；无散射文档逐字节不变，无散射 hash pin `15020391633356239842`/`9603015295641688387`/`12329716152669460912` 不变；非数字→`InvalidXml`、负值/非 float→`MalformedDocument`、`"0"`→`None` |
+| 介质视图步进 | `material:view:medium:scattering:up|down`（±0.05，`[0,4]`，归零写 `None`）、`absorption-up|down`（三通道同步 ±0.05，逐通道 `[0,64]`，一次编辑 +1 revision）、`thickness-up|down`（±0.05，`[0,100]`）；全部走 workbench 编辑流（revision+1/dirty/stale/undo） |
+| 图视图编辑 | `material:view:graph:select:{id}` 选层、`up|down` 复用 `move_layer`；越界不改文档并把原因写进 status；重排后 `LayerIdentity` 跟随层，状态绑定仍驱动原层（断言驱动 coat 而非 base） |
+| 面板测试 | 新增 10 项（含散射归零后 hash 回退、absorption 三通道同步与夹紧、重排后绑定仍指向原层、编辑与 undo 后视图不变、900 px 逐按钮真实点击） |
+| 测试计数 | `prism_render_material --lib` **1151/0**（基线 1135 + 16 调度器测试）；`prism_render_material_authoring --lib --tests` **280/0**（19 个目标，基线 276 + 4）；`prism_editor_app --lib` **146/0**（基线 136 + 10） |
+
+### 8.84.2 说明
+
+1. 本轮修掉的是 L25 留下的**真实缺口**：`MediumScattering` 只进了 IR 与生成器、没进文档序列化，
+   而 `apply_layer_stack_edit` 每次都要走 document 往返，于是任何“只加编辑变体”的写法都会静默丢
+   散射、发布产物也会丢。修复方式选择“可选 input + 归零即移除”，因此无散射文档与旧版本逐字节相同。
+2. 调度器是纯 CPU 决策层：不调用设备、不生成 WGSL、无常驻线程，`execution`/`render_state` 的接入
+   仍开放（主文档 §17.7.66.4）。
+3. 已知边界：严格旧 reader 会拒收带 `medium_scattering` 的文档（当前唯一读者是本 crate）；散射 > 0
+   会改变 program hash；图视图不能插入/删除层；窄于 900 px 未测。
