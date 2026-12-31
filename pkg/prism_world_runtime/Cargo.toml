@@ -49,6 +49,11 @@ sdf_ecs_gpu = ["gpu_proxy", "dep:prism_ecs"]
 # reason this is a feature instead of an unconditional module: `scene_host`
 # pulls in the typed ECS host and is not `no_std`.
 streaming_tick = ["std", "prism_world/scene_host"]
+# Cross-tile navigation hosting over `prism_world_terrain` grids: caches one grid
+# per tile, chains the per-tile searches across measured seams, and turns a missing
+# grid into a recorded load demand. Off by default because it pulls the terrain
+# crate into a crate that otherwise only needs world and IO.
+nav_host = ["dep:prism_world_terrain"]
 
 [[test]]
 name = "cell_payload_zero_copy"

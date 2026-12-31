@@ -159,6 +159,8 @@ mod hlod_tick_host;
 #[cfg(feature = "std")]
 mod io_adapter;
 mod io_preempt;
+#[cfg(feature = "nav_host")]
+mod nav_host;
 #[cfg(feature = "tasks")]
 mod priority_cell_io;
 #[cfg(feature = "proxy_host")]
@@ -172,6 +174,14 @@ mod scheduled_io;
 #[cfg(feature = "streaming_tick")]
 pub use hlod_tick_host::{
     HlodHostConfig, HlodHostError, HlodHostFailure, HlodHostFrame, HlodHostLoad, HlodTickHost,
+};
+#[cfg(feature = "nav_host")]
+pub use nav_host::{
+    NavExpectReceipt, NavHost, NavHostAnswer, NavHostConfig, NavHostError, NavHostInstallReceipt,
+    NavHostPath, NavHostRequest, NavHostState, NavHostStats, NavSeamCrossing, NavSeamField,
+    NavTileCell, NavTileDemand, NavTileDemandRecord, NavTileNeed, NavTileSegment,
+    NAV_HOST_NODE_BYTES, NAV_HOST_NODE_WORK, NAV_HOST_SEAM_PAIR_BYTES, NAV_HOST_SEAM_PORT_WORK,
+    NAV_HOST_VERSION,
 };
 #[cfg(all(feature = "streaming_tick", feature = "scene_templates"))]
 mod session;
@@ -203,6 +213,9 @@ mod io_preempt_starvation_tests;
 #[cfg(test)]
 #[path = "../text/unit/io_preempt.rs"]
 mod io_preempt_tests;
+#[cfg(all(test, feature = "nav_host"))]
+#[path = "../text/unit/nav_host.rs"]
+mod nav_host_tests;
 #[cfg(all(test, feature = "tasks"))]
 mod priority_cell_io_tests;
 #[cfg(all(test, feature = "proxy_host"))]
