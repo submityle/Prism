@@ -1797,8 +1797,19 @@ impl BelowTerrainProbe {
     }
 }
 
-/// Rounds `value / divisor` to nearest, halves away from zero, with `divisor > 0`.
+/// Rounds `value / divisor` to nearest, halves away from zero, for either sign.
+///
+/// `box_exit_um` divides by the exit direction component, which is negative when
+/// the exit face lies on the `-axis` side, so the sign cannot be assumed. The
+/// sign is normalised here rather than at the call site: with a negative divisor
+/// the `divisor / 2` correction used to be subtracted instead of added, and an
+/// exact multiple came back one micrometre short (`6000` became `5999`).
 fn div_round(value: i128, divisor: i128) -> i128 {
+    let (value, divisor) = if divisor < 0 {
+        (-value, -divisor)
+    } else {
+        (value, divisor)
+    };
     if value >= 0 {
         (value + divisor / 2) / divisor
     } else {

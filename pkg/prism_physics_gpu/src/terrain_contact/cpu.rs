@@ -208,6 +208,11 @@ fn point_b_m(candidate: &Candidate) -> [f64; 3] {
 /// under an add-half-then-shift), and the bridge's choice is the one that must be
 /// mirrored.
 fn div_round(value: i128, divisor: i128) -> i128 {
+    let (value, divisor) = if divisor < 0 {
+        (-value, -divisor)
+    } else {
+        (value, divisor)
+    };
     if value >= 0 {
         (value + divisor / 2) / divisor
     } else {

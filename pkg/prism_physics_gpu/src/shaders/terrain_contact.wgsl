@@ -283,14 +283,24 @@ fn i64_div_trunc(numerator: I64, divisor: i32) -> I64 {
 // Rounds `value / divisor` to nearest, halves away from zero, matching the CPU's
 // `div_round` for a signed, non-power-of-two divisor.
 fn div_round_small(value: I64, divisor: i32) -> I64 {
-    let half = divisor / 2;
-    var numerator = i64_add(value, i64_from_i32(half));
+    // `box_exit` divides by the exit direction component, which is negative when
+    // the exit face lies on the -axis side, so the sign cannot be assumed: with a
+    // negative divisor the `half` correction would be subtracted instead of
+    // added and an exact multiple would come back one micrometre short.
+    var scaled = value;
+    var denominator = divisor;
+    if (denominator < 0) {
+        scaled = i64_neg(scaled);
+        denominator = -denominator;
+    }
+    let half = denominator / 2;
+    var numerator = i64_add(scaled, i64_from_i32(half));
     var negate = false;
-    if (value.hi < 0) {
-        numerator = i64_add(i64_neg(value), i64_from_i32(half));
+    if (scaled.hi < 0) {
+        numerator = i64_add(i64_neg(scaled), i64_from_i32(half));
         negate = true;
     }
-    let quotient = i64_div_trunc(numerator, divisor);
+    let quotient = i64_div_trunc(numerator, denominator);
     if (negate) {
         return i64_neg(quotient);
     }

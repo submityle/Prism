@@ -16,16 +16,14 @@
 //! * the comparator orders equal-depth points by body witness ascending, which
 //!   is the tie-break that keeps the kernel's selection identical to the twin's.
 //!
-//! Two expectations below look like off-by-one errors and are neither: they are
-//! the bridge's own rounding, pinned here so a later "fix" has to be a
-//! deliberate change. `div_round` in
-//! `prism_world_physics_bridge::sdf::terrain_contact` assumes a positive
-//! divisor, but `box_exit_um` divides by the exit direction component, which is
-//! negative when the exit face lies on the `-axis` side. For a negative divisor
-//! the `divisor / 2` correction is subtracted instead of added, so an exact
-//! multiple comes back one micrometre short — `6000` becomes `5999`. The twin
-//! reproduces that bit for bit, and the kernel must too, or the `GPU` channel
-//! would silently disagree with the `CPU` path it replaces.
+//! `div_round` normalises the divisor sign before rounding. `box_exit_um`
+//! divides by the exit direction component, which is negative when the exit face
+//! lies on the `-axis` side, so the sign cannot be assumed: with a negative
+//! divisor the `divisor / 2` correction used to be subtracted instead of added
+//! and an exact multiple came back one micrometre short (`6000` became `5999`).
+//! The twin and the kernel both round on the magnitude, so an exit through the
+//! `-axis` face agrees with the `+axis` face, and the pinned `6_000` below is
+//! what a further rounding change has to break deliberately.
 
 use prism_physics_gpu::{
     cpu_terrain_triangle_contacts, TerrainBox, TerrainContactClass, TerrainContactConfig,
@@ -82,11 +80,36 @@ fn both_families_fire_once_on_a_plane_crossing_box() {
         assert_eq!(point.normal_q16, [0, 0, ONE]);
     }
 
+    // Both families report 6 mm here: the bottom corners sit exactly on the
+    // plane's depth and the exit through the `-z` face is an exact multiple. The
+    // tie is broken by the body witness ascending, and the `-z` vertex witnesses
+    // `[0, 0]` while the projected corner witnesses `[100_000, 100_000]`, so the
+    // exit point ranks first. Before the divisor-sign fix the exit came back one
+    // micrometre short (5999) and the corner-on-face point won on depth alone.
+    let exit = contacts[0];
+    assert_eq!(exit.class, TerrainContactClass::TriangleCornerInBox);
+    assert_eq!(exit.rank, 0);
+    assert_eq!(
+        exit.depth_um, 6_000,
+        "the exit direction on the -z face is negative; the divisor sign must \
+         not change the rounding, and 6000 um is an exact multiple"
+    );
+    assert_eq!(
+        exit.point_a_um,
+        [0, 0, 0],
+        "the terrain witness is the vertex"
+    );
+    assert_eq!(
+        exit.point_b_um,
+        [0, 0, -6000],
+        "the body witness is pushed out through the bottom face by the depth"
+    );
+
     // The bottom corners are exactly 6 mm below the plane, so corner-on-face
-    // reports 6000 and the deeper point ranks first.
-    let project = contacts[0];
+    // reports 6000 as well and loses the tie on its body witness.
+    let project = contacts[1];
     assert_eq!(project.class, TerrainContactClass::BoxCornerOnFace);
-    assert_eq!(project.rank, 0);
+    assert_eq!(project.rank, 1);
     assert_eq!(project.depth_um, 6_000, "the box bottom is 6 mm below z=0");
     assert_eq!(
         project.point_a_um,
@@ -97,24 +120,6 @@ fn both_families_fire_once_on_a_plane_crossing_box() {
 
     // Only the `+x +y` corner projects inside the triangle: the other seven
     // have a negative coordinate, which puts them outside its half-planes.
-    let exit = contacts[1];
-    assert_eq!(exit.class, TerrainContactClass::TriangleCornerInBox);
-    assert_eq!(exit.rank, 1);
-    assert_eq!(
-        exit.depth_um, 5_999,
-        "the exit direction on the -z face is negative, and the bridge's \
-         div_round rounds a negative divisor one micrometre short"
-    );
-    assert_eq!(
-        exit.point_a_um,
-        [0, 0, 0],
-        "the terrain witness is the vertex"
-    );
-    assert_eq!(
-        exit.point_b_um,
-        [0, 0, -5999],
-        "the body witness is pushed out through the bottom face by the depth"
-    );
 
     // The metre accessors agree with the fixed-point fields.
     assert!((project.depth_m() - 0.006).abs() < 1.0e-12);
@@ -187,11 +192,13 @@ fn the_per_pair_cap_keeps_the_deepest_points() {
     let contacts = twin_with(capped, overlapping_box(), plane_triangle());
     assert_eq!(contacts.len(), 1);
     assert_eq!(contacts[0].rank, 0);
-    // 6 mm versus 5.999 mm: the corner-on-face point is strictly deeper, so the
-    // cap keeps it without needing the tie-break.
-    assert_eq!(contacts[0].class, TerrainContactClass::BoxCornerOnFace);
+    // Both families are exactly 6 mm deep here, so the cap keeps whichever the
+    // tie-break puts first: the `-z` vertex witnesses `[0, 0]` and the projected
+    // corner witnesses `[100_000, 100_000]`, so the exit point wins. With the
+    // pre-fix rounding it read 5.999 mm and the corner won on depth instead.
+    assert_eq!(contacts[0].class, TerrainContactClass::TriangleCornerInBox);
     assert_eq!(contacts[0].depth_um, 6_000);
-    assert_eq!(contacts[0].point_b_um, [100_000, 100_000, -6000]);
+    assert_eq!(contacts[0].point_b_um, [0, 0, -6000]);
 }
 
 #[test]
@@ -274,6 +281,11 @@ fn ranks_are_dense_and_bounded_by_the_cap() {
 /// Deliberately written from the definition rather than shared with the module
 /// under test, so a rounding change in the twin cannot hide behind it.
 fn div_round(value: i128, divisor: i128) -> i128 {
+    let (value, divisor) = if divisor < 0 {
+        (-value, -divisor)
+    } else {
+        (value, divisor)
+    };
     if value >= 0 {
         (value + divisor / 2) / divisor
     } else {
