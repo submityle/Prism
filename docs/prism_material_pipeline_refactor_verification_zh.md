@@ -5022,3 +5022,11 @@ release 冷构建耗时 **17 分 02 秒**；探针本身 **35.41 s**；`1 passed
 | 嵌套同名成员 | `layered_costs` 内注入 `"revision": 7` / `"material": "shadow"` 后，顶层字段仍是 0 / `smooth`，注入项以记录成本身份出现 |
 
 为什么只保留原文：清单里的数字是发布时的**主张**，不是当前测量。展平会诱导读者把它们当作现在的成本；保留片段则让“文件里记的”与“重编译得到的”天然可区分。
+
+8.103.4 工具栏 `Open` 按钮（同日第三修订）
+
+`-p prism_editor_app --lib` **158 passed / 0 failed**。
+
+* 工具栏顺序 `Publish(80) | Report(80) | Presets(80) | Open(64)`，`Open` 复用已配置的发布目录（仍然没有目录选择器）。
+* `material_panel_view_buttons_are_reachable_at_900px` 扩展为逐个断言这四个按钮都有非零命中框、且与 `material:undo` 同一行（`|top − toolbar_top| < 1.0`），证明新增按钮没有把正文行挤下可视区。
+* 为让测试能引用工具栏常量，`PUBLISH_KEY`/`REPORT_KEY`/`PRESETS_KEY`/`LAYERED_COST_RESOURCES` 提升为 `pub(crate)`；键名本身未变，动作键契约不受影响。
