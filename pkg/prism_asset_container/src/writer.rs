@@ -10,6 +10,7 @@ use crate::format::{
     Codec, ContainerError, CHUNK_FORMAT_VERSION, CHUNK_HEADER_SIZE, CHUNK_RECORD_SIZE,
     CHUNK_TABLE_RECORD_SIZE, FORMAT_VERSION, HEADER_SIZE, MAGIC, RECORD_SIZE,
 };
+use crate::signature::SignatureKey;
 
 /// One uncompressed asset supplied to the deterministic writer.
 #[derive(Clone, Debug)]
@@ -208,6 +209,16 @@ impl ContainerWriter {
         debug_assert_eq!(out.len(), usize::try_from(cursor).unwrap());
         debug_assert_eq!(out.len(), total_len);
         Ok(out)
+    }
+
+    /// Encodes this entry set and appends a signature segment.
+    ///
+    /// The result is byte-identical to [`ContainerWriter::finish`] followed by
+    /// exactly one trailing segment, which is what [`sign_container`](crate::sign_container)
+    /// produces: no entry offset, directory record, or payload position moves,
+    /// and the segment authenticates the complete encoded container.
+    pub fn finish_signed(self, key: &SignatureKey) -> Result<Vec<u8>, ContainerError> {
+        crate::signature::sign_container(&self.finish()?, key)
     }
 
     /// Emits a version-1 container using an already validated chunk plan.

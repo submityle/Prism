@@ -18,6 +18,7 @@ use crate::format::{
 use crate::patch_apply::{
     PatchLimits, PatchView, INCREMENTAL_PATCH_HEADER_SIZE, INCREMENTAL_PATCH_MAGIC, PATCH_CHUNK_ID,
 };
+use crate::signature::{ContainerSignature, SignatureKey, SignatureLimits};
 use crate::{CellPayload, ContainerReadBudget, RangeBatchPolicy, RangeRequest};
 
 const VALIDATION_CHUNK_SIZE: usize = 64 * 1024;
@@ -156,6 +157,7 @@ pub struct ContainerReader {
     info: ContainerInfo,
     directory: DirectoryIndex,
     patch: Option<PatchView>,
+    signature: Option<ContainerSignature>,
     budget: ContainerReadBudget,
     block_decode_backend: Arc<dyn crate::block::BlockDecodeBackend>,
 }
@@ -167,6 +169,7 @@ impl core::fmt::Debug for ContainerReader {
             .field("info", &self.info)
             .field("directory", &self.directory)
             .field("patch", &self.patch)
+            .field("signature", &self.signature)
             .field("budget", &self.budget)
             .finish_non_exhaustive()
     }
@@ -178,6 +181,7 @@ struct ParsedContainer {
     entries: BTreeMap<StableGuid, EntryInfo>,
     chunks: BTreeMap<u32, ChunkInfo>,
     patch: Option<PatchView>,
+    signature: Option<ContainerSignature>,
 }
 
 impl ContainerReader {
@@ -268,6 +272,7 @@ impl ContainerReader {
                 chunks: parsed.chunks,
             },
             patch: parsed.patch,
+            signature: parsed.signature,
             budget,
             block_decode_backend,
         })
@@ -389,6 +394,7 @@ impl ContainerReader {
                 chunks: parsed.chunks,
             },
             patch: parsed.patch,
+            signature: parsed.signature,
             budget,
             block_decode_backend,
         })
@@ -461,7 +467,13 @@ impl ContainerReader {
             .mapped_bytes()
             .get(8..10)
             .and_then(|bytes| read_u16(bytes, 0).ok());
-        if version == Some(CHUNK_FORMAT_VERSION) {
+        // A signed file is longer than the container it describes, so the mapped
+        // v2 fast path (which indexes the whole mapping) must not be used: its
+        // trailing-segment check only knows `PAP1` patches. Signed containers
+        // take the validated range-index mount instead, which strips the
+        // signature segment before framing.
+        let signed = crate::signature::tail_present(source.mapped_bytes());
+        if version == Some(CHUNK_FORMAT_VERSION) && !signed {
             let view = MmapV2DirectoryView::from_source_with_patch_limits(
                 Arc::clone(&source),
                 budget.clone(),
@@ -473,6 +485,7 @@ impl ContainerReader {
                 info: view.info(),
                 directory: DirectoryIndex::Mmap(view),
                 patch,
+                signature: None,
                 budget,
                 block_decode_backend: Arc::new(crate::block::CpuBlockDecodeBackend),
             });
@@ -484,6 +497,59 @@ impl ContainerReader {
             patch_limits,
             Arc::new(crate::block::CpuBlockDecodeBackend),
         )
+    }
+
+    /// Validates a signed container and requires its signature to verify.
+    ///
+    /// This is the fail-closed entry point. Unlike [`ContainerReader::new`], a
+    /// container whose signature segment is missing is rejected instead of being
+    /// mounted as unsigned, and a segment that does not verify under `key` stops
+    /// the mount before any payload is readable. Verification uses
+    /// [`SignatureLimits::default`]; use [`ContainerReader::verify_signature_with_limits`]
+    /// when the caller needs tighter limits.
+    pub fn open_verified_signed(
+        bytes: impl Into<Arc<[u8]>>,
+        key: &SignatureKey,
+    ) -> Result<Self, ContainerError> {
+        Self::open_verified_signed_with_budget(bytes, key, ContainerReadBudget::default())
+    }
+
+    /// Validates a signed memory-backed container under a caller-owned budget
+    /// and requires its signature to verify.
+    pub fn open_verified_signed_with_budget(
+        bytes: impl Into<Arc<[u8]>>,
+        key: &SignatureKey,
+        budget: ContainerReadBudget,
+    ) -> Result<Self, ContainerError> {
+        let reader = Self::with_budget(bytes, budget)?;
+        reader.verify_signature(key)?;
+        Ok(reader)
+    }
+
+    /// Mounts a signed range-backed container and requires its signature to verify.
+    ///
+    /// Verification hashes the whole covered body through the read budget, so a
+    /// range mount of a signed container costs one full sequential read in
+    /// addition to the mount-time validation.
+    pub fn from_range_source_verified_signed(
+        source: Arc<dyn crate::RangeSource>,
+        key: &SignatureKey,
+    ) -> Result<Self, ContainerError> {
+        let reader = Self::from_shared_range_source(source)?;
+        reader.verify_signature(key)?;
+        Ok(reader)
+    }
+
+    /// Mounts a signed read-only memory-mapped file and requires its signature
+    /// to verify.
+    #[cfg(feature = "mmap")]
+    pub fn from_mmap_file_verified_signed(
+        path: impl AsRef<std::path::Path>,
+        key: &SignatureKey,
+    ) -> Result<Self, ContainerError> {
+        let reader = Self::from_mmap_file(path)?;
+        reader.verify_signature(key)?;
+        Ok(reader)
     }
 
     #[must_use]
@@ -1565,6 +1631,73 @@ impl ContainerReader {
             view.clear_payload_cache();
         }
     }
+
+    /// Returns the parsed trailing signature segment, if the file has one.
+    ///
+    /// This reports framing only: a present segment authenticates nothing until
+    /// [`ContainerReader::verify_signature`] returns successfully, and a
+    /// container that was never signed reports `None` on every mount path.
+    #[must_use]
+    pub const fn signature(&self) -> Option<&ContainerSignature> {
+        self.signature.as_ref()
+    }
+
+    /// Verifies the signature segment against `key` under default limits.
+    ///
+    /// Returns the parsed claims on success. See
+    /// [`ContainerReader::verify_signature_with_limits`] for the error cases.
+    pub fn verify_signature(
+        &self,
+        key: &SignatureKey,
+    ) -> Result<ContainerSignature, ContainerError> {
+        self.verify_signature_with_limits(key, SignatureLimits::default())
+    }
+
+    /// Verifies the signature segment against `key` under explicit limits.
+    ///
+    /// Errors are distinct so a caller can tell them apart:
+    ///
+    /// - [`ContainerError::SignatureMissing`]: the file has no signature segment;
+    /// - [`ContainerError::SignatureCorrupt`] / `SignatureUnsupportedVersion` /
+    ///   `SignatureUnsupportedAlgorithm`: framing is not one this crate writes;
+    /// - [`ContainerError::SignatureScopeMismatch`]: the signed claims do not
+    ///   describe this body (edited scope fields, swapped body, patched file);
+    /// - [`ContainerError::SignatureVerifyFailed`]: everything matched but the
+    ///   MAC did not, i.e. the key is not the signing key;
+    /// - [`ContainerError::ResourceLimit`]: the claimed scope would exceed
+    ///   `limits`, checked before the matching work is performed.
+    pub fn verify_signature_with_limits(
+        &self,
+        key: &SignatureKey,
+        limits: SignatureLimits,
+    ) -> Result<ContainerSignature, ContainerError> {
+        crate::signature::verify_reader(self, key, limits)
+    }
+
+    /// Hashes the first `covered_len` bytes, which is the range a signature
+    /// claims, reusing the mount-time digest when that range is the whole
+    /// declared container.
+    pub(crate) fn hash_covered_prefix(&self, covered_len: u64) -> Result<[u8; 32], ContainerError> {
+        if covered_len == self.info.total_len {
+            return Ok(self.info.content_hash);
+        }
+        match &self.backing {
+            Backing::Memory(bytes) => {
+                let end = usize::try_from(covered_len)
+                    .map_err(|_| ContainerError::SignatureScopeMismatch)?;
+                let prefix = bytes
+                    .get(..end)
+                    .ok_or(ContainerError::SignatureScopeMismatch)?;
+                Ok(*blake3::hash(prefix).as_bytes())
+            }
+            Backing::Range(source) => {
+                if covered_len > source.len() {
+                    return Err(ContainerError::SignatureScopeMismatch);
+                }
+                digest_range(source.as_ref(), 0, covered_len, &self.budget)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1624,6 +1757,23 @@ fn parse_source(
 ) -> Result<ParsedContainer, ContainerError> {
     let limits = budget.limits();
     limits.check("container bytes", source.len(), limits.max_container_bytes)?;
+    // An optional trailing signature segment is split off before framing, so
+    // every statement the v1/v2/patch parsers make keeps describing exactly the
+    // bytes they validate. `split_body` returns a hard error for a segment whose
+    // magic matched but whose framing is invalid, so a container that declares a
+    // signature is never parsed as if it were unsigned.
+    let (body, signature) = crate::signature::split_body(source, SignatureLimits::default())?;
+    let mut parsed = parse_body(&body, budget, patch_limits, block_decode_backend)?;
+    parsed.signature = signature;
+    Ok(parsed)
+}
+
+fn parse_body(
+    source: &dyn crate::RangeSource,
+    budget: &ContainerReadBudget,
+    patch_limits: PatchLimits,
+    block_decode_backend: &dyn crate::block::BlockDecodeBackend,
+) -> Result<ParsedContainer, ContainerError> {
     let mut prefix = [0_u8; 12];
     read_from_source(source, 0, &mut prefix)?;
     if prefix[0..8] != MAGIC {
@@ -1825,6 +1975,7 @@ fn parse_v1(
         entries,
         chunks: BTreeMap::new(),
         patch: None,
+        signature: None,
     })
 }
 
@@ -2142,6 +2293,7 @@ fn parse_v2(
         entries,
         chunks,
         patch: None,
+        signature: None,
     })
 }
 

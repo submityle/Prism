@@ -1,14 +1,20 @@
 //! Versioned, deterministic runtime asset containers and priority overlays.
 //!
-//! This crate owns runtime consumption only. It does not cook assets,
-//! authenticate publishers, or own platform I/O queues. The writer and reader
+//! This crate owns runtime consumption only. It does not cook assets or own
+//! platform I/O queues. The writer and reader
 //! support deterministic raw and raw-DEFLATE payloads in both the per-payload
 //! [`FORMAT_VERSION`] layout and the independently compressed
 //! [`CHUNK_FORMAT_VERSION`] chunk-table layout, including independently
 //! addressable `BlockDeflate` streams. The optional `gpu` feature adapts
 //! `prism_gdeflate_gpu` to the injected block backend; the container validates
-//! the decoded hashes and execution reports. Encryption and publisher
-//! authentication remain outside this crate. Remote range
+//! the decoded hashes and execution reports. Encryption remains outside this
+//! crate. Provenance is available without any new dependency as an optional
+//! trailing signature segment: [`sign_container`] appends it, and
+//! [`ContainerReader::open_verified_signed`] is the fail-closed mount that
+//! demands one. The primitive is BLAKE3's keyed mode, i.e. a *shared-secret*
+//! MAC, so it authenticates possession of a key and provides no asymmetric
+//! non-repudiation; see [`signature`] for the exact coverage and the properties
+//! it deliberately does not claim. Remote range
 //! delivery is exposed as a transport-neutral [`RemoteRangeSource`] contract:
 //! applications provide an immutable-version-aware HTTP/object-store adapter,
 //! while this crate enforces exact identity, offset, length, and request-bound
@@ -47,6 +53,7 @@ mod payload;
 mod range_batch;
 mod range_source;
 mod reader;
+pub mod signature;
 #[cfg(feature = "mmap")]
 mod stream_decode;
 mod writer;
@@ -107,6 +114,11 @@ pub use range_source::{
 pub use reader::ContainerReader;
 #[cfg(feature = "mmap")]
 pub use reader::{EntryStreamStatus, MmapV2DirectoryView};
+pub use signature::{
+    sign_container, sign_container_with_limits, ContainerSignature, SignatureKey, SignatureLimits,
+    SignedScope, SIGNATURE_ALGORITHM_BLAKE3_KEYED, SIGNATURE_HEADER_SIZE, SIGNATURE_KEY_LEN,
+    SIGNATURE_MAC_OFFSET, SIGNATURE_MAGIC, SIGNATURE_SEGMENT_SIZE, SIGNATURE_VERSION,
+};
 #[cfg(feature = "mmap")]
 pub use stream_decode::{
     classify_stream_codec, IncrementalDelivery, IncrementalPath, IncrementalReport,

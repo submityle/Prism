@@ -184,6 +184,23 @@ pub enum ContainerError {
     PatchHashMismatch,
     /// A chunk plan could not describe the compacted container.
     ChunkPlan(String),
+    /// A caller demanded a signature but the container carries no signature
+    /// segment.
+    SignatureMissing,
+    /// A signature segment is not a canonical encoding this crate writes.
+    SignatureCorrupt,
+    /// A signature segment declares an unsupported framing version.
+    SignatureUnsupportedVersion(u16),
+    /// A signature segment declares an unsupported authentication algorithm.
+    SignatureUnsupportedAlgorithm(u16),
+    /// A signature segment's claims do not describe the mounted container.
+    SignatureScopeMismatch,
+    /// A signature segment's keyed MAC does not match its claims.
+    SignatureVerifyFailed,
+    /// Signing was requested for bytes that already carry a signature segment.
+    SignatureAlreadyPresent,
+    /// A signature key cannot be used because the supplied secret was empty.
+    SignatureKeyInvalid,
 }
 
 impl fmt::Display for ContainerError {
@@ -255,6 +272,24 @@ impl fmt::Display for ContainerError {
             }
             Self::PatchHashMismatch => f.write_str("incremental patch digest mismatch"),
             Self::ChunkPlan(error) => write!(f, "chunk plan rejected: {error}"),
+            Self::SignatureMissing => f.write_str("container carries no signature segment"),
+            Self::SignatureCorrupt => f.write_str("signature segment is not canonical"),
+            Self::SignatureUnsupportedVersion(version) => {
+                write!(f, "unsupported signature segment version {version}")
+            }
+            Self::SignatureUnsupportedAlgorithm(algorithm) => {
+                write!(f, "unsupported signature algorithm {algorithm}")
+            }
+            Self::SignatureScopeMismatch => {
+                f.write_str("signature claims do not describe this container")
+            }
+            Self::SignatureVerifyFailed => f.write_str("container signature verification failed"),
+            Self::SignatureAlreadyPresent => {
+                f.write_str("container bytes already carry a signature segment")
+            }
+            Self::SignatureKeyInvalid => {
+                f.write_str("signature key derivation rejected the secret")
+            }
         }
     }
 }

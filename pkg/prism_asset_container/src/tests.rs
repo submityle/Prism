@@ -476,10 +476,18 @@ fn remote_range_large_container_mount_and_runtime_reads_respect_fetch_cap() {
     assert!(budget.peak_in_flight_bytes() <= 64 * 1024 + 80);
 
     // The digest pass covers every byte, sequentially, without an object-sized
-    // request or allocation. The two preceding requests are prefix and header.
+    // request or allocation. Before it come the signature probe (eight bytes at
+    // the last possible segment offset), then the prefix and the header. The
+    // probe is one small read even for an unsigned container, and it never
+    // scales with the container size.
     let mount_requests = requests.lock().unwrap().clone();
+    assert_eq!(mount_requests[0].len, crate::SIGNATURE_MAGIC.len());
+    assert_eq!(
+        mount_requests[0].offset,
+        expected_identity.byte_len - crate::SIGNATURE_SEGMENT_SIZE as u64
+    );
     let mut end = 0;
-    for request in &mount_requests[2..] {
+    for request in &mount_requests[3..] {
         assert_eq!(request.offset, end);
         end += request.len as u64;
         if end == expected_identity.byte_len {
