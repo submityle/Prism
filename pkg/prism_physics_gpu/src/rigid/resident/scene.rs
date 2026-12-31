@@ -570,6 +570,20 @@ pub struct ResidentWorldConfig {
     pub slop: f32,
     /// Approach speed above which restitution applies, in metres per second.
     pub restitution_threshold: f32,
+    /// Restitution sweeps per frame, at least one.
+    ///
+    /// Restitution is a velocity pass that runs after the substeps, against the
+    /// approach speed the narrow phase measured before the solve. One sweep makes
+    /// every contact point bounce in the order the contact table happens to list
+    /// them, so a body touching the ground through several points — or a stack
+    /// whose lower box is still absorbing the impact — keeps whatever normal
+    /// velocity the first sweep left behind. Each extra sweep re-reads the
+    /// velocities the previous one produced and drives the residual down, at the
+    /// cost of one solve plus one gather dispatch per sweep.
+    ///
+    /// The default is `1`, which is exactly the behaviour of a world built before
+    /// this knob existed; raising it is a per-scene trade, not a free win.
+    pub restitution_iterations: u32,
     /// Linear speed below which a body counts as quiet, in metres per second.
     pub sleep_linear_velocity: f32,
     /// Angular speed below which a body counts as quiet, in radians per second.
@@ -663,6 +677,7 @@ impl Default for ResidentWorldConfig {
             contact_damping_ratio: 10.0,
             slop: 0.005,
             restitution_threshold: 0.5,
+            restitution_iterations: 1,
             sleep_linear_velocity: 0.05,
             sleep_angular_velocity: 0.05,
             sleep_time: 0.5,
@@ -691,6 +706,14 @@ impl ResidentWorldConfig {
             return Err(ResidentRigidError::InvalidInput {
                 what: "velocity iterations",
                 reason: "must be at least one",
+            });
+        }
+        if self.restitution_iterations == 0 {
+            // Zero sweeps is not "no restitution" — the coefficient would be
+            // silently ignored, which is a different scene, not a cheaper one.
+            return Err(ResidentRigidError::InvalidInput {
+                what: "restitution iterations",
+                reason: "must be at least one; zero would silently ignore restitution",
             });
         }
         if !self.gravity.is_finite() {

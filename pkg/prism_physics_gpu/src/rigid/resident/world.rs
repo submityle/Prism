@@ -2327,19 +2327,21 @@ impl GpuResidentRigidWorld {
         // one solve plus one gather per sweep and are a per-scene trade: they pay
         // off when several contact points share a body within one frame, which is
         // exactly the case a single sweep resolves sequentially.
-        self.dispatch_indirect(
-            &mut encoder,
-            &self.pipelines.restitution_impulse,
-            "restitution-impulse",
-            parity,
-        );
-        self.dispatch(
-            &mut encoder,
-            &self.pipelines.gather_apply,
-            "gather-restitution",
-            body_count,
-            parity,
-        );
+        for _ in 0..self.config.restitution_iterations {
+            self.dispatch_indirect(
+                &mut encoder,
+                &self.pipelines.restitution_impulse,
+                "restitution-impulse",
+                parity,
+            );
+            self.dispatch(
+                &mut encoder,
+                &self.pipelines.gather_apply,
+                "gather-restitution",
+                body_count,
+                parity,
+            );
+        }
 
         // Record whether this frame left any body off its frame-start pose: the
         // gate the next frame's broad phase reads. This runs after the last
