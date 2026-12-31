@@ -21,7 +21,7 @@
 //! - Time never uses floats on the authoritative path: [`Tick`] is `i64` and
 //!   playback advances through [`time::PlaybackCursor`] with integer maths
 //!   only, so two peers feeding the same rates produce identical ticks.
-//! - Poses are SoA and allocation happens in [`pose::Pose::new`]; per-frame
+//! - Poses are `SoA` and allocation happens in [`pose::Pose::new`]; per-frame
 //!   operations never allocate.
 //! - Every validation entry point returns a typed error instead of panicking;
 //!   malformed data must be rejected, not trusted.
@@ -31,6 +31,8 @@
 //! [`Tick`]: time::Tick
 //! [`AnimError`]: error::AnimError
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod clip;
 pub mod curve;

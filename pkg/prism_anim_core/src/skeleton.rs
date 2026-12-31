@@ -17,7 +17,7 @@
 use crate::error::AnimError;
 use crate::ids::JointIndex;
 use prism_math::{Affine3, Quat, Vec3};
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
 
 /// A local (parent-relative) joint transform.
 #[derive(Clone, Copy, Debug, PartialEq)]

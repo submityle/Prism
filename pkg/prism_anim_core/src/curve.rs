@@ -193,6 +193,7 @@ impl<T: SampleValue> HermiteCurve<T> {
         }
         let duration = self.duration();
         let mut tangents = vec![T::default(); len];
+        #[expect(clippy::needless_range_loop, reason = "the index addresses keys and tangents together")]
         for i in 0..len {
             let (prev, next) = if self.cyclic {
                 (

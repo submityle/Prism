@@ -1,4 +1,4 @@
-//! Deterministic scalar floating-point operations for no_std callers.
+//! Deterministic scalar floating-point operations for `no_std` callers.
 //!
 //! The facade mirrors the operation names commonly used by engine math
 //! crates, while routing every function through `prism_math`'s libm-backed

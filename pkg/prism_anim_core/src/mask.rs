@@ -191,7 +191,7 @@ mod tests {
             130,
             &[JointIndex::new(1), JointIndex::new(64), JointIndex::new(129)],
         );
-        let indices: Vec<u16> = mask.iter().map(|joint| joint.get()).collect();
+        let indices: Vec<u16> = mask.iter().map(JointIndex::get).collect();
         assert_eq!(indices, vec![1, 64, 129]);
     }
 }

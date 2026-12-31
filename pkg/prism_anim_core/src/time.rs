@@ -298,7 +298,7 @@ impl Phase {
         let wrapped = value - value.floor();
         // `value.floor()` of a huge float can equal the value; and rounding
         // can produce exactly 1.0 for tiny negatives.
-        if wrapped >= 1.0 || wrapped < 0.0 {
+        if !(0.0..1.0).contains(&wrapped) {
             Self::ZERO
         } else {
             Self(wrapped)

@@ -1,7 +1,7 @@
 //! Structure-of-arrays pose storage and pose algebra.
 //!
 //! A [`Pose`] owns three parallel arrays (translation, rotation, scale). The
-//! SoA layout is what lets the skinning and sampling kernels walk one channel
+//! `SoA` layout is what lets the skinning and sampling kernels walk one channel
 //! at a time without strided gathers, and it keeps pose-to-pose operations
 //! allocation free.
 //!
@@ -101,12 +101,12 @@ impl Pose {
         true
     }
 
-    /// Direct SoA view, in evaluation order.
+    /// Direct `SoA` view, in evaluation order.
     pub fn as_soa(&self) -> (&[Vec3], &[Quat], &[Vec3]) {
         (&self.translations, &self.rotations, &self.scales)
     }
 
-    /// Mutable SoA view for kernels that fill a pose channel by channel.
+    /// Mutable `SoA` view for kernels that fill a pose channel by channel.
     pub fn as_soa_mut(&mut self) -> (&mut [Vec3], &mut [Quat], &mut [Vec3]) {
         (
             &mut self.translations,
@@ -216,7 +216,7 @@ impl Pose {
         let mut max = 0.0_f32;
         for i in 0..count {
             let dot = self.rotations[i].dot(other.rotations[i]).abs().min(1.0);
-            let angle = 2.0 * dot.acos();
+            let angle = 2.0 * prism_math::ops::acos(dot);
             if angle > max {
                 max = angle;
             }
