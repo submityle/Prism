@@ -34,6 +34,8 @@ use crate::durable::{decode_commit, COMMIT_SEQUENCE};
 use crate::hash::{checksum32, hash64};
 use crate::physics::{PhysicsSegmentBudget, PhysicsSegmentError};
 use crate::physics_codec::{decode_archive, decode_physics_frame_versioned, split_tail_frames};
+use crate::prefab::{PrefabSegmentBudget, PrefabSegmentError};
+use crate::prefab_codec::decode_prefab_frame_versioned;
 use crate::scene::{SceneSegmentBudget, SceneSegmentError};
 use crate::scene_codec::decode_scene_frame_versioned;
 use crate::snapshot_delta::{SnapshotDelta, MAX_DELTA_CHAIN};
@@ -1757,6 +1759,14 @@ fn decode_generation_frame(
             // for being new nor accepted while its bodies are unbound.
             decode_physics_frame_versioned(frame, physics_budget).map_err(physics_fallback)?;
         }
+        if let Some(frame) = frames.prefab {
+            // The scanner validates the override segment with the default budget:
+            // it is an integrity probe, not the loader, so it has no caller budget
+            // to honour and must not report a generation corrupt because the
+            // loader would have used a different limit.
+            decode_prefab_frame_versioned(frame, PrefabSegmentBudget::DEFAULT)
+                .map_err(prefab_fallback)?;
+        }
         return Ok(Frame::Delta {
             base_generation: delta.base_generation(),
             base_sequence: delta.base_sequence(),
@@ -1781,8 +1791,18 @@ fn physics_fallback(error: PhysicsSegmentError) -> CheckpointFallback {
         }
         PhysicsSegmentError::Codec(_) => CheckpointFallback::InvalidEncoding,
         PhysicsSegmentError::Scene(error) => scene_fallback(error),
+        PhysicsSegmentError::Prefab(error) => prefab_fallback(error),
         PhysicsSegmentError::SequenceMismatch { .. } => CheckpointFallback::PhysicsSequenceMismatch,
         _ => CheckpointFallback::InvalidPhysicsSegment,
+    }
+}
+
+/// Maps a prefab-override-segment decode failure onto the fallback vocabulary.
+fn prefab_fallback(error: PrefabSegmentError) -> CheckpointFallback {
+    match error {
+        PrefabSegmentError::Codec(_) => CheckpointFallback::InvalidEncoding,
+        PrefabSegmentError::SequenceMismatch { .. } => CheckpointFallback::PrefabSequenceMismatch,
+        _ => CheckpointFallback::InvalidPrefabSegment,
     }
 }
 

@@ -22,6 +22,12 @@
 //! flag, and the accumulated quiet ticks — so a restarted process resumes the
 //! simulation instead of falling back to the authored initial pose. See
 //! [`PhysicsResidencySnapshot`] and [`CheckpointedWorld::restore_physics`].
+//!
+//! A fourth, optional *prefab-override* segment records which instance carries
+//! which authored field override, and which structural edits add or remove an
+//! entity or component inside an instance. Without it a restart kept the scene's
+//! instance mapping but reverted every authored value to its template default.
+//! See [`PrefabOverrideSet`] and [`CheckpointedWorld::restore_prefab`].
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![warn(missing_docs)]
@@ -46,6 +52,8 @@ mod migration;
 mod persistent;
 mod physics;
 mod physics_codec;
+mod prefab;
+mod prefab_codec;
 #[cfg(feature = "std")]
 mod repair;
 mod scene;
@@ -109,9 +117,17 @@ pub use physics::{
     QUATERNION_NORM_SQUARED_TOLERANCE, SLEEP_ANGULAR_SPEED_RAD_S, SLEEP_LINEAR_SPEED_M_S,
 };
 pub use physics_codec::{
-    decode_archive, decode_physics_frame, decode_physics_frame_versioned, encode_physics_frame,
-    physics_frame_len, ArchiveBundle,
+    decode_archive, decode_archive_complete, decode_physics_frame, decode_physics_frame_versioned,
+    encode_physics_frame, physics_frame_len, ArchiveBundle,
 };
+pub use prefab::{
+    PrefabBudgetKind, PrefabFieldPath, PrefabFieldSegment, PrefabOverrideEntry, PrefabOverrideSet,
+    PrefabPropertyOverride, PrefabSegmentBudget, PrefabSegmentError, PrefabStructuralOp,
+    PrefabValue, MAX_PREFAB_CHECK_WORK, MAX_PREFAB_INSTANCES, MAX_PREFAB_SEGMENT_BYTES,
+    PREFAB_WORK_PER_INSTANCE, PREFAB_WORK_PER_PROPERTY, PREFAB_WORK_PER_STRUCTURAL,
+    RESERVED_LOCAL_BASE,
+};
+pub use prefab_codec::{decode_prefab_frame, decode_prefab_frame_versioned, encode_prefab_frame};
 #[cfg(feature = "std")]
 pub use repair::{plan_repair, RepairAction, RepairError, RepairItem, RepairPlan, RepairReceipt};
 pub use scene::{
@@ -167,3 +183,7 @@ mod archive_fixtures;
 #[cfg(all(test, feature = "std"))]
 #[path = "../text/unit/migration_tests.rs"]
 mod migration_tests;
+
+#[cfg(all(test, feature = "std"))]
+#[path = "../text/unit/prefab_tests.rs"]
+mod prefab_tests;

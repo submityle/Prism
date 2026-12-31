@@ -43,8 +43,11 @@ use crate::physics::{
     PhysicsResidencySnapshot, PhysicsSegmentBudget, PhysicsSegmentError, RestoredPhysicsResidency,
 };
 use crate::physics_codec::{
-    decode_archive, decode_physics_frame_versioned, encode_physics_frame, split_tail_frames,
+    decode_archive_complete, decode_physics_frame_versioned, encode_physics_frame,
+    split_tail_frames,
 };
+use crate::prefab::{PrefabOverrideSet, PrefabSegmentBudget, PrefabSegmentError};
+use crate::prefab_codec::{decode_prefab_frame_versioned, encode_prefab_frame};
 use crate::scene::{
     RestoredSceneResidency, SceneGenerationExpectation, SceneResidencySnapshot, SceneSegmentBudget,
     SceneSegmentError, SceneTemplatePresence,
@@ -111,6 +114,13 @@ pub enum CheckpointFallback {
     InvalidPhysicsSegment,
     /// The physics segment covered a sequence the snapshot frame did not claim.
     PhysicsSequenceMismatch,
+    /// The prefab-override segment after the snapshot, scene, and physics frames
+    /// failed its own validation, or was not bound to the scene's entity
+    /// mapping.
+    InvalidPrefabSegment,
+    /// The prefab-override segment covered a sequence the snapshot frame did not
+    /// claim.
+    PrefabSequenceMismatch,
 }
 
 /// Details about a checkpoint generation that was skipped during recovery.
@@ -141,6 +151,8 @@ pub struct LoadedCheckpoint {
     scene_version: Option<FormatVersion>,
     physics: Option<PhysicsResidencySnapshot>,
     physics_version: Option<FormatVersion>,
+    prefab: Option<PrefabOverrideSet>,
+    prefab_version: Option<FormatVersion>,
     generation: u64,
     rollback: Option<CheckpointRollback>,
 }
@@ -188,6 +200,21 @@ impl LoadedCheckpoint {
         self.physics_version
     }
 
+    /// Returns the prefab-override segment stored beside the snapshot, when
+    /// present.
+    ///
+    /// `None` means the generation predates override segments or was committed
+    /// without one; it is a valid checkpoint whose instances restart from their
+    /// template defaults, not a failure.
+    pub const fn prefab(&self) -> Option<&PrefabOverrideSet> {
+        self.prefab.as_ref()
+    }
+
+    /// Returns the format version of the prefab-override segment, when present.
+    pub const fn prefab_version(&self) -> Option<FormatVersion> {
+        self.prefab_version
+    }
+
     /// Returns the versions of both halves of this generation.
     pub const fn versions(&self) -> ArchiveVersions {
         ArchiveVersions::new(self.snapshot_version, self.scene_version)
@@ -217,6 +244,21 @@ impl LoadedCheckpoint {
         Option<PhysicsResidencySnapshot>,
     ) {
         (self.snapshot, self.scene, self.physics)
+    }
+
+    /// Consumes the checkpoint and returns all four parts.
+    ///
+    /// [`Self::into_all`] keeps the three-part shape its callers rely on; this
+    /// method is the one that also yields the override segment.
+    pub fn into_complete(
+        self,
+    ) -> (
+        Snapshot,
+        Option<SceneResidencySnapshot>,
+        Option<PhysicsResidencySnapshot>,
+        Option<PrefabOverrideSet>,
+    ) {
+        (self.snapshot, self.scene, self.physics, self.prefab)
     }
 }
 
@@ -260,6 +302,9 @@ pub enum CheckpointError {
     Scene(SceneSegmentError),
     /// The physics segment could not be encoded, validated, or bound to the scene.
     Physics(PhysicsSegmentError),
+    /// The prefab-override segment could not be encoded, validated, or bound to
+    /// the scene.
+    Prefab(PrefabSegmentError),
     /// An incremental generation or its chain was rejected.
     Delta(SnapshotDeltaError),
     /// A generation file declares a format version this build cannot read.
@@ -297,6 +342,7 @@ impl fmt::Display for CheckpointError {
             Self::Replay(error) => write!(formatter, "checkpoint replay error: {error:?}"),
             Self::Scene(error) => write!(formatter, "checkpoint scene error: {error}"),
             Self::Physics(error) => write!(formatter, "checkpoint physics error: {error}"),
+            Self::Prefab(error) => write!(formatter, "checkpoint prefab error: {error}"),
             Self::Delta(error) => write!(formatter, "checkpoint delta error: {error}"),
             Self::Format(error) => write!(formatter, "checkpoint format error: {error}"),
             Self::Migration(error) => write!(formatter, "checkpoint migration error: {error}"),
@@ -310,6 +356,7 @@ impl std::error::Error for CheckpointError {
             Self::Io(error) => Some(error),
             Self::Journal(error) => Some(error),
             Self::Physics(error) => Some(error),
+            Self::Prefab(error) => Some(error),
             _ => None,
         }
     }
@@ -348,6 +395,12 @@ impl From<SceneSegmentError> for CheckpointError {
 impl From<PhysicsSegmentError> for CheckpointError {
     fn from(error: PhysicsSegmentError) -> Self {
         Self::Physics(error)
+    }
+}
+
+impl From<PrefabSegmentError> for CheckpointError {
+    fn from(error: PrefabSegmentError) -> Self {
+        Self::Prefab(error)
     }
 }
 
@@ -405,6 +458,7 @@ pub struct CheckpointStore {
     max_bytes: u64,
     scene_budget: SceneSegmentBudget,
     physics_budget: PhysicsSegmentBudget,
+    prefab_budget: PrefabSegmentBudget,
     delta_budget: DeltaBudget,
 }
 
@@ -416,6 +470,7 @@ impl CheckpointStore {
             max_bytes: MAX_CHECKPOINT_BYTES,
             scene_budget: SceneSegmentBudget::DEFAULT,
             physics_budget: PhysicsSegmentBudget::DEFAULT,
+            prefab_budget: PrefabSegmentBudget::DEFAULT,
             delta_budget: DeltaBudget::default_limits(),
         }
     }
@@ -427,6 +482,7 @@ impl CheckpointStore {
             max_bytes,
             scene_budget: SceneSegmentBudget::DEFAULT,
             physics_budget: PhysicsSegmentBudget::DEFAULT,
+            prefab_budget: PrefabSegmentBudget::DEFAULT,
             delta_budget: DeltaBudget::default_limits(),
         }
     }
@@ -463,6 +519,17 @@ impl CheckpointStore {
         self
     }
 
+    /// Returns the prefab-override-segment budget applied to saves and loads.
+    pub const fn prefab_budget(&self) -> PrefabSegmentBudget {
+        self.prefab_budget
+    }
+
+    /// Returns a store with a different prefab-override-segment budget.
+    pub const fn with_prefab_budget(mut self, budget: PrefabSegmentBudget) -> Self {
+        self.prefab_budget = budget;
+        self
+    }
+
     /// Returns the incremental-encoding budget applied to saves and loads.
     pub const fn delta_budget(&self) -> DeltaBudget {
         self.delta_budget
@@ -483,7 +550,7 @@ impl CheckpointStore {
     /// failure therefore rejects the save while the current checkpoint stays
     /// valid. Returns the committed generation number.
     pub fn save(&self, snapshot: &Snapshot) -> Result<u64, CheckpointError> {
-        self.commit(snapshot, None, None)
+        self.commit(snapshot, None, None, None)
     }
 
     /// Writes `snapshot` plus `scene` as one generation and commits it.
@@ -498,7 +565,7 @@ impl CheckpointStore {
         snapshot: &Snapshot,
         scene: &SceneResidencySnapshot,
     ) -> Result<u64, CheckpointError> {
-        self.commit(snapshot, Some(scene), None)
+        self.commit(snapshot, Some(scene), None, None)
     }
 
     /// Writes `snapshot` plus the residency segments it belongs to.
@@ -516,7 +583,29 @@ impl CheckpointStore {
         scene: Option<&SceneResidencySnapshot>,
         physics: Option<&PhysicsResidencySnapshot>,
     ) -> Result<u64, CheckpointError> {
-        self.commit(snapshot, scene, physics)
+        self.commit(snapshot, scene, physics, None)
+    }
+
+    /// Writes `snapshot`, the residency segments it belongs to, and the authored
+    /// prefab overrides.
+    ///
+    /// Passing a prefab-override segment requires a scene segment: an
+    /// override's identity is only provable against the scene's entity mapping,
+    /// so a generation that carries overrides without a mapping is refused
+    /// before anything is written with
+    /// [`PrefabSegmentError::SceneRequired`]. Every segment must share the
+    /// snapshot's sequence, the override's instances must be ones the scene
+    /// maps, and all four budgets run before the checkpoint directory is
+    /// created, so a rejected save performs no I/O at all and leaves the
+    /// directory untouched.
+    pub fn save_complete_with_prefab(
+        &self,
+        snapshot: &Snapshot,
+        scene: Option<&SceneResidencySnapshot>,
+        physics: Option<&PhysicsResidencySnapshot>,
+        prefab: Option<&PrefabOverrideSet>,
+    ) -> Result<u64, CheckpointError> {
+        self.commit(snapshot, scene, physics, prefab)
     }
 
     /// Encodes, validates, and commits one generation.
@@ -533,6 +622,7 @@ impl CheckpointStore {
         snapshot: &Snapshot,
         scene: Option<&SceneResidencySnapshot>,
         physics: Option<&PhysicsResidencySnapshot>,
+        prefab: Option<&PrefabOverrideSet>,
     ) -> Result<u64, CheckpointError> {
         // The complete encoding is only built when this generation needs it: an
         // incremental generation never materializes the whole world, which is the
@@ -547,10 +637,10 @@ impl CheckpointStore {
         let generation = self.next_generation()?;
         let previous = committed.map(|manifest| manifest.generation);
         let (bytes, keep) =
-            match self.incremental_plan(generation, committed, snapshot, scene, physics)? {
+            match self.incremental_plan(generation, committed, snapshot, scene, physics, prefab)? {
                 Some(plan) => plan.into_parts(),
                 None => (
-                    self.encode_generation(snapshot, scene, physics)?,
+                    self.encode_generation(snapshot, scene, physics, prefab)?,
                     self.full_keep(generation, previous),
                 ),
             };
@@ -567,18 +657,19 @@ impl CheckpointStore {
         Ok(generation)
     }
 
-    /// Encodes one complete generation: the snapshot frame plus its scene part.
+    /// Encodes one complete generation: the snapshot frame plus its segments.
     ///
-    /// The frame order is snapshot, scene, physics. The scene and physics
-    /// segments must share the snapshot sequence, the physics bodies must be
-    /// bound by the scene's entity mapping, and the whole file must fit the
-    /// generation byte budget, so an unacceptable generation is refused before
-    /// anything is written.
+    /// The frame order is snapshot, scene, physics, prefab. Every segment must
+    /// share the snapshot sequence, the physics bodies and the override
+    /// instances must be bound by the scene's entity mapping, and the whole file
+    /// must fit the generation byte budget, so an unacceptable generation is
+    /// refused before anything is written.
     fn encode_generation(
         &self,
         snapshot: &Snapshot,
         scene: Option<&SceneResidencySnapshot>,
         physics: Option<&PhysicsResidencySnapshot>,
+        prefab: Option<&PrefabOverrideSet>,
     ) -> Result<Vec<u8>, CheckpointError> {
         let mut bytes = encode_snapshot(snapshot)?;
         if let Some(scene) = scene {
@@ -609,6 +700,24 @@ impl CheckpointStore {
             physics.validate_against_scene(scene)?;
             bytes.extend_from_slice(&encode_physics_frame(physics, self.physics_budget)?);
         }
+        if let Some(prefab) = prefab {
+            // An override names an instance by entity, and only the scene's
+            // mapping can confirm that entity hosts the instance the override
+            // was authored for, so the pair is required before a byte is built.
+            let Some(scene) = scene else {
+                return Err(CheckpointError::Prefab(PrefabSegmentError::SceneRequired));
+            };
+            if prefab.sequence() != snapshot.sequence() {
+                return Err(CheckpointError::Prefab(
+                    PrefabSegmentError::SequenceMismatch {
+                        prefab: prefab.sequence(),
+                        checkpoint: snapshot.sequence(),
+                    },
+                ));
+            }
+            prefab.validate_against_scene(scene)?;
+            bytes.extend_from_slice(&encode_prefab_frame(prefab, self.prefab_budget)?);
+        }
         let length = bytes.len() as u64;
         if length > self.max_bytes {
             return Err(CheckpointError::SnapshotTooLarge {
@@ -632,6 +741,7 @@ impl CheckpointStore {
         snapshot: &Snapshot,
         scene: Option<&SceneResidencySnapshot>,
         physics: Option<&PhysicsResidencySnapshot>,
+        prefab: Option<&PrefabOverrideSet>,
     ) -> Result<Option<IncrementalPlan>, CheckpointError> {
         let Some(committed) = committed else {
             return Ok(None);
@@ -690,6 +800,24 @@ impl CheckpointStore {
             physics.validate_against_scene(scene)?;
             bytes.extend_from_slice(&encode_physics_frame(physics, self.physics_budget)?);
         }
+        if let Some(prefab) = prefab {
+            // Overrides are stored as one complete frame inside an incremental
+            // generation too: a field path names authored content rather than
+            // world state, so a snapshot delta cannot describe an edit to it.
+            let Some(scene) = scene else {
+                return Err(CheckpointError::Prefab(PrefabSegmentError::SceneRequired));
+            };
+            if prefab.sequence() != delta.target_sequence() {
+                return Err(CheckpointError::Prefab(
+                    PrefabSegmentError::SequenceMismatch {
+                        prefab: prefab.sequence(),
+                        checkpoint: delta.target_sequence(),
+                    },
+                ));
+            }
+            prefab.validate_against_scene(scene)?;
+            bytes.extend_from_slice(&encode_prefab_frame(prefab, self.prefab_budget)?);
+        }
         let length = bytes.len() as u64;
         if length > self.delta_budget.max_bytes() {
             return Err(CheckpointError::Delta(SnapshotDeltaError::DeltaTooLarge {
@@ -740,7 +868,9 @@ impl CheckpointStore {
         let snapshot = loaded.snapshot().clone();
         let scene = loaded.scene().cloned();
         let physics = loaded.physics().cloned();
-        let bytes = self.encode_generation(&snapshot, scene.as_ref(), physics.as_ref())?;
+        let prefab = loaded.prefab().cloned();
+        let bytes =
+            self.encode_generation(&snapshot, scene.as_ref(), physics.as_ref(), prefab.as_ref())?;
         let generation = self.next_generation()?;
         fs::create_dir_all(self.parent_directory())?;
         self.prune_keep(&[generation])?;
@@ -769,7 +899,8 @@ impl CheckpointStore {
             Ok(reconstruction) => {
                 let versions = reconstruction.versions();
                 let physics_version = reconstruction.physics_version();
-                let (snapshot, scene, physics) = reconstruction.into_all();
+                let prefab_version = reconstruction.prefab_version();
+                let (snapshot, scene, physics, prefab) = reconstruction.into_complete();
                 Ok(Some(LoadedCheckpoint {
                     snapshot,
                     snapshot_version: versions.snapshot(),
@@ -777,6 +908,8 @@ impl CheckpointStore {
                     scene_version: versions.scene(),
                     physics_version,
                     physics,
+                    prefab,
+                    prefab_version,
                     generation,
                     rollback: None,
                 }))
@@ -852,7 +985,8 @@ impl CheckpointStore {
                     });
                     let versions = reconstruction.versions();
                     let physics_version = reconstruction.physics_version();
-                    let (snapshot, scene, physics) = reconstruction.into_all();
+                    let prefab_version = reconstruction.prefab_version();
+                    let (snapshot, scene, physics, prefab) = reconstruction.into_complete();
                     return Ok(Some(LoadedCheckpoint {
                         snapshot,
                         snapshot_version: versions.snapshot(),
@@ -860,6 +994,8 @@ impl CheckpointStore {
                         scene_version: versions.scene(),
                         physics_version,
                         physics,
+                        prefab,
+                        prefab_version,
                         generation,
                         rollback,
                     }));
@@ -945,7 +1081,9 @@ impl CheckpointStore {
         let usage = staged.usage();
         let (snapshot, scene) = staged.into_archive().into_parts();
         let physics = prepared.physics;
-        let bytes = self.encode_generation(&snapshot, scene.as_ref(), physics.as_ref())?;
+        let prefab = prepared.prefab;
+        let bytes =
+            self.encode_generation(&snapshot, scene.as_ref(), physics.as_ref(), prefab.as_ref())?;
         let length = bytes.len() as u64;
         if length > budget.max_bytes() {
             return Err(CheckpointError::Migration(MigrationError::BudgetExceeded {
@@ -996,6 +1134,9 @@ impl CheckpointStore {
         // The physics segment is re-encoded as-is: it has no versioned migration
         // edge, and dropping it would silently reset the simulation on upgrade.
         let physics = loaded.physics().cloned();
+        // The override segment is re-encoded as-is for the same reason: it is the
+        // authored state a restart must not lose, and it has no migration edge.
+        let prefab = loaded.prefab().cloned();
         let state = ArchiveState::new(loaded.snapshot().clone(), loaded.scene().cloned());
         let chain = self.committed_chain(generation)?;
         let shape = ArchiveShape::of(&state);
@@ -1010,6 +1151,7 @@ impl CheckpointStore {
             shape,
             plan,
             physics,
+            prefab,
         })
     }
 
@@ -1122,26 +1264,48 @@ impl CheckpointStore {
                     CheckpointFallback::InvalidPhysicsSegment,
                 ));
             }
+            let (prefab, prefab_version) = match frames.prefab {
+                Some(frame) => match decode_prefab_frame_versioned(frame, self.prefab_budget) {
+                    Ok((prefab, version)) => (Some(prefab), Some(version)),
+                    Err(error) => return Err(classify_prefab_failure(error)),
+                },
+                None => (None, None),
+            };
+            if prefab.is_some() && scene.is_none() {
+                return Err(GenerationParse::Fallback(
+                    CheckpointFallback::InvalidPrefabSegment,
+                ));
+            }
             return Ok(GenerationFrame::Delta {
                 delta,
                 scene,
                 scene_version,
                 physics,
                 physics_version,
+                prefab,
+                prefab_version,
             });
         }
-        let bundle = match decode_archive(bytes, self.scene_budget, self.physics_budget) {
+        let bundle = match decode_archive_complete(
+            bytes,
+            self.scene_budget,
+            self.physics_budget,
+            self.prefab_budget,
+        ) {
             Ok(bundle) => bundle,
             Err(error) => return Err(classify_physics_failure(error)),
         };
         let versions = ArchiveVersions::new(bundle.snapshot_version(), bundle.scene_version());
         let physics_version = bundle.physics_version();
-        let (snapshot, scene, physics) = bundle.into_all();
+        let prefab_version = bundle.prefab_version();
+        let (snapshot, scene, physics, prefab) = bundle.into_complete();
         Ok(GenerationFrame::Full(LoadedGeneration {
             snapshot,
             scene,
             physics,
             physics_version,
+            prefab,
+            prefab_version,
             versions,
         }))
     }
@@ -1193,6 +1357,8 @@ impl CheckpointStore {
                     scene: loaded.scene,
                     physics: loaded.physics,
                     physics_version: loaded.physics_version,
+                    prefab: loaded.prefab,
+                    prefab_version: loaded.prefab_version,
                     versions: loaded.versions,
                     chain: vec![generation],
                 }))
@@ -1203,12 +1369,16 @@ impl CheckpointStore {
                 scene_version,
                 physics,
                 physics_version,
+                prefab,
+                prefab_version,
             } => {
                 let tail = SegmentTail {
                     scene,
                     scene_version,
                     physics,
                     physics_version,
+                    prefab,
+                    prefab_version,
                 };
                 Ok(self.reconstruct_delta(
                     generation,
@@ -1240,6 +1410,8 @@ impl CheckpointStore {
             scene_version,
             physics,
             physics_version,
+            prefab,
+            prefab_version,
         } = tail;
         let budget = self.delta_budget;
         let mut stack: Vec<(u64, SnapshotDelta)> = vec![(generation, newest)];
@@ -1355,11 +1527,27 @@ impl CheckpointStore {
                 return Ok(Err(CheckpointFallback::InvalidPhysicsSegment));
             }
         }
+        if let Some(prefab) = prefab.as_ref() {
+            if prefab.sequence() != snapshot.sequence() {
+                return Ok(Err(CheckpointFallback::PrefabSequenceMismatch));
+            }
+            let Some(scene) = scene.as_ref() else {
+                return Ok(Err(CheckpointFallback::InvalidPrefabSegment));
+            };
+            // The scene frame is the authority on which entity hosts which
+            // instance, so an override segment that disagrees is refused rather
+            // than restored onto the wrong instance.
+            if prefab.validate_against_scene(scene).is_err() {
+                return Ok(Err(CheckpointFallback::InvalidPrefabSegment));
+            }
+        }
         Ok(Ok(Reconstruction {
             snapshot,
             scene,
             physics,
             physics_version,
+            prefab,
+            prefab_version,
             versions: ArchiveVersions::new(base_versions.snapshot(), scene_version),
             chain,
         }))
@@ -1462,6 +1650,7 @@ pub struct CheckpointedWorld {
     state: WorldState,
     scene: Option<SceneResidencySnapshot>,
     physics: Option<PhysicsResidencySnapshot>,
+    prefab: Option<PrefabOverrideSet>,
     report: CheckpointReport,
 }
 
@@ -1488,14 +1677,21 @@ impl CheckpointedWorld {
         let journal = FileJournal::open(journal_path)?;
         let journal_end = journal.cursor().next_sequence();
         let loaded = store.load_at_most(journal_end)?;
-        let (snapshot, scene, physics, generation, rollback) = match loaded {
+        let (snapshot, scene, physics, prefab, generation, rollback) = match loaded {
             Some(loaded) => {
                 let generation = loaded.generation();
                 let rollback = loaded.rollback();
-                let (snapshot, scene, physics) = loaded.into_all();
-                (snapshot, scene, physics, Some(generation), rollback)
+                let (snapshot, scene, physics, prefab) = loaded.into_complete();
+                (snapshot, scene, physics, prefab, Some(generation), rollback)
             }
-            None => (Snapshot::new(0, WorldState::new()), None, None, None, None),
+            None => (
+                Snapshot::new(0, WorldState::new()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
         };
         let base_sequence = snapshot.sequence();
         let tail = journal
@@ -1524,6 +1720,7 @@ impl CheckpointedWorld {
             state,
             scene,
             physics,
+            prefab,
             report,
         })
     }
@@ -1581,6 +1778,23 @@ impl CheckpointedWorld {
             .save_complete(&snapshot, Some(scene), Some(physics))
     }
 
+    /// Commits the current state, `scene`, the physics runtime, and the authored
+    /// prefab overrides as one generation.
+    ///
+    /// Every segment must share the journal sequence the checkpoint covers, and
+    /// every override instance must be one `scene` maps, so the four frames can
+    /// never be committed while disagreeing about identity.
+    pub fn checkpoint_complete_with_prefab(
+        &self,
+        scene: &SceneResidencySnapshot,
+        physics: Option<&PhysicsResidencySnapshot>,
+        prefab: &PrefabOverrideSet,
+    ) -> Result<u64, CheckpointError> {
+        let snapshot = Snapshot::new(self.journal.cursor().next_sequence(), self.state.clone());
+        self.store
+            .save_complete_with_prefab(&snapshot, Some(scene), physics, Some(prefab))
+    }
+
     /// Returns the scene segment recovered with this world.
     pub const fn scene(&self) -> Option<&SceneResidencySnapshot> {
         self.scene.as_ref()
@@ -1589,6 +1803,11 @@ impl CheckpointedWorld {
     /// Returns the physics runtime recovered with this world.
     pub const fn physics(&self) -> Option<&PhysicsResidencySnapshot> {
         self.physics.as_ref()
+    }
+
+    /// Returns the prefab-override segment recovered with this world.
+    pub const fn prefab(&self) -> Option<&PrefabOverrideSet> {
+        self.prefab.as_ref()
     }
 
     /// Returns the restored scene structure, without needing a template provider.
@@ -1620,6 +1839,26 @@ impl CheckpointedWorld {
             return Ok(None);
         };
         physics.restore(self.report.base_sequence()).map(Some)
+    }
+
+    /// Returns the restored authored overrides, keyed by instance entity.
+    ///
+    /// `Ok(None)` means the recovered generation has no override segment, which
+    /// is a valid older checkpoint: instances restart from their template
+    /// defaults. An inconsistent segment is an error, never a silently dropped
+    /// override set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrefabSegmentError::StaleSequence`] when the segment is older
+    /// than the sequence this world replays from, and
+    /// [`PrefabSegmentError::SequenceMismatch`] when it is newer.
+    pub fn restore_prefab(&self) -> Result<Option<PrefabOverrideSet>, PrefabSegmentError> {
+        let Some(prefab) = self.prefab.as_ref() else {
+            return Ok(None);
+        };
+        prefab.restore(self.report.base_sequence())?;
+        Ok(Some(prefab.clone()))
     }
 
     /// Restores the scene structure and optionally requires templates and generations.
@@ -1757,25 +1996,30 @@ impl CheckpointManifest {
 
 /// The optional segments stored after a delta frame.
 ///
-/// The pair travels together because neither has meaning alone: a physics
-/// segment without the scene mapping cannot prove which entity each body is.
-/// The versions are kept beside the payloads so recovery can reject a readable
-/// payload that came from a layout this build no longer runs.
+/// The segments travel together because none has meaning alone: a physics
+/// segment or an override segment without the scene mapping cannot prove which
+/// entity each body or instance is. The versions are kept beside the payloads so
+/// recovery can reject a readable payload that came from a layout this build no
+/// longer runs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SegmentTail {
     scene: Option<SceneResidencySnapshot>,
     scene_version: Option<FormatVersion>,
     physics: Option<PhysicsResidencySnapshot>,
     physics_version: Option<FormatVersion>,
+    prefab: Option<PrefabOverrideSet>,
+    prefab_version: Option<FormatVersion>,
 }
 
-/// One decoded generation: the snapshot frame and its optional scene segment.
+/// One decoded generation: the snapshot frame and its optional tail segments.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LoadedGeneration {
     snapshot: Snapshot,
     scene: Option<SceneResidencySnapshot>,
     physics: Option<PhysicsResidencySnapshot>,
     physics_version: Option<FormatVersion>,
+    prefab: Option<PrefabOverrideSet>,
+    prefab_version: Option<FormatVersion>,
     versions: ArchiveVersions,
 }
 
@@ -1861,6 +2105,11 @@ enum GenerationFrame {
         physics: Option<PhysicsResidencySnapshot>,
         /// The format version of that physics segment, when present.
         physics_version: Option<FormatVersion>,
+        /// The prefab-override segment stored after the physics segment, when
+        /// present.
+        prefab: Option<PrefabOverrideSet>,
+        /// The format version of that override segment, when present.
+        prefab_version: Option<FormatVersion>,
     },
 }
 
@@ -1942,6 +2191,33 @@ fn classify_scene_failure(error: SceneSegmentError) -> GenerationParse {
     }
 }
 
+/// Classifies a prefab-override-segment decoding failure.
+///
+/// A version this build cannot read is fatal, exactly as it is for the other
+/// segments: refusing to downgrade is what keeps a newer build's authored
+/// overrides from being silently replaced by an older generation. Everything
+/// else is damage an older complete generation may repair.
+fn classify_prefab_failure(error: PrefabSegmentError) -> GenerationParse {
+    match error {
+        PrefabSegmentError::UnsupportedVersion(unsupported) => GenerationParse::Fatal(
+            CheckpointError::Format(FormatError::Unsupported(unsupported)),
+        ),
+        PrefabSegmentError::Codec(CodecError::UnsupportedVersion(unsupported)) => {
+            GenerationParse::Fatal(CheckpointError::Format(FormatError::Unsupported(
+                unsupported,
+            )))
+        }
+        PrefabSegmentError::Codec(_) => {
+            GenerationParse::Fallback(CheckpointFallback::InvalidEncoding)
+        }
+        PrefabSegmentError::Scene(error) => classify_scene_failure(error),
+        PrefabSegmentError::SequenceMismatch { .. } => {
+            GenerationParse::Fallback(CheckpointFallback::PrefabSequenceMismatch)
+        }
+        _ => GenerationParse::Fallback(CheckpointFallback::InvalidPrefabSegment),
+    }
+}
+
 /// A committed generation decoded and planned for migration.
 ///
 /// Holds the in-memory state, the chain that backs it up, and the plan. Nothing
@@ -1953,6 +2229,8 @@ struct PreparedMigration {
     plan: MigrationPlan,
     /// Physics segment carried forward unchanged by the migration.
     physics: Option<PhysicsResidencySnapshot>,
+    /// Prefab-override segment carried forward unchanged by the migration.
+    prefab: Option<PrefabOverrideSet>,
 }
 
 /// A generation reconstructed from disk together with the chain it came from.
@@ -1962,6 +2240,8 @@ struct Reconstruction {
     scene: Option<SceneResidencySnapshot>,
     physics: Option<PhysicsResidencySnapshot>,
     physics_version: Option<FormatVersion>,
+    prefab: Option<PrefabOverrideSet>,
+    prefab_version: Option<FormatVersion>,
     versions: ArchiveVersions,
     chain: Vec<u64>,
 }
@@ -1992,15 +2272,21 @@ impl Reconstruction {
         self.physics_version
     }
 
-    /// Splits the reconstruction into all three of its parts.
-    fn into_all(
+    /// Returns the override segment version the reconstructed archive declared.
+    const fn prefab_version(&self) -> Option<FormatVersion> {
+        self.prefab_version
+    }
+
+    /// Splits the reconstruction into all four of its parts.
+    fn into_complete(
         self,
     ) -> (
         Snapshot,
         Option<SceneResidencySnapshot>,
         Option<PhysicsResidencySnapshot>,
+        Option<PrefabOverrideSet>,
     ) {
-        (self.snapshot, self.scene, self.physics)
+        (self.snapshot, self.scene, self.physics, self.prefab)
     }
 }
 

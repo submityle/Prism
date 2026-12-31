@@ -26,12 +26,13 @@
 //!
 //! # Where the segment sits in a generation
 //!
-//! A generation file is `snapshot frame | scene frame? | physics frame?`. The
-//! snapshot frame is self-delimiting and the scene frame states its own length,
-//! so [`decode_archive`] can split the file into its frames and hand each one to
-//! its own decoder. The physics frame is optional and independent of the scene
-//! frame: a generation without one is a valid pre-physics checkpoint that reads
-//! as "no physics runtime".
+//! A generation file is `snapshot frame | scene frame? | physics frame? |
+//! prefab frame?`. The snapshot frame is self-delimiting and every tail frame
+//! states its own length, so [`decode_archive`] can split the file into its
+//! frames and hand each one to its own decoder. Each tail frame is optional: a
+//! generation without a physics frame is a valid pre-physics checkpoint that
+//! reads as "no physics runtime", and a generation without a prefab frame is a
+//! valid pre-override checkpoint that reads as "no authored override".
 
 use alloc::vec::Vec;
 
@@ -42,6 +43,8 @@ use crate::physics::{
     unsupported_physics_version, BodyKey, BodyMotion, BodySleep, PhysicsBody,
     PhysicsResidencySnapshot, PhysicsSegmentBudget, PhysicsSegmentError, PHYSICS_WORK_PER_BODY,
 };
+use crate::prefab::{PrefabOverrideSet, PrefabSegmentBudget, PrefabSegmentError};
+use crate::prefab_codec::{decode_prefab_frame_versioned, prefab_frame_len, PREFAB_MAGIC};
 use crate::scene::SceneSegmentBudget;
 use crate::scene::SceneSegmentError;
 use crate::scene_codec::{decode_scene_frame_versioned, scene_frame_len};
@@ -80,6 +83,8 @@ pub struct ArchiveBundle {
     scene_version: Option<FormatVersion>,
     physics: Option<PhysicsResidencySnapshot>,
     physics_version: Option<FormatVersion>,
+    prefab: Option<PrefabOverrideSet>,
+    prefab_version: Option<FormatVersion>,
 }
 
 impl ArchiveBundle {
@@ -113,6 +118,16 @@ impl ArchiveBundle {
         self.physics_version
     }
 
+    /// Returns the prefab-override segment, when present.
+    pub const fn prefab(&self) -> Option<&PrefabOverrideSet> {
+        self.prefab.as_ref()
+    }
+
+    /// Returns the prefab-override segment version, when present.
+    pub const fn prefab_version(&self) -> Option<FormatVersion> {
+        self.prefab_version
+    }
+
     /// Consumes the bundle and returns the snapshot plus the scene segment.
     pub fn into_parts(self) -> (Snapshot, Option<crate::scene::SceneResidencySnapshot>) {
         (self.snapshot, self.scene)
@@ -127,6 +142,22 @@ impl ArchiveBundle {
         Option<PhysicsResidencySnapshot>,
     ) {
         (self.snapshot, self.scene, self.physics)
+    }
+
+    /// Consumes the bundle and returns all four frames.
+    ///
+    /// [`Self::into_all`] stays the three-frame accessor so the pre-override
+    /// call sites keep compiling and keep meaning what they meant; this method
+    /// is the one that also yields the override segment.
+    pub fn into_complete(
+        self,
+    ) -> (
+        Snapshot,
+        Option<crate::scene::SceneResidencySnapshot>,
+        Option<PhysicsResidencySnapshot>,
+        Option<PrefabOverrideSet>,
+    ) {
+        (self.snapshot, self.scene, self.physics, self.prefab)
     }
 }
 
@@ -305,19 +336,26 @@ pub fn physics_frame_len(bytes: &[u8]) -> Result<usize, PhysicsSegmentError> {
 pub(crate) struct TailFrames<'a> {
     pub(crate) scene: Option<&'a [u8]>,
     pub(crate) physics: Option<&'a [u8]>,
+    pub(crate) prefab: Option<&'a [u8]>,
 }
 
-/// Splits the bytes after the snapshot frame into an optional scene frame and an
-/// optional physics frame.
+/// Splits the bytes after the snapshot frame into an optional scene frame, an
+/// optional physics frame, and an optional prefab-override frame.
 ///
-/// The scene frame is detected first because it precedes the physics frame in
-/// the generation layout. A physics frame is accepted on its own, so a world
-/// that saves its bodies without a scene residency snapshot is still readable.
+/// The frames are detected in generation order — scene, then physics, then
+/// prefab — because each one follows the previous. A physics frame is accepted
+/// on its own, so a world that saves its bodies without a scene residency
+/// snapshot is still readable, and an override frame is accepted without a
+/// physics frame, since instance identity is proven against the scene and not
+/// against the body runtime. Bytes that no frame claims are
+/// [`PhysicsSegmentError::TrailingBytes`]: a generation is a closed sequence, so
+/// an unclaimed tail means the file is damaged rather than extended.
 pub(crate) fn split_tail_frames(rest: &[u8]) -> Result<TailFrames<'_>, PhysicsSegmentError> {
     if rest.is_empty() {
         return Ok(TailFrames {
             scene: None,
             physics: None,
+            prefab: None,
         });
     }
     let scene = match scene_frame_len(rest) {
@@ -333,25 +371,44 @@ pub(crate) fn split_tail_frames(rest: &[u8]) -> Result<TailFrames<'_>, PhysicsSe
         return Ok(TailFrames {
             scene,
             physics: None,
+            prefab: None,
         });
     }
-    let physics_len = physics_frame_len(after_scene)?;
-    if physics_len != after_scene.len() {
+    let (physics, after_physics) = match physics_frame_len(after_scene) {
+        Ok(length) => (Some(&after_scene[..length]), &after_scene[length..]),
+        Err(PhysicsSegmentError::InvalidMagic) if after_scene.starts_with(&PREFAB_MAGIC) => {
+            (None, after_scene)
+        }
+        Err(error) => return Err(error),
+    };
+    if after_physics.is_empty() {
+        return Ok(TailFrames {
+            scene,
+            physics,
+            prefab: None,
+        });
+    }
+    let prefab_len = prefab_frame_len(after_physics)?;
+    if prefab_len != after_physics.len() {
         return Err(PhysicsSegmentError::TrailingBytes);
     }
     Ok(TailFrames {
         scene,
-        physics: Some(after_scene),
+        physics,
+        prefab: Some(after_physics),
     })
 }
 
-/// Decodes one complete generation: snapshot frame, optional scene frame, and
-/// optional physics frame.
+/// Decodes one complete generation: snapshot frame, optional scene frame,
+/// optional physics frame, and optional prefab-override frame.
 ///
-/// The three frames must agree on their sequence, and a generation that carries
-/// both a scene segment and a physics segment is cross-checked against the
-/// scene's entity mapping before it is returned, so a segment whose bodies the
-/// scene does not bind is refused instead of restored onto the wrong entities.
+/// The frames must agree on their sequence, and a generation that carries a
+/// scene segment plus a physics or override segment is cross-checked against the
+/// scene's entity mapping before it is returned, so a segment whose bodies or
+/// instances the scene does not bind is refused instead of restored onto the
+/// wrong entities. The override segment is decoded with
+/// [`PrefabSegmentBudget::DEFAULT`]; use [`decode_archive_complete`] to supply an
+/// explicit budget.
 ///
 /// # Errors
 ///
@@ -363,6 +420,32 @@ pub fn decode_archive(
     bytes: &[u8],
     scene_budget: SceneSegmentBudget,
     physics_budget: PhysicsSegmentBudget,
+) -> Result<ArchiveBundle, PhysicsSegmentError> {
+    decode_archive_complete(
+        bytes,
+        scene_budget,
+        physics_budget,
+        PrefabSegmentBudget::DEFAULT,
+    )
+}
+
+/// Decodes one complete generation, applying an explicit override budget.
+///
+/// This is [`decode_archive`] with the fourth budget spelled out, for callers
+/// that hold a configured [`PrefabSegmentBudget`] instead of accepting the
+/// default.
+///
+/// # Errors
+///
+/// See [`decode_archive`], plus
+/// [`PhysicsSegmentError::Prefab`] for an override frame that fails its own
+/// validation, and [`PrefabSegmentError::SceneRequired`] when the generation
+/// carries overrides without the scene mapping they must be proven against.
+pub fn decode_archive_complete(
+    bytes: &[u8],
+    scene_budget: SceneSegmentBudget,
+    physics_budget: PhysicsSegmentBudget,
+    prefab_budget: PrefabSegmentBudget,
 ) -> Result<ArchiveBundle, PhysicsSegmentError> {
     let (snapshot, snapshot_version, consumed) = decode_snapshot_prefix(bytes)?;
     let frames = split_tail_frames(&bytes[consumed..])?;
@@ -401,6 +484,25 @@ pub fn decode_archive(
         }
         None => (None, None),
     };
+    let (prefab, prefab_version) = match frames.prefab {
+        Some(frame) => {
+            let (prefab, version) = decode_prefab_frame_versioned(frame, prefab_budget)
+                .map_err(PhysicsSegmentError::Prefab)?;
+            // Instance identity is proven against the scene's entity mapping, so
+            // overrides with no mapping beside them are refused rather than
+            // restored onto instances nobody can confirm.
+            let Some(scene) = scene.as_ref() else {
+                return Err(PhysicsSegmentError::Prefab(
+                    PrefabSegmentError::SceneRequired,
+                ));
+            };
+            prefab
+                .validate_against_scene(scene)
+                .map_err(PhysicsSegmentError::Prefab)?;
+            (Some(prefab), Some(version))
+        }
+        None => (None, None),
+    };
     Ok(ArchiveBundle {
         snapshot,
         snapshot_version,
@@ -408,6 +510,8 @@ pub fn decode_archive(
         scene_version,
         physics,
         physics_version,
+        prefab,
+        prefab_version,
     })
 }
 

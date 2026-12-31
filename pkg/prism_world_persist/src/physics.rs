@@ -1051,6 +1051,12 @@ pub enum PhysicsSegmentError {
     /// generation that carries bodies but no mapping is refused instead of being
     /// restored onto entities nobody can confirm.
     SceneRequired,
+    /// The prefab-override segment that follows this one failed.
+    ///
+    /// The tail of a generation is split as one sequence of frames, so an
+    /// override frame that cannot be delimited is reported through the same
+    /// splitter error and is classified like any other damaged tail frame.
+    Prefab(crate::prefab::PrefabSegmentError),
     /// The snapshot or scene frame around the physics segment failed.
     Scene(SceneSegmentError),
     /// The snapshot frame or a primitive encoding failed.
@@ -1120,6 +1126,7 @@ impl fmt::Display for PhysicsSegmentError {
             Self::SceneRequired => formatter.write_str(
                 "physics segment requires a scene segment to prove its body identity",
             ),
+            Self::Prefab(error) => write!(formatter, "{error}"),
             Self::Scene(error) => write!(formatter, "{error}"),
             Self::Codec(error) => write!(formatter, "{error:?}"),
         }
@@ -1138,6 +1145,12 @@ impl From<CodecError> for PhysicsSegmentError {
 impl From<SceneSegmentError> for PhysicsSegmentError {
     fn from(error: SceneSegmentError) -> Self {
         Self::Scene(error)
+    }
+}
+
+impl From<crate::prefab::PrefabSegmentError> for PhysicsSegmentError {
+    fn from(error: crate::prefab::PrefabSegmentError) -> Self {
+        Self::Prefab(error)
     }
 }
 

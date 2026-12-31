@@ -16,6 +16,12 @@
 //!   after the snapshot and scene frames. Its first and current version is
 //!   `PWH1 | version:u16`, so `v1` is the only layout that has ever existed and
 //!   there is no older physics ABI to migrate from.
+//! * [`FormatTag::Prefab`] — the optional prefab-override segment appended last
+//!   in the generation. Its first and current version is `PWF1 | version:u16`,
+//!   so `v1` is the only layout that has ever existed and there is no older
+//!   override ABI to migrate from. A frame from a newer build is refused before
+//!   its payload is read, so a downgraded build never rewrites an archive whose
+//!   overrides it cannot represent.
 //!
 //! Each family splits the version axis into three regions:
 //!
@@ -55,6 +61,20 @@ const PHYSICS_FIRST_VERSION: u16 = 1;
 /// is preserved" instead of pretending to migrate a layout nobody wrote.
 const PHYSICS_VERSION: u16 = 1;
 
+/// The first prefab-override-segment version that has ever been written.
+///
+/// The override segment starts its own version axis at `v1` for the same reason
+/// the physics segment does: no build ever wrote an override segment with
+/// another layout, so `v0` does not exist and there is nothing to migrate.
+const PREFAB_FIRST_VERSION: u16 = 1;
+
+/// The prefab-override-segment version this build writes.
+///
+/// Kept equal to [`PREFAB_FIRST_VERSION`] on purpose: raising it creates the
+/// first override migration edge, and that edge must be authored together with
+/// a [`crate::migration::MigrationStep`] for [`FormatTag::Prefab`].
+const PREFAB_VERSION: u16 = 1;
+
 /// One persisted artifact family that versions independently.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FormatTag {
@@ -64,6 +84,8 @@ pub enum FormatTag {
     Scene,
     /// The optional physics-runtime segment appended after the scene segment.
     Physics,
+    /// The optional prefab-override segment appended after the physics segment.
+    Prefab,
 }
 
 impl FormatTag {
@@ -71,6 +93,7 @@ impl FormatTag {
     pub const fn current(self) -> FormatVersion {
         match self {
             Self::Physics => FormatVersion::new(PHYSICS_VERSION),
+            Self::Prefab => FormatVersion::new(PREFAB_VERSION),
             Self::Snapshot | Self::Scene => FormatVersion::new(CURRENT_VERSION),
         }
     }
@@ -79,6 +102,7 @@ impl FormatTag {
     pub const fn min_readable(self) -> FormatVersion {
         match self {
             Self::Physics => FormatVersion::new(PHYSICS_FIRST_VERSION),
+            Self::Prefab => FormatVersion::new(PREFAB_FIRST_VERSION),
             Self::Snapshot | Self::Scene => FormatVersion::new(FIRST_VERSION),
         }
     }
@@ -94,6 +118,7 @@ impl FormatTag {
             Self::Snapshot => "snapshot",
             Self::Scene => "scene segment",
             Self::Physics => "physics segment",
+            Self::Prefab => "prefab override segment",
         }
     }
 }
