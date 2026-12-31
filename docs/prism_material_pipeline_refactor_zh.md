@@ -5794,11 +5794,23 @@ L12 硬化了层栈 XML，L18/L22 硬化了状态绑定文档，L28 硬化了预
 | `material_panel_opens_the_package_it_published` | 发布 → 读清单（八个字段逐项对账，`program_hash` 等于发布时的 `preview.program.hash()`）→ 新面板 `material:package:open` → 状态 `opened package smooth rev 0 (hash ok)`、revision 0、不脏、验证被清空、`publish_dir` 指向包目录 |
 | `material_panel_rejects_a_package_that_does_not_match_its_manifest` | 栈 XML 多一个换行 → 报 `declares`；清单里 `revision` 重复 → 报 `more than once`；`version` 改 9 → 报 `unsupported publish manifest version 9` |
 
-17.7.86.4 仍未完成
+17.7.86.4 清单读取改为结构化扫描（同日修订）
+
+最初版本是行级扫描，依赖 `publish_manifest` 的排版（每字段一行）。这留下三个真实风险：别的工具把清单压成一行就解析失败；`layered_costs` 里的某个资源标签恰好与顶层字段同名时会“串味”；截断的文件可能被读成“缺字段”而不是“文件坏了”。
+
+现在读的是**结构**而不是行：
+
+1. 顶层对象逐成员扫描，字符串支持 `\\ \" \n \r \t` 五种转义，其它转义明确报错而不是猜；
+2. 值可以是字符串、数字、`null`，也可以是嵌套对象/数组——嵌套内容**整体跳过**，因此 `layered_costs` 里的键永远不会顶替顶层字段；
+3. 冒号/花括号/引号缺失、嵌套未闭合、对象后还有内容，都报带字节偏移的具体错误。
+
+新增测试 `material_panel_reads_a_reformatted_manifest_without_trusting_layout` 覆盖三件事：清单压成一行仍与原文解析出同样的八字段；`layered_costs` 里注入 `"revision": 7, "material": "shadow"` 后顶层 `revision` 仍是 0、`material` 仍是 `smooth`；去掉末尾 `}` 后报错而不是给出半个包。
+
+17.7.86.5 仍未完成
 
 1. 没有按钮：`material:package:open` 目前只有动作键（与 `material:publish:<dir>` 一致），面板工具栏没有“Open”按钮，也没有目录选择器。
-2. 没有反向写入：打开后不记录“这个包来自哪个包目录以外的上下文”，也没有把清单里的 `layered_costs` 读回面板。
-3. 清单读取是行级扫描而不是通用 JSON 解析器——它依赖 `publish_manifest` 的写出格式（每字段一行、不嵌套），一份被格式化成一行的清单会被判为缺字段。
+2. 没有反向写入：打开后不把清单里的 `layered_costs` 读回面板（读取时整体跳过）。
+3. 解析器只服务于这一个形状（顶层标量 + 可跳过嵌套），不是通用 JSON 实现；数组内的同类字段也不会被发现，若有天清单改成数组承载多材质，需要先改这里。
 
 ### 17.8 核心分层之后的次时代升级路线
 
