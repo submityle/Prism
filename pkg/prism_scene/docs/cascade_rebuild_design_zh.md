@@ -152,23 +152,32 @@ for (index, stage, detail) in staged:             // 第二段：只 commit
 cause: IdentityMismatch { planned, live } }`。防止「plan 是按旧批次算的，apply 时传了
 另一批」这种最常见的误用。
 
-### 1.6 四项预算（fail-closed，任何写入之前）
+### 1.6 五项预算（fail-closed，任何写入之前）
 
 | 作用域 | 计费口径 | `limit()` |
 |---|---|---|
 | `Depth` | 批次内 `dependency_depth` 的最大值（只有一棵树时是它自己的深度） | `max_depth` |
 | `Trees` | 受影响的树数（`targets.len()`） | `max_trees` |
 | `Instances` | `Σ resolved.instance_cost()`，即整批将被重建的实例总数（含嵌套子树） | `max_instances` |
+| `VariantEntries` | `Σ live_variant_entries(tree)`，即受影响的活树上**已经存在的** override 条目总数（property + structural，递归含嵌套子树；`saturating_add` 累加） | `max_variant_entries` |
 | `Work` | `Σ closure_work(resolved)`，`closure_work = entity_count + 1 + Σ closure_work(child)` —— 一个 work 单位 = 一个实例要写的局部实体行（+1 记该实例自身的锚点写） | `max_work` |
 
-- 检查顺序固定为 `Depth → Trees → Instances → Work`，第一个超限的作用域即拒绝，因此
+- `VariantEntries` 是 v0.19.0 新增的维度：逐字段保留意味着每个被重建的实例都可能搬运
+  一批条目，而「搬多少条」不体现在 `Instances` / `Work` 里。它按**旧活树**计价而不是
+  按保留结果计价 —— 旧树上的条目数是保留数的上界（保留只会丢、不会造），因此「先计
+  价、再 stage」仍然成立，且计价本身是纯读（零写）。
+- 检查顺序固定为 `Depth → Trees → Instances → VariantEntries → Work`，第一个超限的作
+  用域即拒绝，因此
   同一份计划对同一份超限预算给出**稳定**的拒绝原因（不随字段顺序变化）。
-- 四项都在 `plan_cascade_rebuild` 内、**任何 stage 之前**检查；`CascadeBudgetReject
+- 五项都在 `plan_cascade_rebuild` 内、**任何 stage 之前**检查；`CascadeBudgetReject
   { scope, limit, used }` 三个只读字段给出可诊断的账面，`CascadeCause::is_before_write()`
   为 `true`。
 - 默认值 `CascadeBudget::default() = { max_depth: 64, max_trees: 256, max_instances:
-  4096, max_work: 65536 }`，与 `NestedSpawnLimits::default()`（`{64, 4096}`）同级，
-  但语义不同：后者是**单棵树**的解析/生成限制，前者是**整批**的级联限制。
+  4096, max_variant_entries: 65536, max_work: 65536 }`，与
+  `NestedSpawnLimits::default()`（`{64, 4096}`）同级，但语义不同：后者是**单棵树**的
+  解析/生成限制，前者是**整批**的级联限制。`CascadeBudget::new(max_depth, max_trees,
+  max_instances, max_work)` 保持四参构造（新维度取默认值），要收紧新维度用
+  `with_max_variant_entries(limit)` builder。
 
 ### 1.7 三类错误的世界语义
 
@@ -182,7 +191,7 @@ cause: IdentityMismatch { planned, live } }`。防止「plan 是按旧批次算�
 发生），否则 ⇒ `Aborted`（有候选被造出来、又被完整撤掉）。两者对调用方的**世界保
 证**相同，区别只在诊断（`Aborted` 说明「级联已经开始，之后才失败」）。
 
-### 1.8 变体刷新：保留还是显式降级
+### 1.8 变体刷新：逐字段保留 + 可校验的账面
 
 重建不保留实体身份（重建 = respawn），但保留**仍然有意义**的实例状态：
 
@@ -190,22 +199,68 @@ cause: IdentityMismatch { planned, live } }`。防止「plan 是按旧批次算�
 |---|---|
 | `persistent: Option<PersistentId>` | 无条件搬运（跨重建的稳定标识，正是为了这种场合存在） |
 | `tier: ResidencyTier` | 无条件搬运（驻留层是调度决定，与模板形状无关） |
-| `overrides: Option<Box<OverrideSet>>` | **条件保留**：`set.validate_for_plan(&new_plan).is_ok()` 才搬 |
+| `overrides: Option<Box<OverrideSet>>` | **逐字段保留**：经 `retain_override_set_with(.., RetentionScope::TargetOnly)` 过滤，能映射的条目原样搬运，映射不了的按条丢弃 |
 
-`validate_for_plan` 会检查每个属性 override 的 `LocalEntityId` 是否仍是新 plan 的合法
-目标（base local 或声明过的 `StructuralOp::AddEntity`）。不合法时：
+旧口径（v0.14.0–v0.18.0）是「`validate_for_plan` 失败就整组丢弃」，理由是「一份 over-
+ride 集合是针对一份 plan 创作的，静默保留子集等于改变创作语义」。v0.19.0 推翻这条理由：
+逐字段保留**不是静默**的，它把「保留了几条、丢了几条、为什么丢」全部写进
+`VariantDisposition` 与报告，调用方能逐条复核；相反，整组丢弃会让「模板加了一个槽位」
+这种常见改动把用户调过的全部参数清零，损失远大于收益。
 
-- 整组丢弃（`new_instance.overrides = None`），**不**做子集过滤 —— 一份 override 集合
-  是针对一份 plan 创作的，静默保留子集等于改变创作语义；调用方（`edit_history` / 编辑
-  器）仍握着原件，可以重新应用或提示用户。
-- 记为 `VariantDisposition::Dropped { properties, structural }`，两个计数分别来自
-  `OverrideSet::property_count()` / `structural_count()`，聚合进
-  `CascadeReport::dropped_variants()` / `dropped_properties()` /
-  `dropped_structural()`。
-- 该实例的 `RebuildReason` 记为 `OwnShapeChanged`（形状变）而不是
-  `OwnContentChanged`（内容变）；后者只用于「变更集包含它、但 override 仍然合法」的
-  情形。第三个原因 `NestedDependencyChanged` 给「自己没变、是脚下变了」的实例，所以
-  三个原因计数之和恒等于 `instance_count()`。
+#### 保留口径：地址级（`RetentionScope::TargetOnly`）
+
+级联重建手上只有 `InstantiationPlan`，而 `InstantiationPlan` **不携带行宽/对齐 ABI**
+（`OverridePlan::from_plan` 因此不派生 `layouts`，见 `prefab_override_design_zh.md` §5）。
+所以本切片能证明的只有「目标局部实体还在不在」：
+
+- 目标 local 仍是新 plan 的合法目标（base local 或声明过的 `StructuralOp::AddEntity`）
+  ⇒ 保留该条；
+- 目标消失 ⇒ 丢弃该条，原因 `DropReason::UnknownTarget`；
+- 组件/行宽/对齐级的原因（`UnknownComponent` / `FieldOutOfBounds` / `UnalignedField` /
+  `ValidatorRejected`）需要真实 ABI，属于字节层 `retain_across_plans` 的职责，级联路径
+  不会产生 —— `VariantDisposition::drops` 仍按 `DropReason::COUNT` 留满五格，因此将来
+  接入 `FieldMetadata` 时账面不用改。
+
+#### 账面：守恒式与聚合
+
+对每个变体（`VariantDisposition`）：
+
+```
+retained_properties + retained_structural + dropped_properties + dropped_structural
+    == candidates
+```
+
+其中 `candidates` 是重建前该实例 `OverrideSet` 的条目总数，前两项与后两项分别由
+`retain_override_set_with` 的「保留集合」与「丢弃列表」独立统计（`DroppedOverride::kind()`），
+所以 `is_balanced()` 不是同一个数的变形，而是两条独立路径的交叉校验。聚合到
+`CascadeReport`：`candidates()` / `retained()` / `retained_properties()` /
+`retained_structural()` / `dropped()` / `dropped_by(reason)` / `accounting_balanced()`。
+注意 `dropped_variants()` 数的是**丢了至少一条的实例数**，与 `dropped()`（条目数）不是
+同一单位，函数名与文档都显式区分。
+
+#### 保留结果的三种落法
+
+| 结果 | `new_instance.overrides` | `RebuildReason` |
+|---|---|---|
+| 一条都没丢（`is_fully_preserved()`，含「本来就没有 override」的空变体） | `old.overrides.clone()`（同样的条目、同样的顺序、同样的值位） | `OwnContentChanged` |
+| 部分保留（`is_partially_retained()`） | `Some(Box::new(retention.set().clone()))` | `OwnShapeChanged` |
+| 全丢（`is_fully_dropped()`） | `None` | `OwnShapeChanged` |
+
+「一条都没丢」走 clone 而不是「重建一份等价的 set」，是为了让「布局不变」这条最热的路
+径保持**逐字节相同**：`OverrideSet` 是插入序 `Vec`，只要经过一次「读出来再写回去」就
+可能改变条目顺序，而顺序是编码与指纹的一部分。
+
+`is_preserved()` 的语义因此是「没有丢任何条目」，空变体（`candidates == 0`）也算
+preserved —— 这保住了「一个没有 override 的实例不该被算成降级」这条既有断言，也让
+`preserved_variants() + dropped_variants() == instance_count()` 继续成立。
+
+#### 已知边界：结构操作只做地址级复检
+
+保留下来的 `StructuralOp` 不再逐条对照新 archetype 复检（例如新基底已经自带该组件时，
+保留的 `AddComponent` 会冲突）。这是与旧闸门一致的地址级宽松：`validate_impl` 对属性
+override 也从不检查组件是否存在于基底（`OverrideSet` 不携带基底的组件清单），真正能
+拒绝这类冲突的是 `FieldMetadata` + `retain_across_plans` 的字节层路径。写进这里是为了
+让下一个切片知道缺口在哪，而不是让调用方误以为保留是「全量校验通过」。
 
 ### 1.9 与 v0.7.0 `refresh_cascade_tree` 的分工
 
@@ -214,10 +269,16 @@ cause: IdentityMismatch { planned, live } }`。防止「plan 是按旧批次算�
 | 触发 | 实例**状态**偏离（`variant_targets` 挑出 override/驻留不一致的树） | 模板**内容/形状**变了（`changed: &[StableGuid]`） |
 | 集合 | 调用方显式给的 targets | 依赖闭包（按深度自动求，间接引用也算） |
 | 顺序 | 调用方顺序 | `(dependency_depth, (template, ordinal))` 全序 |
-| 变体 | 全量 replay，不判合法性 | 判 `validate_for_plan`，不合法则显式降级 + 计数 |
+| 变体 | 全量 replay，不判合法性 | 逐字段保留（地址级 `RetentionScope::TargetOnly`）+ 逐条守恒账面 |
 | 共享 | `NestedTreeStage` 先全部 stage 再全部 commit | 同左（复用同一原语，不重写提交点） |
 
 ### 1.10 边界与已知未覆盖
+
+- **保留是地址级的**：级联路径只看目标 local 是否还在，行宽/对齐/校验器级的原因不会
+  产生（见 §1.8）。`VariantDisposition::drops` 已按 `DropReason::COUNT` 预留格子，接入
+  `FieldMetadata` 时只需换 `RetentionScope` 与传入真实 ABI。
+- **结构操作不做 archetype 复检**：保留的 `AddComponent` / `AddEntity` 不再对照新基底
+  的组件清单校验冲突（旧闸门同样不看），需要字节层路径才能拦住。
 
 - 批次由调用方给：`plan` 不会自己扫 `World` 找「所有活着的树」。理由是世界里没有
   「树」这一级容器（只有 `SceneTreeSpawn` 句柄），扫描会把「哪些树是逻辑上活着的」

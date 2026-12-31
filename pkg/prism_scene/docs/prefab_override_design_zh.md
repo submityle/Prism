@@ -117,16 +117,32 @@ work 计价是显式常量：`WORK_PER_LAYER=1`、`WORK_PER_ENTRY=2`、
    字段仍能映射就**原样保留 payload 字节**（不解码、不重编码，所以值与重建前逐位相同），
    映射不上就单条丢弃并带原因（`FieldOutOfBounds{row_width}` /
    `UnalignedField{alignment}` / `UnknownTarget` / `UnknownComponent` / `ValidatorRejected{code}`）。
-2. **类型层**：`retain_override_set(&OverrideSet, &OverridePlan) -> OverrideRetention`。
-   逐条检查已授权的 `PropertyOverride` / `StructuralOp`：目标实体与组件仍在布局里就原值搬过去，
-   否则单独记 `DroppedOverride{kind, target, component, path, reason}`。
+2. **类型层**：`retain_override_set_with(&OverrideSet, &OverridePlan, RetentionScope)
+   -> OverrideRetention`。逐条检查已授权的 `PropertyOverride` / `StructuralOp`，能映射的
+   原值搬过去，映射不上的单独记 `DroppedOverride{kind, target, component, path, reason}`。
    保留段（`LocalEntityId::RESERVED_BASE` 起）的实体是实例自己加的，永远可寻址。
 
-`cascade_rebuild.rs` 现有的整组判定**保持不变**：`VariantDisposition::Dropped{properties,
-structural}` 的语义与 `shape_change_degrades_variant_and_counts_reasons` 断言的都是
-「整组降级」，改它会直接推翻既有测试。新 API 是它的加法式替代：调用方拿到目标
-`OverridePlan` 后可以在同一处事务里改用逐条保留，并把 `OverrideRetention::dropped()` 记进
-报告。这是本切片**未接入**的一步（见 §11）。
+两个作用域（`RetentionScope`）：
+
+| 作用域 | 能证明什么 | 能产生哪些 `DropReason` |
+|---|---|---|
+| `TargetAndComponent`（`retain_override_set` 的语义，字节层/完整 ABI 场景） | 目标实体 + 组件行布局 | 全部五种 |
+| `TargetOnly`（v0.19.0 新增，级联重建用） | 目标实体是否仍是新 plan 的合法目标 | `UnknownTarget` |
+
+`retain_override_set` 保留为 `TargetAndComponent` 的薄包装，既有 36 项测试语义一字未改。
+`TargetOnly` 存在的原因是 `InstantiationPlan` 不携带行宽/对齐 ABI（`OverridePlan::from_plan`
+因此不派生 `layouts`）；在这种 plan 上跑 `TargetAndComponent` 会把每条 property 都判成
+`UnknownComponent` 并全量丢弃 —— 那是「没有证据」被误读成「证据表明组件没了」。
+
+**v0.19.0 已接入**：`cascade_rebuild.rs` 的 `VariantDisposition` 从
+`Dropped{properties, structural}` 改成逐条账面的结构体，`stage_node` 走
+`retain_override_set_with(.., RetentionScope::TargetOnly)`，单调「整组降级」的旧断言
+`shape_change_degrades_variant_and_counts_reasons` 已被
+`shape_change_drops_the_entries_whose_target_disappeared` 取代（同一场景，改断言「丢了几
+条、为什么丢、守恒」）。这**推翻了本节旧文本**里「整组判定保持不变、属下一个切片」的说法，
+也推翻了 §11.1 里「接入必须多传 `&FieldMetadata`」的保守判断：类型层保留根本不需要
+`FieldMetadata`（只有字节层的 `to_override_set` 才需要），真正的阻塞是 ABI 缺位，而
+`TargetOnly` 绕开了它。
 
 保留语义的可测证据（`text/unit/prefab_override.rs`）：
 
@@ -174,16 +190,19 @@ structural}` 的语义与 `shape_change_degrades_variant_and_counts_reasons` 断
 
 ## 11. 未完成边界
 
-1. **`cascade_rebuild` 尚未改用逐字段保留**：`VariantDisposition` 的公开语义与既有测试断言
-   （整组降级）保持不变，本切片只提供可替换的 API；接入需要在 `stage_node` 里多传一个
-   `&FieldMetadata`（现有签名不会凭空多出它），属于下一个切片。
-2. **`prism_world_persist` 未接入**：编码/解码与指纹已就绪且确定性可测，但没有写进存档格式，
+1. **`cascade_rebuild` 的保留是地址级的**（v0.19.0 已接入逐字段保留，但只到 `TargetOnly`）：
+   行宽/对齐/校验器级的原因不会产生，因为级联路径上没有 `FieldMetadata`。接入字节层
+   ABI 需要让调用方在 `stage_node` 里提供 `&FieldMetadata`（`InstantiationPlan` 不会凭空
+   多出它），并新增只读世界状态之后的 ABI 预算；属于下一个切片。
+2. **`VariantDisposition::drops` 预留了全部 `DropReason::COUNT` 个格子**：地址级路径只用
+   到 `UnknownTarget` 一格，其余四格恒为 0 —— 这是为字节层接入预留的，不是死代码。
+3. **`prism_world_persist` 未接入**：编码/解码与指纹已就绪且确定性可测，但没有写进存档格式，
    也没有做跨版本迁移测试（只有 `UnsupportedFormatVersion` 的拒绝路径）。
-3. **没有 prefab 继承树解析**：层由调用方按 rank 建好，`OverrideSource::Prefab` 的多级父子关系
+4. **没有 prefab 继承树解析**：层由调用方按 rank 建好，`OverrideSource::Prefab` 的多级父子关系
    由上层（`nested_runtime` / 未来的 variant 栈）决定；本模块只保证「给定层栈 → 确定性合并」。
-4. **`Str` / `Bytes` 字段的 span 长度由字段元数据决定**：不做变长尾部编码，超出声明长度的值
+5. **`Str` / `Bytes` 字段的 span 长度由字段元数据决定**：不做变长尾部编码，超出声明长度的值
    直接 `WidthMismatch`。
-5. **未做多线程/分片合并**：合并是单线程 O(entries×log) 的，预算上限之外没有并行加速。
+6. **未做多线程/分片合并**：合并是单线程 O(entries×log) 的，预算上限之外没有并行加速。
 
 ## 12. 多维质量评估（§12）
 

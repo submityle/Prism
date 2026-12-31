@@ -207,12 +207,13 @@ pub use plan_codec::{
 };
 pub use prefab_override::{
     decode_override_layers, encode_override_layers, merge_override_layers,
-    override_layers_encoded_size, retain_across_plans, retain_override_set, ComponentLayout,
-    DeclaredField, DecodedLayers, DropReason, DroppedField, DroppedOverride, FieldKind,
-    FieldMetadata, LayerEntry, LayerRank, MergedFieldOverride, MergedOverrides, OverrideBudgets,
-    OverrideLayer, OverrideLayerStat, OverridePayloadError, OverridePlan, OverrideReport,
-    OverrideRetention, OverrideSource, PrefabOverrideError, RetainOutcome, RetainedEntryKind,
-    DEFAULT_GENERATION, OVERRIDE_FORMAT_VERSION, OVERRIDE_MAGIC,
+    override_layers_encoded_size, retain_across_plans, retain_override_set,
+    retain_override_set_with, ComponentLayout, DeclaredField, DecodedLayers, DropReason,
+    DroppedField, DroppedOverride, FieldKind, FieldMetadata, LayerEntry, LayerRank,
+    MergedFieldOverride, MergedOverrides, OverrideBudgets, OverrideLayer, OverrideLayerStat,
+    OverridePayloadError, OverridePlan, OverrideReport, OverrideRetention, OverrideSource,
+    PrefabOverrideError, RetainOutcome, RetainedEntryKind, RetentionScope, DEFAULT_GENERATION,
+    OVERRIDE_FORMAT_VERSION, OVERRIDE_MAGIC,
 };
 #[cfg(feature = "materialize")]
 pub use property_apply::{apply_property_override, apply_property_overrides, PropertyApplyError};
@@ -318,10 +319,10 @@ pub mod prelude {
         PlanDecodeLimits, PlanView,
     };
     pub use crate::prefab_override::{
-        merge_override_layers, retain_across_plans, retain_override_set, ComponentLayout,
-        DroppedOverride, LayerEntry, LayerRank, MergedFieldOverride, MergedOverrides,
-        OverrideBudgets, OverrideLayer, OverridePlan, OverrideRetention, OverrideSource,
-        PrefabOverrideError,
+        merge_override_layers, retain_across_plans, retain_override_set, retain_override_set_with,
+        ComponentLayout, DroppedOverride, LayerEntry, LayerRank, MergedFieldOverride,
+        MergedOverrides, OverrideBudgets, OverrideLayer, OverridePlan, OverrideRetention,
+        OverrideSource, PrefabOverrideError, RetentionScope,
     };
     pub use crate::reload::{
         plan_reload, HierarchyChange, ReloadDiagnostic, ReloadError, ReloadOrphanReason,

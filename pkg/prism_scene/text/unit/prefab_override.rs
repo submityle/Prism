@@ -16,11 +16,11 @@ use crate::overrides::{
 use crate::path::FieldPath;
 use crate::plan::{ArchetypeGroup, Column, InstantiationPlan};
 use crate::prefab_override::{
-    merge_override_layers, retain_across_plans, retain_override_set, ComponentLayout,
-    DeclaredField, DropReason, FieldKind, FieldMetadata, LayerEntry, LayerRank,
+    merge_override_layers, retain_across_plans, retain_override_set, retain_override_set_with,
+    ComponentLayout, DeclaredField, DropReason, FieldKind, FieldMetadata, LayerEntry, LayerRank,
     MergedFieldOverride, MergedOverrides, OverrideBudgets, OverrideLayer, OverridePlan,
-    OverrideReport, OverrideSource, PrefabOverrideError, RetainedEntryKind, DEFAULT_GENERATION,
-    OVERRIDE_FORMAT_VERSION, OVERRIDE_MAGIC,
+    OverrideReport, OverrideRetention, OverrideSource, PrefabOverrideError, RetainedEntryKind,
+    RetentionScope, DEFAULT_GENERATION, OVERRIDE_FORMAT_VERSION, OVERRIDE_MAGIC,
 };
 
 /// Component id used for the row that most tests override.
@@ -1354,4 +1354,148 @@ fn authored_set_retention_drops_components_the_layout_lost() {
     assert_eq!(retained.dropped()[1].kind(), RetainedEntryKind::Structural);
     assert_eq!(retained.dropped()[1].reason(), DropReason::UnknownComponent);
     assert!(plan.layout(component(MATERIAL)).is_some());
+}
+
+/// Total retained entries of an [`OverrideRetention`].
+fn retained_total(retention: &OverrideRetention) -> usize {
+    retention.retained_properties() + retention.retained_structural()
+}
+
+/// The default two-component layout with a caller-chosen row width and
+/// alignment for [`TRANSFORM`].
+fn layout_plan(row_width: u32, alignment: u32) -> OverridePlan {
+    let mut plan = OverridePlan::new(2);
+    plan.add_layout(ComponentLayout::new(
+        component(TRANSFORM),
+        row_width,
+        alignment,
+    ))
+    .unwrap();
+    plan.add_layout(ComponentLayout::new(component(MATERIAL), MATERIAL_ROW, 4))
+        .unwrap();
+    plan
+}
+
+#[test]
+fn target_only_scope_keeps_entries_a_layoutless_plan_lists() {
+    let mut set = OverrideSet::default();
+    let Some(path) = FieldPath::parse("value") else {
+        return;
+    };
+    set.set_property(PropertyOverride::new(
+        local(0),
+        component(TRANSFORM),
+        path.clone(),
+        OverrideValue::I64(7),
+    ));
+    set.set_property(PropertyOverride::new(
+        local(1),
+        component(MATERIAL),
+        path,
+        OverrideValue::I64(9),
+    ));
+    let candidates = set.property_count() + set.structural_count();
+
+    // The strict scope needs a row ABI per component; a plan that only declares
+    // the entity set cannot provide one, so every entry is dropped.
+    let layoutless = OverridePlan::new(2);
+    let strict = retain_override_set(&set, &layoutless);
+    assert_eq!(retained_total(&strict), 0);
+    assert_eq!(strict.dropped_count(), 2);
+    assert_eq!(strict.dropped()[0].reason(), DropReason::UnknownComponent);
+    assert_eq!(retained_total(&strict) + strict.dropped_count(), candidates);
+
+    // The address scope checks only what the plan can actually prove.
+    let address_only = retain_override_set_with(&set, &layoutless, RetentionScope::TargetOnly);
+    assert_eq!(retained_total(&address_only), 2);
+    assert_eq!(address_only.dropped_count(), 0);
+    assert_eq!(address_only.set(), &set);
+    assert_eq!(
+        retained_total(&address_only) + address_only.dropped_count(),
+        candidates
+    );
+
+    // A missing target is still a real, provable drop in the address scope.
+    let mut shrunk = OverridePlan::new(1);
+    shrunk.declare_local(local(0));
+    let address_only = retain_override_set_with(&set, &shrunk, RetentionScope::TargetOnly);
+    assert_eq!(retained_total(&address_only), 1);
+    assert_eq!(address_only.dropped_count(), 1);
+    assert_eq!(
+        address_only.dropped()[0].reason(),
+        DropReason::UnknownTarget
+    );
+    assert_eq!(address_only.dropped()[0].target(), local(1));
+    assert_eq!(
+        retained_total(&address_only) + address_only.dropped_count(),
+        candidates
+    );
+}
+
+#[test]
+fn retention_partition_conserves_entry_count_across_layout_changes() {
+    let plan = layout_plan(TRANSFORM_ROW, 4);
+    let stack = vec![layer(
+        OverrideSource::Instance,
+        2,
+        vec![
+            entry(0, TRANSFORM, 0, &[9, 8, 7, 6]),
+            entry(0, TRANSFORM, 12, &[5, 4, 3, 2]),
+        ],
+    )];
+    let merged = merge_override_layers(&plan, &stack, OverrideBudgets::default()).unwrap();
+    let candidates = merged.entries().len();
+    assert_eq!(candidates, 2);
+
+    let unchanged = retain_across_plans(merged.entries(), &layout_plan(TRANSFORM_ROW, 4));
+    assert_eq!(
+        (unchanged.retained_count(), unchanged.dropped_count()),
+        (2, 0)
+    );
+
+    // Row shrinks from 16 to 12 bytes: the field at 12 no longer fits.
+    let narrower = retain_across_plans(merged.entries(), &layout_plan(12, 4));
+    assert_eq!(
+        (narrower.retained_count(), narrower.dropped_count()),
+        (1, 1)
+    );
+    assert_eq!(
+        narrower.dropped()[0].reason(),
+        DropReason::FieldOutOfBounds { row_width: 12 }
+    );
+
+    // Alignment tightens from 4 to 8: offset 12 is now misaligned.
+    let strict = retain_across_plans(merged.entries(), &layout_plan(TRANSFORM_ROW, 8));
+    assert_eq!((strict.retained_count(), strict.dropped_count()), (1, 1));
+    assert_eq!(
+        strict.dropped()[0].reason(),
+        DropReason::UnalignedField { alignment: 8 }
+    );
+
+    // Whatever the layout does, retained + dropped is the candidate count.
+    for retention in [&unchanged, &narrower, &strict] {
+        assert_eq!(
+            retention.retained_count() + retention.dropped_count(),
+            candidates
+        );
+    }
+}
+
+#[test]
+fn drop_reason_indices_are_distinct_and_below_the_count() {
+    let reasons = [
+        DropReason::UnknownTarget,
+        DropReason::UnknownComponent,
+        DropReason::FieldOutOfBounds { row_width: 4 },
+        DropReason::UnalignedField { alignment: 8 },
+        DropReason::ValidatorRejected { code: 7 },
+    ];
+    let mut seen = [false; DropReason::COUNT];
+    for reason in reasons {
+        let index = reason.index();
+        assert!(index < DropReason::COUNT);
+        assert!(!seen[index], "two reasons share the index {index}");
+        seen[index] = true;
+    }
+    assert!(seen.iter().all(|slot| *slot));
 }

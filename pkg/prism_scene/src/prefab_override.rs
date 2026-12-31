@@ -959,6 +959,31 @@ pub enum DropReason {
     },
 }
 
+impl DropReason {
+    /// Number of distinct reasons, for callers that keep a fixed histogram.
+    ///
+    /// A report that counts drops per reason needs a dense index space; this is
+    /// the length of that space, and [`DropReason::index`] is always below it.
+    pub const COUNT: usize = 5;
+
+    /// Dense index of this reason in `0..DropReason::COUNT`.
+    ///
+    /// The mapping is a pure function of the variant (never of its payload), so
+    /// [`DropReason::FieldOutOfBounds`] with any row width shares one bucket.
+    /// Two histograms built from the same drops therefore compare equal bit for
+    /// bit without hashing.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::UnknownTarget => 0,
+            Self::UnknownComponent => 1,
+            Self::FieldOutOfBounds { .. } => 2,
+            Self::UnalignedField { .. } => 3,
+            Self::ValidatorRejected { .. } => 4,
+        }
+    }
+}
+
 /// One field write that was dropped, with the layer it came from and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DroppedField {
@@ -2585,6 +2610,29 @@ impl OverrideRetention {
     }
 }
 
+/// How much of an entry's address a retention pass re-checks.
+///
+/// The two scopes answer different questions about the same authored set, and the
+/// difference is exactly the information the caller has:
+///
+/// - [`RetentionScope::TargetOnly`] — "is the entity still there?" A rebuild path
+///   that knows the new plan's entities but not its row layout can only ask this.
+///   It is the same predicate `OverrideSet::validate_for_plan` applies to a
+///   property today (the set does not carry the base template's component
+///   inventory), so switching such a caller from all-or-nothing to per-entry
+///   retention changes *how many* entries survive, never *which predicate* decides.
+/// - [`RetentionScope::TargetAndComponent`] — "is the entity still there **and**
+///   does the component still have a row?" Requires a plan with declared layouts
+///   ([`OverridePlan::add_layout`] or [`OverridePlan::verify_plan`]), so it is the
+///   scope for a byte-span layer stack, not for a typed instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionScope {
+    /// Re-check the target entity only; never drop an entry for its component.
+    TargetOnly,
+    /// Re-check the target entity and require a declared row layout per component.
+    TargetAndComponent,
+}
+
 /// Carries an authored [`OverrideSet`] across a layout change, entry by entry.
 ///
 /// A property survives when its target entity still exists in `plan` and its
@@ -2598,14 +2646,44 @@ impl OverrideRetention {
 /// all-or-nothing decision keeps its current semantics, and a caller that has the
 /// target [`OverridePlan`] can switch to per-entry retention without changing
 /// [`OverrideSet`] or [`InstantiationPlan`].
+///
+/// This entry point is [`RetentionScope::TargetAndComponent`]: a missing row
+/// layout drops the entry. A caller whose plan carries no row ABI at all — a
+/// rebuilt instance knows its base plan's entities but not its column layout —
+/// wants [`retain_override_set_with`] with [`RetentionScope::TargetOnly`], which
+/// keeps exactly the entries the address-level `OverrideSet::validate_for_plan`
+/// gate would have kept.
 #[must_use]
 pub fn retain_override_set(set: &OverrideSet, plan: &OverridePlan) -> OverrideRetention {
+    retain_override_set_with(set, plan, RetentionScope::TargetAndComponent)
+}
+
+/// Carries an authored [`OverrideSet`] across a layout change, entry by entry,
+/// re-checking only the part of an entry's address that `scope` names.
+///
+/// [`RetentionScope::TargetOnly`] is the address-level rule: an entry survives
+/// when the local entity it names is addressable in `plan` (a base local, or a
+/// reserved-segment id the instance created itself). It deliberately does not ask
+/// whether the component still has a row layout, because that question is only
+/// answerable from a row ABI the caller may not have; asking it anyway would drop
+/// every property whose component the plan does not declare, which for a plan
+/// derived from [`InstantiationPlan`] is *every* component.
+///
+/// Either scope copies surviving entries verbatim and reports each drop with its
+/// [`DropReason`], so a caller can state "kept N, dropped M" without re-deriving
+/// the decision.
+#[must_use]
+pub fn retain_override_set_with(
+    set: &OverrideSet,
+    plan: &OverridePlan,
+    scope: RetentionScope,
+) -> OverrideRetention {
     let mut retained = OverrideSet::new();
     let mut dropped = Vec::new();
     let mut retained_properties = 0;
     let mut retained_structural = 0;
     for property in set.properties() {
-        match check_target(plan, property.target, Some(property.component)) {
+        match check_target(plan, property.target, Some(property.component), scope) {
             None => {
                 retained.set_property(property.clone());
                 retained_properties += 1;
@@ -2631,7 +2709,7 @@ pub fn retain_override_set(set: &OverrideSet, plan: &OverridePlan) -> OverrideRe
                 (RetainedEntryKind::Structural, *target, Some(*component))
             }
         };
-        match check_target(plan, target, component) {
+        match check_target(plan, target, component, scope) {
             None => {
                 retained.push_structural(op.clone());
                 retained_structural += 1;
@@ -2658,12 +2736,16 @@ fn check_target(
     plan: &OverridePlan,
     target: LocalEntityId,
     component: Option<ComponentTypeId>,
+    scope: RetentionScope,
 ) -> Option<DropReason> {
     // Reserved-segment ids belong to entities the instance added itself, so they
     // are always addressable even though no base plan declares them.
     let reserved = target.0 >= LocalEntityId::RESERVED_BASE;
     if !reserved && !plan.contains_local(target) {
         return Some(DropReason::UnknownTarget);
+    }
+    if scope == RetentionScope::TargetOnly {
+        return None;
     }
     match component {
         Some(component) if plan.layout(component).is_none() => Some(DropReason::UnknownComponent),

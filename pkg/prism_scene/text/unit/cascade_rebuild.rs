@@ -13,7 +13,7 @@
 use crate::cascade_rebuild::{
     apply_cascade_rebuild, cascade_rebuild, plan_cascade_rebuild, CascadeBudget,
     CascadeBudgetReject, CascadeBudgetScope, CascadeCause, CascadeCost, CascadeInstanceDetail,
-    CascadeKey, CascadeTreeDetail, RebuildReason, StalePlanCause, VariantDisposition,
+    CascadeKey, CascadeTreeDetail, RebuildReason, StalePlanCause,
 };
 use crate::identity::{LocalEntityId, PersistentId};
 use crate::instance::SceneInstance;
@@ -22,9 +22,12 @@ use crate::nested_runtime::{
     abandoned_nested_stage_leaks, spawn_nested_typed, NestedProviderError, NestedSceneProvider,
     NestedSpawnLimits, NestedStageLeaks, SceneTreeSpawn,
 };
-use crate::overrides::{ArchetypeSignature, ComponentTypeId, OverrideValue, PropertyOverride};
+use crate::overrides::{
+    ArchetypeSignature, ComponentTypeId, OverrideSet, OverrideValue, PropertyOverride, StructuralOp,
+};
 use crate::path::FieldPath;
 use crate::plan::{ArchetypeGroup, InstantiationPlan};
+use crate::prefab_override::DropReason;
 use crate::residency::ResidencyTier;
 use crate::template::{NestedSlot, SceneTemplate};
 use alloc::collections::BTreeMap;
@@ -453,6 +456,7 @@ fn cascade_orders_by_dependency_depth_then_key() {
             depth: 2,
             trees: 3,
             instances: 6,
+            variant_entries: 0,
             work: 18,
         }
     );
@@ -643,7 +647,10 @@ fn content_change_preserves_variant_overrides_and_identity_binding() {
         return;
     };
     assert_eq!(detail.reason(), RebuildReason::OwnContentChanged);
-    assert_eq!(detail.variant(), VariantDisposition::Preserved);
+    assert!(detail.variant().is_preserved());
+    assert_eq!(detail.variant().candidates(), 1);
+    assert_eq!(detail.variant().retained_properties(), 1);
+    assert_eq!(detail.variant().dropped(), 0);
     // Identity is reported, not preserved: a rebuild is a respawn.
     assert_eq!(detail.previous(), Some(old_root));
     let Some(new_root) = detail.rebuilt() else {
@@ -674,10 +681,13 @@ fn content_change_preserves_variant_overrides_and_identity_binding() {
     assert!(matches!(property.value, OverrideValue::I64(7)));
     assert_eq!(report.preserved_variants(), 6);
     assert_eq!(report.dropped_properties(), 0);
+    assert_eq!(report.retained_properties(), 1);
+    assert_eq!(report.candidates(), 1);
+    assert!(report.accounting_balanced());
 }
 
 #[test]
-fn shape_change_degrades_variant_and_counts_reasons() {
+fn shape_change_drops_the_entries_whose_target_disappeared() {
     let limits = default_limits();
     let spawner = provider();
     let mut world = World::new();
@@ -711,21 +721,25 @@ fn shape_change_degrades_variant_and_counts_reasons() {
         return;
     };
     assert_eq!(detail.reason(), RebuildReason::OwnShapeChanged);
-    assert_eq!(
-        detail.variant(),
-        VariantDisposition::Dropped {
-            properties: 1,
-            structural: 0,
-        }
-    );
+    // The single authored entry lost its target, so the variant is fully dropped —
+    // and the accounting says exactly that: one candidate, one drop, no survivors.
+    assert_eq!(detail.variant().candidates(), 1);
+    assert_eq!(detail.variant().retained(), 0);
     assert_eq!(detail.variant().dropped_properties(), 1);
+    assert_eq!(detail.variant().dropped_by(DropReason::UnknownTarget), 1);
+    assert!(detail.variant().is_fully_dropped());
+    assert!(detail.variant().is_balanced());
     assert_eq!(report.dropped_variants(), 1);
     assert_eq!(report.dropped_properties(), 1);
     assert_eq!(report.dropped_structural(), 0);
     assert_eq!(report.preserved_variants(), 5);
+    assert_eq!(report.candidates(), 1);
+    assert_eq!(report.retained_properties(), 0);
+    assert_eq!(report.dropped_by(DropReason::UnknownTarget), 1);
+    assert!(report.accounting_balanced());
 
-    // The degraded instance is a freshly built variant: the anchor survives, the
-    // override set does not.
+    // Nothing survived, so the instance carries no set at all: the anchor is
+    // re-bound by the rebuild, the dead override is gone.
     let Some(c_tree) = trees.get(2) else {
         return;
     };
@@ -941,6 +955,7 @@ fn exact_cost() -> CascadeCost {
         depth: 2,
         trees: 3,
         instances: 6,
+        variant_entries: 0,
         work: 18,
     }
 }
@@ -1147,4 +1162,616 @@ fn report_exposes_per_tree_and_per_instance_detail() {
     assert_eq!(described, report.instance_count());
     assert_eq!(report.dropped_variants(), 0);
     let _ = trees;
+}
+
+/// The live entity of the instance whose template is `template` inside `tree`.
+///
+/// Mirrors [`decorate`]'s walk so the helpers below can author entries on any
+/// instance of a tree, nested ones included.
+fn instance_entity(world: &World, tree: &SceneTreeSpawn, template: StableGuid) -> Option<Entity> {
+    let mut stack = vec![tree.root.root?];
+    while let Some(entity) = stack.pop() {
+        let matches = world
+            .get::<SceneInstance>(entity)
+            .is_some_and(|instance| instance.template == template);
+        if matches {
+            return Some(entity);
+        }
+        stack.extend(world.relation_sources::<ChildOf>(entity).iter().copied());
+    }
+    None
+}
+
+/// Authors one property entry on the instance of `template`.
+fn author_property(
+    world: &mut World,
+    tree: &SceneTreeSpawn,
+    template: StableGuid,
+    local: u32,
+    component: u64,
+    value: i64,
+) -> bool {
+    let Some(entity) = instance_entity(world, tree, template) else {
+        return false;
+    };
+    let Some(path) = FieldPath::parse("value") else {
+        return false;
+    };
+    let Some(mut instance) = world.get_mut::<SceneInstance>(entity) else {
+        return false;
+    };
+    instance.overrides_mut().set_property(PropertyOverride::new(
+        LocalEntityId::new(local),
+        ComponentTypeId::from_raw(component),
+        path,
+        OverrideValue::I64(value),
+    ));
+    true
+}
+
+/// Authors one structural entry on the instance of `template`.
+fn author_structural(
+    world: &mut World,
+    tree: &SceneTreeSpawn,
+    template: StableGuid,
+    op: StructuralOp,
+) -> bool {
+    let Some(entity) = instance_entity(world, tree, template) else {
+        return false;
+    };
+    let Some(mut instance) = world.get_mut::<SceneInstance>(entity) else {
+        return false;
+    };
+    instance.overrides_mut().push_structural(op);
+    true
+}
+
+/// A copy of the authored payload of the instance of `template`, if it has one.
+fn authored_set(world: &World, tree: &SceneTreeSpawn, template: StableGuid) -> Option<OverrideSet> {
+    find_instance(world, tree, template).and_then(|instance| instance.overrides().cloned())
+}
+
+/// Templates where template 2 nests 3 at slot **2** instead of slot 1: the new
+/// child slot has no previous anchor, so the whole nested layer is new.
+fn provider_with_moved_slot() -> Provider {
+    let mut templates = base_templates();
+    templates.insert(guid(2), descriptor(2, &[(2, 3)]));
+    Provider {
+        templates,
+        ..Provider::default()
+    }
+}
+
+#[test]
+fn unchanged_layout_keeps_every_authored_entry_identical() {
+    let limits = default_limits();
+    let spawner = provider();
+    let mut world = World::new();
+    let Some(trees) = spawn_dependents(&mut world, &spawner) else {
+        return;
+    };
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    // Three property entries and one structural entry, all addressable under the
+    // unchanged shape: two locals, both alive.
+    if decorate(&mut world, c_tree, guid(3)).is_none() {
+        return;
+    }
+    if !author_property(&mut world, c_tree, guid(3), 0, 0xabc, 11) {
+        return;
+    }
+    if !author_property(&mut world, c_tree, guid(3), 1, 0xabc, 12) {
+        return;
+    }
+    if !author_structural(
+        &mut world,
+        c_tree,
+        guid(3),
+        StructuralOp::RemoveComponent {
+            target: LocalEntityId::new(0),
+            component: ComponentTypeId::from_raw(0xabc),
+        },
+    ) {
+        return;
+    }
+    let Some(authored) = authored_set(&world, c_tree, guid(3)) else {
+        return;
+    };
+    assert_eq!(authored.property_count(), 3);
+    assert_eq!(authored.structural_count(), 1);
+
+    // Content only: every entry still maps, so nothing may be dropped.
+    let changed = provider_with_content(1);
+    let Ok(outcome) = cascade_rebuild(
+        &mut world,
+        trees,
+        &[guid(3)],
+        &changed,
+        CascadeBudget::default(),
+        limits,
+    ) else {
+        return;
+    };
+    let (trees, report) = outcome.into_parts();
+    let Some(tree_detail) = report.trees().first() else {
+        return;
+    };
+    let Some(detail) = tree_detail.instances().first() else {
+        return;
+    };
+    assert!(detail.variant().is_preserved());
+    assert_eq!(detail.variant().candidates(), 4);
+    assert_eq!(detail.variant().retained(), 4);
+    assert_eq!(detail.variant().dropped(), 0);
+    assert!(detail.variant().is_balanced());
+    assert_eq!(report.candidates(), 4);
+    assert_eq!(report.retained_properties(), 3);
+    assert_eq!(report.retained_structural(), 1);
+    assert_eq!(report.dropped(), 0);
+    assert!(report.accounting_balanced());
+    // The retention bound is priced from the live tree before staging.
+    assert_eq!(report.cost().variant_entries, 4);
+
+    // The carried payload is entry-for-entry the authored one: same order, same
+    // targets, same value bits.
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    let Some(after) = authored_set(&world, c_tree, guid(3)) else {
+        return;
+    };
+    assert_eq!(after, authored);
+    assert_eq!(after.properties(), authored.properties());
+    assert_eq!(after.structural(), authored.structural());
+}
+
+#[test]
+fn partial_layout_shrink_retains_the_entries_that_still_map() {
+    let limits = default_limits();
+    let spawner = provider();
+    let mut world = World::new();
+    let Some(trees) = spawn_dependents(&mut world, &spawner) else {
+        return;
+    };
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    // local 1 dies with the new shape, local 0 survives.
+    if decorate(&mut world, c_tree, guid(3)).is_none() {
+        return;
+    }
+    if !author_property(&mut world, c_tree, guid(3), 0, 0xabc, 11) {
+        return;
+    }
+    if !author_structural(
+        &mut world,
+        c_tree,
+        guid(3),
+        StructuralOp::RemoveComponent {
+            target: LocalEntityId::new(0),
+            component: ComponentTypeId::from_raw(0xabc),
+        },
+    ) {
+        return;
+    }
+
+    let changed = provider_with_shape(1);
+    let Ok(outcome) = cascade_rebuild(
+        &mut world,
+        trees,
+        &[guid(3)],
+        &changed,
+        CascadeBudget::default(),
+        limits,
+    ) else {
+        return;
+    };
+    let (trees, report) = outcome.into_parts();
+    let Some(tree_detail) = report.trees().first() else {
+        return;
+    };
+    let Some(detail) = tree_detail.instances().first() else {
+        return;
+    };
+    assert_eq!(detail.reason(), RebuildReason::OwnShapeChanged);
+    // Three candidates, two survivors, one dead target: the count is conserved
+    // entry by entry instead of collapsing to "the variant was dropped".
+    assert_eq!(detail.variant().candidates(), 3);
+    assert_eq!(detail.variant().retained_properties(), 1);
+    assert_eq!(detail.variant().retained_structural(), 1);
+    assert_eq!(detail.variant().dropped_properties(), 1);
+    assert_eq!(detail.variant().dropped_by(DropReason::UnknownTarget), 1);
+    assert!(detail.variant().is_partially_retained());
+    assert!(detail.variant().is_balanced());
+    assert_eq!(report.candidates(), 3);
+    assert_eq!(report.retained_properties(), 1);
+    assert_eq!(report.retained_structural(), 1);
+    assert_eq!(report.dropped(), 1);
+    assert_eq!(report.dropped_by(DropReason::UnknownTarget), 1);
+    assert!(report.accounting_balanced());
+    assert_eq!(report.dropped_variants(), 1);
+    assert_eq!(report.preserved_variants(), 5);
+
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    let Some(instance) = find_instance(&world, c_tree, guid(3)) else {
+        return;
+    };
+    let Some(set) = instance.overrides() else {
+        return;
+    };
+    assert_eq!(set.property_count(), 1);
+    assert_eq!(set.structural_count(), 1);
+    let Some(property) = set.properties().first() else {
+        return;
+    };
+    assert_eq!(property.target, LocalEntityId::new(0));
+    assert_eq!(property.component, ComponentTypeId::from_raw(0xabc));
+    assert!(matches!(property.value, OverrideValue::I64(11)));
+}
+
+#[test]
+fn nested_slot_without_a_previous_anchor_keeps_no_variant() {
+    let limits = default_limits();
+    let spawner = provider();
+    let mut world = World::new();
+    let Some(trees) = spawn_dependents(&mut world, &spawner) else {
+        return;
+    };
+    // The nested instance of 3 inside `B` carries an authored entry, but `B` now
+    // nests it at a different slot: the new child is not the same instance, so
+    // the layer has no anchor to map from at all.
+    let Some(b_tree) = trees.get(1) else {
+        return;
+    };
+    if decorate(&mut world, b_tree, guid(3)).is_none() {
+        return;
+    }
+    let changed = provider_with_moved_slot();
+    let Ok(outcome) = cascade_rebuild(
+        &mut world,
+        trees,
+        &[guid(2)],
+        &changed,
+        CascadeBudget::default(),
+        limits,
+    ) else {
+        return;
+    };
+    let (trees, report) = outcome.into_parts();
+    let orphan = report
+        .trees()
+        .iter()
+        .flat_map(CascadeTreeDetail::instances)
+        .find(|detail| detail.template() == guid(3) && detail.previous().is_none());
+    let Some(orphan) = orphan else {
+        return;
+    };
+    // Nothing was even considered: no previous anchor, no candidate entries.
+    assert_eq!(orphan.variant().candidates(), 0);
+    assert!(orphan.variant().is_preserved());
+    assert_eq!(report.candidates(), 0);
+    assert_eq!(report.dropped(), 0);
+    assert!(report.accounting_balanced());
+
+    let Some(b_tree) = trees.get(1) else {
+        return;
+    };
+    let Some(instance) = find_instance(&world, b_tree, guid(3)) else {
+        return;
+    };
+    assert!(instance.overrides().is_none());
+}
+
+#[test]
+fn variant_budget_reduced_by_one_rejects_before_any_write() {
+    let limits = default_limits();
+    let spawner = provider();
+    let mut world = World::new();
+    let Some(trees) = spawn_dependents(&mut world, &spawner) else {
+        return;
+    };
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    if decorate(&mut world, c_tree, guid(3)).is_none() {
+        return;
+    }
+    if !author_property(&mut world, c_tree, guid(3), 0, 0xabc, 11) {
+        return;
+    }
+    if !author_structural(
+        &mut world,
+        c_tree,
+        guid(3),
+        StructuralOp::RemoveComponent {
+            target: LocalEntityId::new(0),
+            component: ComponentTypeId::from_raw(0xabc),
+        },
+    ) {
+        return;
+    }
+    let changed = provider_with_content(1);
+    let before_count = world.entity_count();
+    let before = canonical_trees(&world, &trees);
+
+    // Exactly three live entries: three is allowed, two is not.
+    let Ok(plan) = plan_cascade_rebuild(
+        &world,
+        &trees,
+        &[guid(3)],
+        &changed,
+        CascadeBudget::default().with_max_variant_entries(3),
+        limits,
+    ) else {
+        return;
+    };
+    assert_eq!(plan.cost().variant_entries, 3);
+    let Err(cause) = plan_cascade_rebuild(
+        &world,
+        &trees,
+        &[guid(3)],
+        &changed,
+        CascadeBudget::default().with_max_variant_entries(2),
+        limits,
+    ) else {
+        return;
+    };
+    let CascadeCause::Budget(reject) = cause else {
+        return;
+    };
+    assert_eq!(reject.scope(), CascadeBudgetScope::VariantEntries);
+    assert_eq!(reject.limit(), 2);
+    assert_eq!(reject.used(), 3);
+    assert!(CascadeCause::Budget(reject).is_before_write());
+    // Rejected before any write: the world is bit-for-bit where it was.
+    assert_eq!(world.entity_count(), before_count);
+    assert_eq!(canonical_trees(&world, &trees), before);
+}
+
+#[test]
+fn two_runs_with_partial_retention_are_bit_identical() {
+    let limits = default_limits();
+    let spawner = provider();
+    let mut world = World::new();
+    let Some(trees) = spawn_dependents(&mut world, &spawner) else {
+        return;
+    };
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    if decorate(&mut world, c_tree, guid(3)).is_none() {
+        return;
+    }
+    if !author_property(&mut world, c_tree, guid(3), 0, 0xabc, 11) {
+        return;
+    }
+    let changed = provider_with_shape(1);
+
+    let Ok(first) = cascade_rebuild(
+        &mut world,
+        trees,
+        &[guid(3)],
+        &changed,
+        CascadeBudget::default(),
+        limits,
+    ) else {
+        return;
+    };
+    let (trees, first_report) = first.into_parts();
+    let once = canonical_trees(&world, &trees);
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    let Some(once_set) = authored_set(&world, c_tree, guid(3)) else {
+        return;
+    };
+
+    let Ok(second) = cascade_rebuild(
+        &mut world,
+        trees,
+        &[guid(3)],
+        &changed,
+        CascadeBudget::default(),
+        limits,
+    ) else {
+        return;
+    };
+    let (trees, second_report) = second.into_parts();
+    assert_eq!(canonical_trees(&world, &trees), once);
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    let Some(twice_set) = authored_set(&world, c_tree, guid(3)) else {
+        return;
+    };
+    assert_eq!(twice_set, once_set);
+
+    // The first pass dropped the dead entry; the second pass has nothing left to
+    // drop, and both passes account for every candidate.
+    assert_eq!(first_report.candidates(), 2);
+    assert_eq!(first_report.dropped(), 1);
+    assert!(first_report.accounting_balanced());
+    assert_eq!(second_report.candidates(), 1);
+    assert_eq!(second_report.dropped(), 0);
+    assert!(second_report.accounting_balanced());
+}
+
+#[test]
+fn staging_failure_after_retention_leaves_the_world_untouched() {
+    let limits = default_limits();
+    let spawner = provider();
+    let mut world = World::new();
+    let Some(trees) = spawn_dependents(&mut world, &spawner) else {
+        return;
+    };
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    if decorate(&mut world, c_tree, guid(3)).is_none() {
+        return;
+    }
+    if !author_property(&mut world, c_tree, guid(3), 0, 0xabc, 11) {
+        return;
+    }
+    let before_count = world.entity_count();
+    let before = canonical_trees(&world, &trees);
+    let leaks_before = abandoned_nested_stage_leaks();
+
+    // Retention is computed per instance during staging; a provider failure on
+    // the fourth call means the earlier candidates (and their retained payloads)
+    // must be discarded wholesale.
+    let changed = provider_with_content(1);
+    changed.typed_plan_calls.set(0);
+    changed.fail_typed_plan_after.set(Some(3));
+    let Err(failure) = cascade_rebuild(
+        &mut world,
+        trees,
+        &[guid(3)],
+        &changed,
+        CascadeBudget::default(),
+        limits,
+    ) else {
+        return;
+    };
+    assert!(!failure.cause().is_before_write());
+    let trees = failure.trees();
+
+    assert_eq!(world.entity_count(), before_count);
+    assert_eq!(canonical_trees(&world, trees), before);
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    let Some(set) = authored_set(&world, c_tree, guid(3)) else {
+        return;
+    };
+    assert_eq!(set.property_count(), 2);
+    assert_stage_counter_flat(leaks_before, abandoned_nested_stage_leaks());
+}
+
+#[test]
+fn structural_entries_whose_target_survives_are_retained() {
+    let limits = default_limits();
+    let spawner = provider();
+    let mut world = World::new();
+    let Some(trees) = spawn_dependents(&mut world, &spawner) else {
+        return;
+    };
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    let ops = [
+        StructuralOp::AddComponent {
+            target: LocalEntityId::new(0),
+            component: ComponentTypeId::from_raw(0xabc),
+            data: vec![1, 2, 3, 4],
+        },
+        StructuralOp::RemoveComponent {
+            target: LocalEntityId::new(1),
+            component: ComponentTypeId::from_raw(0xabc),
+        },
+        StructuralOp::AddEntity {
+            local: LocalEntityId::new(LocalEntityId::RESERVED_BASE),
+            parent: LocalEntityId::new(0),
+            archetype: ArchetypeSignature::default(),
+            data: vec![0; 8],
+        },
+    ];
+    for op in ops {
+        if !author_structural(&mut world, c_tree, guid(3), op) {
+            return;
+        }
+    }
+    let Some(authored) = authored_set(&world, c_tree, guid(3)) else {
+        return;
+    };
+    assert_eq!(authored.structural_count(), 3);
+
+    let changed = provider_with_content(1);
+    let Ok(outcome) = cascade_rebuild(
+        &mut world,
+        trees,
+        &[guid(3)],
+        &changed,
+        CascadeBudget::default(),
+        limits,
+    ) else {
+        return;
+    };
+    let (trees, report) = outcome.into_parts();
+    assert_eq!(report.candidates(), 3);
+    assert_eq!(report.retained_properties(), 0);
+    assert_eq!(report.retained_structural(), 3);
+    assert_eq!(report.dropped(), 0);
+    assert!(report.accounting_balanced());
+
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    let Some(after) = authored_set(&world, c_tree, guid(3)) else {
+        return;
+    };
+    assert_eq!(after.structural(), authored.structural());
+}
+
+#[test]
+fn report_accounting_is_balanced_across_trees() {
+    let limits = default_limits();
+    let spawner = provider();
+    let mut world = World::new();
+    let Some(trees) = spawn_dependents(&mut world, &spawner) else {
+        return;
+    };
+    // `A` owns a nested 3 whose only entry dies with the new shape; `C` owns a
+    // root 3 that keeps one of its two entries.
+    let Some(a_tree) = trees.first() else {
+        return;
+    };
+    let Some(c_tree) = trees.get(2) else {
+        return;
+    };
+    if decorate(&mut world, a_tree, guid(3)).is_none() {
+        return;
+    }
+    if decorate(&mut world, c_tree, guid(3)).is_none() {
+        return;
+    }
+    if !author_property(&mut world, c_tree, guid(3), 0, 0xabc, 11) {
+        return;
+    }
+
+    let changed = provider_with_shape(1);
+    let Ok(outcome) = cascade_rebuild(
+        &mut world,
+        trees,
+        &[guid(3)],
+        &changed,
+        CascadeBudget::default(),
+        limits,
+    ) else {
+        return;
+    };
+    let (_trees, report) = outcome.into_parts();
+    // Per-tree detail sums to the report-wide numbers, and the report-wide
+    // numbers conserve the candidate count.
+    let per_tree_retained = report
+        .trees()
+        .iter()
+        .flat_map(CascadeTreeDetail::instances)
+        .map(|detail| detail.variant().retained())
+        .sum::<usize>();
+    assert_eq!(
+        per_tree_retained,
+        report.retained_properties() + report.retained_structural()
+    );
+    assert_eq!(report.candidates(), 3);
+    assert_eq!(report.retained_properties(), 1);
+    assert_eq!(report.retained_structural(), 0);
+    assert_eq!(report.dropped_properties(), 2);
+    assert_eq!(report.dropped_by(DropReason::UnknownTarget), 2);
+    assert!(report.accounting_balanced());
+    assert_eq!(report.dropped_variants(), 2);
+    assert_eq!(report.preserved_variants(), 4);
 }

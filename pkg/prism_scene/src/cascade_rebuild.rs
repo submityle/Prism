@@ -39,14 +39,25 @@
 //!
 //! A rebuild preserves the instance state that is still *meaningful* for the new
 //! descriptor: the persistent id and the residency tier always carry, and the
-//! editor's [`OverrideSet`] carries when it validates against the new plan
-//! ([`OverrideSet::validate_for_plan`]). When it does not — the local it targets
-//! no longer exists — the instance is explicitly degraded to a freshly built
-//! variant: the whole set is dropped and the loss is counted
-//! ([`VariantDisposition::Dropped`]). The set is dropped whole rather than
-//! filtered because an override set is authored against one plan; silently
-//! keeping a subset would change the authoring semantics, and the caller (e.g.
-//! [`edit_history`](crate::edit_history)) still holds the originals.
+//! editor's [`OverrideSet`] is carried **entry by entry**
+//! ([`retain_override_set_with`]): an entry survives when the local entity it
+//! names is still addressable in the new plan, and only the entries whose target
+//! is gone are dropped. Retention is address-level on purpose — it is the same
+//! predicate `OverrideSet::validate_for_plan` applies to a property today, since
+//! an override set does not carry the base template's component inventory — so
+//! this changes *how many* entries survive, not *which* predicate decides.
+//!
+//! Nothing is dropped silently: [`VariantDisposition`] reports the candidate
+//! count, the retained property and structural counts, the dropped counts and the
+//! [`DropReason`] histogram, and the identity
+//! `retained + dropped.properties + dropped.structural == candidates` holds by
+//! construction ([`VariantDisposition::is_balanced`]).
+//!
+//! A fully retained set is carried over entry for entry in authored order with its
+//! values untouched, so an instance whose layout did not change keeps the
+//! *identical* override payload rather than a rebuilt one; a set whose entries all
+//! died leaves
+//! `overrides == None`, which is the same freshly built variant as before.
 //!
 //! Identity is not preserved across a rebuild — a rebuild is a respawn — but it
 //! is *reported*: every [`CascadeInstanceDetail`] carries the retired
@@ -66,22 +77,37 @@ use crate::nested_runtime::{
     clone_tree_handle, NestedInstantiateError, NestedSceneProvider, NestedSpawnLimits,
     NestedTreeStage, SceneTreeChild, SceneTreeSpawn,
 };
+use crate::overrides::OverrideSet;
+use crate::plan::InstantiationPlan;
+use crate::prefab_override::{
+    retain_override_set_with, DropReason, OverridePlan, OverrideRetention, RetainedEntryKind,
+    RetentionScope,
+};
 use crate::residency::ResidencyTier;
 use prism_asset::StableGuid;
 use prism_ecs::entity::Entity;
 use prism_ecs::hierarchy::ChildOf;
 use prism_ecs::world::World;
 
+/// Default bound for [`CascadeBudgetScope::VariantEntries`].
+///
+/// One entry is a property override or a structural op the user authored on an
+/// instance, so this is the same order of magnitude as
+/// [`OverrideBudgets::max_entries`](crate::prefab_override::OverrideBudgets).
+const DEFAULT_MAX_VARIANT_ENTRIES: usize = 1 << 16;
+
 /// Cascade-wide fail-closed bounds, checked before the first stage.
 ///
-/// The four scopes are independent, and each one answers a different question:
+/// The five scopes are independent, and each one answers a different question:
 /// is the invalidation closure too deep to reason about ([`depth`]), does it
 /// touch too many trees ([`trees`]), does it respawn too many instances
-/// ([`instances`]), does it cost too much materialization work ([`work`])?
+/// ([`instances`]), how many authored override entries would it carry across
+/// ([`variants`]), does it cost too much materialization work ([`work`])?
 ///
 /// [`depth`]: CascadeBudgetScope::Depth
 /// [`trees`]: CascadeBudgetScope::Trees
 /// [`instances`]: CascadeBudgetScope::Instances
+/// [`variants`]: CascadeBudgetScope::VariantEntries
 /// [`work`]: CascadeBudgetScope::Work
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CascadeBudget {
@@ -92,12 +118,18 @@ pub struct CascadeBudget {
     pub max_trees: usize,
     /// Largest number of rebuilt instances, summed over the closure.
     pub max_instances: usize,
+    /// Largest number of authored override entries carried across the rebuild,
+    /// see [`CascadeCost::variant_entries`].
+    pub max_variant_entries: usize,
     /// Largest work amount, see [`CascadeCost::work`].
     pub max_work: usize,
 }
 
 impl CascadeBudget {
-    /// Builds a budget from the four limits.
+    /// Builds a budget from the four size limits.
+    ///
+    /// The variant-entry bound starts at its default (`65536`); lower or raise it
+    /// with [`CascadeBudget::with_max_variant_entries`].
     #[must_use]
     pub const fn new(
         max_depth: usize,
@@ -109,8 +141,16 @@ impl CascadeBudget {
             max_depth,
             max_trees,
             max_instances,
+            max_variant_entries: DEFAULT_MAX_VARIANT_ENTRIES,
             max_work,
         }
+    }
+
+    /// Sets the authored-override-entry bound.
+    #[must_use]
+    pub const fn with_max_variant_entries(mut self, limit: usize) -> Self {
+        self.max_variant_entries = limit;
+        self
     }
 }
 
@@ -120,12 +160,13 @@ impl Default for CascadeBudget {
             max_depth: 64,
             max_trees: 256,
             max_instances: 4096,
+            max_variant_entries: DEFAULT_MAX_VARIANT_ENTRIES,
             max_work: 65536,
         }
     }
 }
 
-/// One of the four cascade bounds.
+/// One of the five cascade bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CascadeBudgetScope {
     /// Dependency depth of the invalidation closure.
@@ -134,6 +175,8 @@ pub enum CascadeBudgetScope {
     Trees,
     /// Number of rebuilt instances.
     Instances,
+    /// Number of authored override entries carried across the rebuild.
+    VariantEntries,
     /// Materialization work.
     Work,
 }
@@ -146,6 +189,7 @@ impl CascadeBudgetScope {
             Self::Depth => budget.max_depth,
             Self::Trees => budget.max_trees,
             Self::Instances => budget.max_instances,
+            Self::VariantEntries => budget.max_variant_entries,
             Self::Work => budget.max_work,
         }
     }
@@ -157,6 +201,7 @@ impl CascadeBudgetScope {
             Self::Depth => cost.depth,
             Self::Trees => cost.trees,
             Self::Instances => cost.instances,
+            Self::VariantEntries => cost.variant_entries,
             Self::Work => cost.work,
         }
     }
@@ -171,6 +216,14 @@ pub struct CascadeCost {
     pub trees: usize,
     /// Instances respawned across all affected trees.
     pub instances: usize,
+    /// Authored override entries carried across the rebuild, summed over the live
+    /// instances the closure respawns.
+    ///
+    /// Counted from the world before the first stage (a live tree contributes its
+    /// whole subtree, root instance included), so the bound is priced against the
+    /// state the batch copies from. It is an upper bound on what is retained: an
+    /// entry whose target no longer exists is dropped, not carried.
+    pub variant_entries: usize,
     /// One work unit per rebuilt instance plus one per materialized local
     /// entity: `sum over instances of (1 + entity_count(template))` — the same
     /// accounting [`ReloadBudget::max_work`](crate::template_hot_reload::ReloadBudget::max_work)
@@ -466,43 +519,146 @@ pub enum RebuildReason {
 }
 
 /// What happened to one instance's editor variant across the rebuild.
+///
+/// Every candidate entry of the retired instance's [`OverrideSet`] is accounted
+/// for exactly once:
+///
+/// ```text
+/// retained + dropped.properties + dropped.structural == candidates
+/// ```
+///
+/// and [`VariantDisposition::is_balanced`] checks that identity. `candidates == 0`
+/// means the slot had no previous instance of the same template, so there was
+/// nothing to carry; such a disposition is still `is_preserved()`, because nothing
+/// was lost either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VariantDisposition {
-    /// The override set, the persistent id and the tier all carried.
-    Preserved,
-    /// The override set no longer validated against the new descriptor and was
-    /// dropped whole. The persistent id and tier still carried.
-    Dropped {
-        /// Property overrides lost.
-        properties: usize,
-        /// Structural operations lost.
-        structural: usize,
-    },
+pub struct VariantDisposition {
+    candidates: usize,
+    retained_properties: usize,
+    retained_structural: usize,
+    dropped_properties: usize,
+    dropped_structural: usize,
+    drops: [usize; DropReason::COUNT],
 }
 
 impl VariantDisposition {
-    /// True when the editor variant survived intact.
+    /// A disposition with nothing carried and nothing lost: no previous variant.
     #[must_use]
-    pub const fn is_preserved(self) -> bool {
-        matches!(self, Self::Preserved)
+    pub const fn vacant() -> Self {
+        Self {
+            candidates: 0,
+            retained_properties: 0,
+            retained_structural: 0,
+            dropped_properties: 0,
+            dropped_structural: 0,
+            drops: [0; DropReason::COUNT],
+        }
+    }
+
+    /// Accounts for one instance's retention outcome against its authored set.
+    ///
+    /// The dropped counts are tallied from the retention outcome's own drop list
+    /// (by entry kind), not derived by subtracting the retained counts, so
+    /// [`VariantDisposition::is_balanced`] compares two independent tallies and a
+    /// bookkeeping bug cannot cancel itself out.
+    fn from_retention(set: &OverrideSet, retention: &OverrideRetention) -> Self {
+        let mut drops = [0usize; DropReason::COUNT];
+        let mut dropped_properties = 0usize;
+        let mut dropped_structural = 0usize;
+        for dropped in retention.dropped() {
+            let slot = &mut drops[dropped.reason().index()];
+            *slot = slot.saturating_add(1);
+            match dropped.kind() {
+                RetainedEntryKind::Property => {
+                    dropped_properties = dropped_properties.saturating_add(1);
+                }
+                RetainedEntryKind::Structural | RetainedEntryKind::Entity => {
+                    dropped_structural = dropped_structural.saturating_add(1);
+                }
+            }
+        }
+        Self {
+            candidates: set.property_count().saturating_add(set.structural_count()),
+            retained_properties: retention.retained_properties(),
+            retained_structural: retention.retained_structural(),
+            dropped_properties,
+            dropped_structural,
+            drops,
+        }
+    }
+
+    /// Authored entries the retired instance had.
+    #[must_use]
+    pub const fn candidates(self) -> usize {
+        self.candidates
+    }
+
+    /// Entries carried onto the rebuilt instance.
+    #[must_use]
+    pub const fn retained(self) -> usize {
+        self.retained_properties
+            .saturating_add(self.retained_structural)
+    }
+
+    /// Property overrides carried onto the rebuilt instance.
+    #[must_use]
+    pub const fn retained_properties(self) -> usize {
+        self.retained_properties
+    }
+
+    /// Structural operations carried onto the rebuilt instance.
+    #[must_use]
+    pub const fn retained_structural(self) -> usize {
+        self.retained_structural
+    }
+
+    /// Entries that could not be carried.
+    #[must_use]
+    pub const fn dropped(self) -> usize {
+        self.dropped_properties
+            .saturating_add(self.dropped_structural)
     }
 
     /// Property overrides lost by this rebuild.
     #[must_use]
     pub const fn dropped_properties(self) -> usize {
-        match self {
-            Self::Preserved => 0,
-            Self::Dropped { properties, .. } => properties,
-        }
+        self.dropped_properties
     }
 
     /// Structural operations lost by this rebuild.
     #[must_use]
     pub const fn dropped_structural(self) -> usize {
-        match self {
-            Self::Preserved => 0,
-            Self::Dropped { structural, .. } => structural,
-        }
+        self.dropped_structural
+    }
+
+    /// Entries dropped for one reason.
+    #[must_use]
+    pub const fn dropped_by(self, reason: DropReason) -> usize {
+        self.drops[reason.index()]
+    }
+
+    /// True when the editor variant survived intact: nothing was lost.
+    #[must_use]
+    pub const fn is_preserved(self) -> bool {
+        self.dropped_properties == 0 && self.dropped_structural == 0
+    }
+
+    /// True when some entries were carried and some were dropped.
+    #[must_use]
+    pub const fn is_partially_retained(self) -> bool {
+        self.retained() > 0 && self.dropped() > 0
+    }
+
+    /// True when the instance had entries and lost every one of them.
+    #[must_use]
+    pub const fn is_fully_dropped(self) -> bool {
+        self.candidates > 0 && self.retained() == 0
+    }
+
+    /// True when the accounting identity holds.
+    #[must_use]
+    pub const fn is_balanced(self) -> bool {
+        self.retained().saturating_add(self.dropped()) == self.candidates
     }
 }
 
@@ -600,8 +756,9 @@ impl CascadeTreeDetail {
 /// What one cascade batch did.
 ///
 /// Trees are listed in commit order, and the per-instance counting makes the
-/// "degraded rebuild" outcome of [`VariantDisposition::Dropped`] auditable
-/// instead of silent.
+/// retention outcome of [`VariantDisposition`] auditable instead of silent: for
+/// the whole batch, `retained + dropped == candidates`
+/// ([`CascadeReport::accounting_balanced`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CascadeReport {
     trees: Vec<CascadeTreeDetail>,
@@ -640,7 +797,11 @@ impl CascadeReport {
             .count()
     }
 
-    /// Instances whose editor variant survived.
+    /// Instances that lost no authored override entry.
+    ///
+    /// Includes freshly built instances that had no previous variant to carry, so
+    /// this plus [`CascadeReport::dropped_variants`] equals
+    /// [`CascadeReport::instance_count`].
     #[must_use]
     pub fn preserved_variants(&self) -> usize {
         self.trees
@@ -650,7 +811,8 @@ impl CascadeReport {
             .count()
     }
 
-    /// Instances degraded to a freshly built variant.
+    /// Instances that lost at least one authored override entry, fully or
+    /// partially.
     #[must_use]
     pub fn dropped_variants(&self) -> usize {
         self.trees
@@ -658,6 +820,78 @@ impl CascadeReport {
             .flat_map(|tree| tree.instances.iter())
             .filter(|detail| !detail.variant.is_preserved())
             .count()
+    }
+
+    /// Authored override entries the batch considered, across all instances.
+    #[must_use]
+    pub fn candidates(&self) -> usize {
+        self.trees
+            .iter()
+            .flat_map(|tree| tree.instances.iter())
+            .map(|detail| detail.variant.candidates())
+            .sum::<usize>()
+    }
+
+    /// Property overrides carried onto rebuilt instances.
+    #[must_use]
+    pub fn retained_properties(&self) -> usize {
+        self.trees
+            .iter()
+            .flat_map(|tree| tree.instances.iter())
+            .map(|detail| detail.variant.retained_properties())
+            .sum::<usize>()
+    }
+
+    /// Structural operations carried onto rebuilt instances.
+    #[must_use]
+    pub fn retained_structural(&self) -> usize {
+        self.trees
+            .iter()
+            .flat_map(|tree| tree.instances.iter())
+            .map(|detail| detail.variant.retained_structural())
+            .sum::<usize>()
+    }
+
+    /// Entries dropped for one reason, across the whole batch.
+    #[must_use]
+    pub fn dropped_by(&self, reason: DropReason) -> usize {
+        self.trees
+            .iter()
+            .flat_map(|tree| tree.instances.iter())
+            .map(|detail| detail.variant.dropped_by(reason))
+            .sum::<usize>()
+    }
+
+    /// Authored override entries carried onto rebuilt instances, across all
+    /// instances.
+    ///
+    /// This is `retained_properties() + retained_structural()`; the pair plus
+    /// [`Self::dropped`] always sums to [`Self::candidates`].
+    #[must_use]
+    pub fn retained(&self) -> usize {
+        self.retained_properties() + self.retained_structural()
+    }
+
+    /// Authored override entries lost across the whole batch.
+    ///
+    /// This is `dropped_properties() + dropped_structural()`, i.e. the number of
+    /// candidates that did not survive; [`Self::dropped_variants`] counts the
+    /// *instances* that lost at least one entry, which is a different unit.
+    #[must_use]
+    pub fn dropped(&self) -> usize {
+        self.dropped_properties() + self.dropped_structural()
+    }
+
+    /// True when every instance's accounting identity holds.
+    ///
+    /// A report is built only by this module, so this should always hold; it is
+    /// exposed so a caller (and the tests) can assert it rather than trust it.
+    #[must_use]
+    pub fn accounting_balanced(&self) -> bool {
+        self.trees
+            .iter()
+            .flat_map(|tree| tree.instances.iter())
+            .all(|detail| detail.variant.is_balanced())
     }
 
     /// Property overrides lost across the whole batch.
@@ -717,9 +951,9 @@ impl CascadeOutcome {
 /// Plans the cascade for a set of changed template identities.
 ///
 /// Read-only: the whole closure is resolved and priced against `budget` before
-/// anything is staged. The four bounds are checked in a fixed order — depth,
-/// trees, instances, work — so a batch that violates several of them always
-/// reports the same one.
+/// anything is staged. The five bounds are checked in a fixed order — depth,
+/// trees, instances, variant entries, work — so a batch that violates several of
+/// them always reports the same one.
 ///
 /// A live tree without a [`SceneInstance`] anchor cannot be shown to reference
 /// anything and is skipped; a live tree whose closure fails to resolve is a
@@ -755,6 +989,9 @@ pub fn plan_cascade_rebuild<P: NestedSceneProvider>(
         };
         cost.trees = cost.trees.saturating_add(1);
         cost.instances = cost.instances.saturating_add(resolved.instance_cost());
+        cost.variant_entries = cost
+            .variant_entries
+            .saturating_add(live_variant_entries(world, tree));
         cost.work = cost.work.saturating_add(closure_work(&resolved));
         cost.depth = cost.depth.max(dependency_depth);
         targets.push(CascadeTarget {
@@ -942,6 +1179,7 @@ fn check_budget(cost: CascadeCost, budget: CascadeBudget) -> Result<(), CascadeC
         CascadeBudgetScope::Depth,
         CascadeBudgetScope::Trees,
         CascadeBudgetScope::Instances,
+        CascadeBudgetScope::VariantEntries,
         CascadeBudgetScope::Work,
     ] {
         let limit = scope.limit(budget);
@@ -985,6 +1223,27 @@ fn live_instance<'w>(world: &'w World, tree: &SceneTreeSpawn) -> Option<&'w Scen
     tree.root
         .root
         .and_then(|root| world.get::<SceneInstance>(root))
+}
+
+/// Authored override entries carried by one live tree, its whole subtree included.
+///
+/// Read-only and world-derived: every instance the batch respawns may retain its
+/// own set, so the bound has to cover the nested children too. Counting from the
+/// live tree (rather than from the descriptor) keeps this priced against the state
+/// the batch actually copies from, and keeps it computable before any staging.
+fn live_variant_entries(world: &World, tree: &SceneTreeSpawn) -> usize {
+    let own = tree
+        .root
+        .root
+        .and_then(|root| world.get::<SceneInstance>(root))
+        .and_then(|instance| instance.overrides.as_deref())
+        .map_or(0, |set| {
+            set.property_count().saturating_add(set.structural_count())
+        });
+    tree.children
+        .iter()
+        .map(|child| live_variant_entries(world, &child.tree))
+        .fold(own, usize::saturating_add)
 }
 
 /// A staging failure that never reached the staging loop is a rejection; one
@@ -1048,7 +1307,7 @@ impl<P: NestedSceneProvider> CascadeStage<'_, P> {
             .and_then(|old| old.root.root)
             .and_then(|old_root| self.world.get::<SceneInstance>(old_root).cloned())
             .filter(|old| old.template == template.guid);
-        let mut variant = VariantDisposition::Preserved;
+        let mut variant = VariantDisposition::vacant();
         if let Some(old_instance) = previous_instance.as_ref() {
             if let Err(error) =
                 provider.replay_instance_overrides(self.world, template.guid, old_instance, &spawn)
@@ -1056,19 +1315,10 @@ impl<P: NestedSceneProvider> CascadeStage<'_, P> {
                 despawn_instance(self.world, &spawn);
                 return Err(NestedInstantiateError::Provider(error));
             }
-            if let Some(set) = old_instance
-                .overrides
-                .as_deref()
-                .filter(|set| set.validate_for_plan(&template.plan).is_err())
-            {
-                // The local layout no longer supports the authored override
-                // set: degrade explicitly instead of keeping a set that
-                // silently means something else.
-                variant = VariantDisposition::Dropped {
-                    properties: set.property_count(),
-                    structural: set.structural_count(),
-                };
-            }
+            // Carry the authored overrides entry by entry: what still addresses a
+            // live local survives, what does not is dropped and counted.
+            let (carried, disposition) = carried_variant(&template.plan, old_instance);
+            variant = disposition;
             let Some(root) = spawn.root else {
                 despawn_instance(self.world, &spawn);
                 return Err(NestedInstantiateError::MissingAttachmentEntity);
@@ -1077,11 +1327,7 @@ impl<P: NestedSceneProvider> CascadeStage<'_, P> {
                 despawn_instance(self.world, &spawn);
                 return Err(NestedInstantiateError::MissingAttachmentEntity);
             };
-            new_instance.overrides = if variant.is_preserved() {
-                old_instance.overrides.clone()
-            } else {
-                None
-            };
+            new_instance.overrides = carried;
             new_instance.persistent = old_instance.persistent;
             new_instance.tier = old_instance.tier;
         }
@@ -1177,6 +1423,37 @@ impl<P: NestedSceneProvider> CascadeStage<'_, P> {
             children,
         })
     }
+}
+
+/// Carries one instance's authored overrides onto its rebuilt replacement.
+///
+/// Returns the set to install and the accounting for it. A fully retained set is
+/// carried over verbatim (same entries, same order, same value bits), so an
+/// unchanged layout keeps the authored payload instead of a rebuilt one; a set
+/// whose entries all died yields `None`, which is exactly the degraded variant the
+/// all-or-nothing gate used to produce.
+///
+/// The retention scope is [`RetentionScope::TargetOnly`]: a rebuilt instance knows
+/// the new plan's local entities but not its row layout, and the predicate it
+/// replaces (`OverrideSet::validate_for_plan`) is address-level for properties too.
+fn carried_variant(
+    plan: &InstantiationPlan,
+    old: &SceneInstance,
+) -> (Option<Box<OverrideSet>>, VariantDisposition) {
+    let Some(set) = old.overrides.as_deref() else {
+        return (None, VariantDisposition::vacant());
+    };
+    let target = OverridePlan::from_plan(plan);
+    let retention = retain_override_set_with(set, &target, RetentionScope::TargetOnly);
+    let disposition = VariantDisposition::from_retention(set, &retention);
+    let carried = if retention.is_fully_preserved() {
+        old.overrides.clone()
+    } else if retention.is_empty() {
+        None
+    } else {
+        Some(Box::new(retention.set().clone()))
+    };
+    (carried, disposition)
 }
 
 /// Destroys every staged child and the staged root of a failed node.
