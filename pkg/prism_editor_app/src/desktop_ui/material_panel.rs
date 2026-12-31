@@ -2837,6 +2837,18 @@ fn unique_layer_id(stack: &LayerStack, base: &str) -> String {
 ///
 /// The document tag uses an underscore; the panel row uses the hyphenated
 /// spelling the author sees in the design language.
+/// Stable name of the medium capability tier, as written into the publish
+/// manifest.
+///
+/// It lives here rather than on `MediumModel` so the manifest string stays a
+/// manifest concern: changing the wire name must not change the material crate.
+fn medium_model_name(model: prism_render_material::optical::MediumModel) -> &'static str {
+    match model {
+        prism_render_material::optical::MediumModel::AbsorptionOnly => "absorption_only",
+        prism_render_material::optical::MediumModel::SingleScatter => "single_scatter",
+    }
+}
+
 fn film_spectrum_label(spectrum: FilmSpectrum) -> &'static str {
     match spectrum {
         FilmSpectrum::ThreeChannel => "three-channel",
@@ -3273,6 +3285,14 @@ fn publish_manifest(
     ));
     manifest.push_str("  \"publish_verdict\": \"published\",\n");
     manifest.push_str(&format!(
+        "  \"film_spectrum\": {},\n",
+        json_string(preview.film_spectrum.as_str())
+    ));
+    manifest.push_str(&format!(
+        "  \"medium_model\": {},\n",
+        json_string(medium_model_name(preview.medium_model))
+    ));
+    manifest.push_str(&format!(
         "  \"decision\": {},\n",
         json_string(decision_name(preview.report.decision))
     ));
@@ -3303,10 +3323,6 @@ fn publish_manifest(
     manifest
 }
 
-/// Writes both publish files through temporary names and renames them in.
-///
-/// A missing or unwritable directory fails while writing the temporaries, so
-/// no partial target file is created; temporary names are removed on failure.
 /// Publishes the `(xml, manifest)` pair as close to atomically as a plain
 /// directory allows.
 ///

@@ -1437,6 +1437,10 @@ fn material_panel_publish_writes_xml_and_manifest_from_the_gate() {
     assert_eq!(manifest.get("validation_status").text(), "passed");
     assert_eq!(manifest.get("publish_verdict").text(), "published");
     assert_eq!(manifest.get("decision").text(), "admitted");
+    // The capability tier travels with the artifact, so a pipeline can detect
+    // mode drift without re-reading the XML.
+    assert_eq!(manifest.get("film_spectrum").text(), "three_channel");
+    assert_eq!(manifest.get("medium_model").text(), "absorption_only");
     assert_eq!(
         manifest.get("program_hash").text(),
         expected_hash.to_string()
@@ -3161,4 +3165,19 @@ fn material_panel_publish_keeps_the_previous_pair_when_a_write_fails() {
         ["smooth.publish.json", "smooth.xml"],
         "no temporary file may survive a failed publish"
     );
+}
+
+#[test]
+fn material_panel_publish_manifest_records_the_spectral_mode() {
+    let dir = Directory::new("spectral-manifest");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.event("material:spectral:spectral", &UiEvent::Activate).unwrap();
+    panel.validate().unwrap();
+    let outcome = panel.publish();
+    let _ = published(&panel, outcome);
+    let manifest = read_file(&dir.path().join("smooth.publish.json"));
+    let manifest = Json::parse(&manifest);
+    assert_eq!(manifest.get("film_spectrum").text(), "spectral");
+    assert_eq!(manifest.get("medium_model").text(), "absorption_only");
 }

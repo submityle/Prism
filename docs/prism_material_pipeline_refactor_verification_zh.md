@@ -4694,3 +4694,14 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 | 失败注入 | 用同名目录占住 `<stem>.publish.json`，使第二次 `rename` 失败 |
 | 断言 | 结果 `Failed`、`<stem>.xml` 恢复上一版、目录无 `.tmp` 残留、状态前缀 `publish failed: ` |
 | 成功路径 | 既有 9 个发布用例全部通过，字节与目录内容不变 |
+
+## 8.90 2026-12-31 L30（一）发布清单携带能力档
+
+| 项 | 结果 |
+| --- | --- |
+| `-p prism_editor_app --lib` | **152 passed / 0 failed**（基线 151 + 1） |
+| 发布相关过滤 | 11 passed / 0 failed |
+| 新增字段 | `film_spectrum`（`three_channel`/`spectral`）、`medium_model`（`absorption_only`/`single_scatter`） |
+| 默认取值断言 | `material_panel_publish_writes_xml_and_manifest_from_the_gate` 增 `three_channel` + `absorption_only` |
+| 模式切换断言 | `material_panel_publish_manifest_records_the_spectral_mode` 切到光谱后清单为 `spectral` |
+| 清理 | 删除 `write_publish_files` 上被 L29 取代的旧文档注释 |

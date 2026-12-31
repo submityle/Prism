@@ -5149,6 +5149,32 @@ L16 的发布动作只做了“每个文件各自 `tmp` + `rename`”，于是�
 - 真正的目录级原子需要“每次发布一个版本目录 + 顶层指针”，会改变对外布局与清单字段，未在本轮做。
 - 回滚本身也是多次文件操作，进程在回滚途中被杀仍可能留下半对；需要请求侧校验（清单里的 `xml_bytes` 与文件长度、`program_hash`）才能闭合，本轮未加。
 
+#### 17.7.73 L30（一）：发布清单携带能力档（2026-12-31）
+
+发布清单此前只记录 `decision`、`program_hash`、五项分层成本与文件名，**没有记录程序是用哪种能力档编译的**：同一个 `program_hash` 链路里，薄膜走三通道还是光谱采样、介质是纯吸收还是单次散射，属于编译期模式而不是几何，拿不到这些字段的资产管线只能回读 XML 或重新编译才能发现漂移。
+
+##### 17.7.73.1 新增字段
+
+| 字段 | 取值 | 来源 |
+| --- | --- | --- |
+| `film_spectrum` | `three_channel` / `spectral` | `LayerStackPreview::film_spectrum`（`FilmSpectrum::as_str`） |
+| `medium_model` | `absorption_only` / `single_scatter` | `LayerStackPreview::medium_model`，经面板侧 `medium_model_name` 映射 |
+
+- 两个字段紧随 `publish_verdict`，取值用编译期的稳定 tag 而不是 `Debug` 名，避免内部枚举改名污染资产格式。
+- `medium_model_name` 刻意留在编辑器侧：清单字符串是清单的契约，改它不该牵动材质 crate 的 API。
+- 顺带删掉 `write_publish_files` 上方一段被 L29 两阶段提交取代的旧文档注释（同一函数出现了两段矛盾的说明）。
+
+##### 17.7.73.2 证据
+
+- `material_panel_publish_writes_xml_and_manifest_from_the_gate` 增加两条断言：`film_spectrum == "three_channel"`、`medium_model == "absorption_only"`。
+- 新增 `material_panel_publish_manifest_records_the_spectral_mode`：切到 `material:spectral:spectral` 后验证并发布，清单里 `film_spectrum == "spectral"`。
+- `-p prism_editor_app --lib` 152 passed / 0 failed（基线 151 + 1）。
+
+##### 17.7.73.3 仍未完成
+
+- `medium_model` 目前只可能在面板里取到 `absorption_only`（面板尚未提供散射输入，散射经 XML 或会话编辑进入），因此该字段的 `single_scatter` 取值还没有面板级用例。
+- 清单版本号仍是 1：新增字段是向后兼容的**读取侧**扩展，但严格读者若做字段白名单需要同步；版本升级留到下一次破坏性变更一起做。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
