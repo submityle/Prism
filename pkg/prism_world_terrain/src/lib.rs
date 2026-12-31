@@ -113,6 +113,10 @@ mod terrain_lod_audit;
 #[cfg(test)]
 #[path = "../text/unit/terrain_lod_audit_tests.rs"]
 mod terrain_lod_audit_tests;
+mod terrain_lod_select;
+#[cfg(test)]
+#[path = "../text/unit/terrain_lod_select_tests.rs"]
+mod terrain_lod_select_tests;
 mod terrain_material;
 #[cfg(test)]
 #[path = "../text/unit/terrain_material_tests.rs"]
@@ -304,6 +308,19 @@ pub use terrain_lod_audit::{
     AUDIT_BYTES_PER_VERTEX, AUDIT_WORK_PER_NEIGHBOR, AUDIT_WORK_PER_SAMPLE,
     AUDIT_WORK_PER_SEAM_PAIR_TEST, AUDIT_WORK_PER_SEAM_VERTEX, AUDIT_WORK_PER_TILE,
     TERRAIN_LOD_AUDIT_MAX_NEIGHBOR_DELTA, TERRAIN_LOD_AUDIT_TAG, TERRAIN_LOD_AUDIT_VERSION,
+};
+pub use terrain_lod_select::{
+    screen_error_milli_pixels_ceil, select_terrain_lod, tile_ancestor, tile_bounds_mm,
+    tile_center_mm, tile_contains, tile_descendant, tiles_adjacent, verify_two_to_one,
+    BudgetDimension, LedgerReceipt, LedgerTile, LodSelectBudget, LodSelectCamera, LodSelectError,
+    LodSelectFrustum, LodSelectRequest, LodSelectStats, PendingSeam, PlannedTerrainTile,
+    TerrainLodLedger, TerrainLodPlan, TerrainLodSelectConfig, TileBoundsMm, TileDisposition,
+    LOD_SELECT_BAND_DEN, LOD_SELECT_BAND_NUM, LOD_SELECT_BOUNDS_SLACK_MM, LOD_SELECT_FACE_COUNT,
+    LOD_SELECT_HALF_PI_Q9, LOD_SELECT_HALF_PI_Q9_ONE, LOD_SELECT_HOLD_LEVELS,
+    LOD_SELECT_MAX_CELLS_PER_EDGE, LOD_SELECT_MAX_NEIGHBOR_DELTA, LOD_SELECT_MAX_RADIUS_MM,
+    LOD_SELECT_MILLI_PIXELS, LOD_SELECT_PARTITION_PASSES, LOD_SELECT_PIXELS_PER_RADIAN_Q16,
+    LOD_SELECT_WORK_PER_NEIGHBOR, LOD_SELECT_WORK_PER_PAIR, LOD_SELECT_WORK_PER_REQUEST,
+    LOD_SELECT_WORK_PER_TILE, TERRAIN_LOD_SELECT_TAG, TERRAIN_LOD_SELECT_VERSION,
 };
 pub use terrain_material::{
     HeightBand, MaterialBatch, MaterialBudget, MaterialError, MaterialLayer, MaterialLayerRule,
