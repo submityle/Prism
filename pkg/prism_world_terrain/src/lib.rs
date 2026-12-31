@@ -38,6 +38,10 @@ mod face_seam_normal_band_tests;
 #[path = "../text/unit/face_seam_tests.rs"]
 mod face_seam_tests;
 mod height;
+mod heightfield_edit;
+#[cfg(test)]
+#[path = "../text/unit/heightfield_edit_tests.rs"]
+mod heightfield_edit_tests;
 mod heightfield_surface;
 #[cfg(test)]
 mod heightfield_surface_tests;
@@ -149,6 +153,14 @@ pub use face_seam_normal_band::{
     FACE_SEAM_NORMAL_BAND_MAX_WIDTH, FACE_SEAM_NORMAL_BAND_MIN_SEAM_COS,
 };
 pub use height::{DeterministicHeightSampler, HeightSample, HeightSampleValue, HeightSampler};
+pub use heightfield_edit::{
+    HeightEditBrickId, HeightEditBrickLayout, HeightEditBrickPlan, HeightEditBrickRef,
+    HeightEditBrush, HeightEditCommit, HeightEditError, HeightEditFalloff, HeightEditFootprint,
+    HeightEditInvalidation, HeightEditLattice, HeightEditLimits, HeightEditOp, HeightEditPlan,
+    HeightEditRevert, HeightEditSampleWindow, HeightEditSeamRef, HeightEditShape, HeightEditStats,
+    HeightEditTilePlan, HeightfieldEditStore, HEIGHT_EDIT_BRICK_SAMPLES,
+    HEIGHT_EDIT_DEFAULT_UNDO_BYTES, HEIGHT_EDIT_VERSION, HEIGHT_EDIT_WEIGHT_ONE,
+};
 pub use heightfield_surface::{
     HeightfieldQueryError, HeightfieldSurfaceSample, PlanarHeightfieldEmbedding,
     PlanarHeightfieldSurface, HEIGHTFIELD_SURFACE_VERSION,
