@@ -62,6 +62,10 @@ mod planet_placement;
 mod planet_placement_deletion;
 mod planet_publication;
 mod rebake;
+mod region_rebuild;
+#[cfg(test)]
+#[path = "../text/unit/region_rebuild_tests.rs"]
+mod region_rebuild_tests;
 mod representation;
 mod river_carve;
 #[cfg(test)]
@@ -225,6 +229,13 @@ pub use planet_publication::{
 };
 pub use rebake::{
     DirtyRegion, RebakeBudget, RebakeError, RebakePlan, RebakePlanner, RebakeRequest, RebakeTask,
+};
+pub use region_rebuild::{
+    admit_rebuild, rebuild_regions, BrickRebuild, RebuildDimension, RebuildLimits, RebuildPlan,
+    RebuildStage, RegionRebuildError, RegionRebuildReport, RegionRebuildState, SeamDeferrals,
+    StageError, StageOutcome, StagePlan, BRICK_REBUILD_WORK_PER_SAMPLE,
+    COLLISION_BUILD_WORK_PER_SAMPLE, NAV_REBUILD_WORK_PER_SAMPLE, REGION_REBUILD_STAGES,
+    REGION_REBUILD_VERSION, SEAM_WELD_WORK_PER_SAMPLE, TILE_REBUILD_WORK_PER_SAMPLE,
 };
 pub use representation::{
     HeightfieldSpec, RepresentationChoice, RepresentationError, RepresentationKind,
