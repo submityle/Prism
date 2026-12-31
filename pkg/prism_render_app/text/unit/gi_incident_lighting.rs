@@ -479,9 +479,10 @@ fn incident_light_edits_reuse_the_prepared_execution_allocation_and_binding() {
                 id: buffer,
                 size_bytes: 32,
             }),
-        frame_shadow: None,
-        shadow_atlas: None,
-        shadow_sampler: None,
+            camera_view: None,
+            frame_shadow: None,
+            shadow_atlas: None,
+            shadow_sampler: None,
         };
         let _recorder = pass
             .prepare_graph_with_material_evaluator(
@@ -1297,7 +1298,7 @@ fn incident_shadow_absent_publication_is_byte_identical_to_the_historical_layout
     input.areas.push(rect_light());
     let mut packed = Vec::new();
     NativeGiIncidentLighting::Analytic(&input)
-        .append_with_shadow(&mut packed, None)
+        .append_with_shadow(&mut packed, None, false)
         .unwrap();
 
     let mut expected = Vec::new();
@@ -1340,7 +1341,7 @@ fn incident_shadow_suffix_round_trips_both_tables_byte_for_byte() {
     let input = scene();
     let mut packed = Vec::new();
     NativeGiIncidentLighting::Analytic(&input)
-        .append_with_shadow(&mut packed, Some(&publication))
+        .append_with_shadow(&mut packed, Some(&publication), false)
         .unwrap();
 
     let rows = incident_lighting::suffix_words(2, 2, 0);
@@ -1484,7 +1485,7 @@ fn incident_shadow_suffix_refuses_malformed_publications_by_name() {
         let mut packed = vec![3, 7, 9];
         assert_eq!(
             NativeGiIncidentLighting::Analytic(&scene())
-                .append_with_shadow(&mut packed, Some(&publication)),
+                .append_with_shadow(&mut packed, Some(&publication), false),
             Err(TraceGpuError::InvalidIncidentLighting)
         );
         assert_eq!(packed, [3, 7, 9]);
@@ -1493,7 +1494,7 @@ fn incident_shadow_suffix_refuses_malformed_publications_by_name() {
     // The reader refuses the same publication states, by name as well.
     let mut published = Vec::new();
     NativeGiIncidentLighting::Analytic(&scene())
-        .append_with_shadow(&mut published, Some(&good))
+        .append_with_shadow(&mut published, Some(&good), false)
         .unwrap();
     assert_eq!(
         incident_lighting::read_shadow_block(&published[..published.len() - 1]),
@@ -1523,10 +1524,10 @@ fn incident_shadow_suffix_refuses_malformed_publications_by_name() {
     );
     // A reserved flag bit is a version mismatch, never something to ignore.
     let mut flagged = published.clone();
-    flagged[incident_lighting::FLAGS_WORD] |= 2;
+    flagged[incident_lighting::FLAGS_WORD] |= 16;
     assert_eq!(
         incident_lighting::read_shadow_block(&flagged),
-        Err(ShadowSuffixError::ReservedFlags { flags: 3 })
+        Err(ShadowSuffixError::ReservedFlags { flags: 17 })
     );
     // The block lengths the writer stamps must match the reader's arithmetic,
     // otherwise the two halves of the ABI have drifted apart.
@@ -1573,6 +1574,7 @@ fn incident_shadow_block_sizes_itself_from_its_header() {
         .append_with_shadow(
             &mut packed,
             Some(&shadow_publication(uniforms, matrix_bytes)),
+            false,
         )
         .unwrap();
     let block = incident_lighting::suffix_words(2, 2, 0);

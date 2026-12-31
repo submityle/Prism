@@ -375,6 +375,7 @@ impl CoveredGpuFixture {
             vt: None,
             direct_textures: None,
             lobe_sample_budget: Some(lobe_sample_budget),
+            camera_view: None,
         frame_shadow: None,
         shadow_atlas: None,
         shadow_sampler: None,

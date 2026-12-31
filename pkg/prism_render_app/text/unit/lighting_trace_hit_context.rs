@@ -162,12 +162,19 @@ fn evaluator_binding_contract_matches_portable_and_bindless_descriptors() {
                 .map(|entry| entry.binding)
                 .collect::<Vec<_>>()
         };
+        // Binding 3 is the frame camera the cascade band measures from. It has
+        // no ABI constant because the suffix block, not the layout, decides
+        // whether a band may read it; the slot is unconditional all the same
+        // (the pipeline layout is fixed at device creation) and a frame with no
+        // camera binds a zeroed block with the suffix flag clear.
+        const CAMERA_VIEW_BINDING: u32 = 3;
         assert_eq!(
             bindings("native-gi-material-evaluator-layout"),
             [
                 abi::NATIVE_GI_TRACE_HITS_BINDING,
                 abi::NATIVE_GI_EVALUATOR_CONFIG_BINDING,
                 abi::NATIVE_GI_EVALUATIONS_BINDING,
+                CAMERA_VIEW_BINDING,
                 abi::NATIVE_GI_LOBE_SAMPLE_BUDGET_BINDING,
             ]
         );
@@ -180,6 +187,23 @@ fn evaluator_binding_contract_matches_portable_and_bindless_descriptors() {
             abi::NATIVE_GI_VT_ATLAS_BINDING,
             abi::NATIVE_GI_VT_SAMPLER_BINDING,
         ];
+        // The ABI counts the rows the material bundle owns; the shadow atlas and
+        // its comparison sampler close the layout after them and are not part of
+        // that count. They carry no ABI constant either (the block carries their
+        // layer offsets and the bias words), but they are unconditional: a frame
+        // with no plan binds a neutral 1x1 depth atlas plus a `LessEqual`
+        // comparison sampler and every read is gated on the suffix flag.
+        const SHADOW_ATLAS_BINDING: u32 = 10;
+        const SHADOW_SAMPLER_BINDING: u32 = 11;
+        assert_eq!(
+            (material.len() + if bindless { 3 } else { 0 }) as u32,
+            if bindless {
+                abi::NATIVE_GI_BINDLESS_MATERIAL_EVALUATOR_BINDING_COUNT
+            } else {
+                abi::NATIVE_GI_MATERIAL_EVALUATOR_BINDING_COUNT
+            }
+        );
+        material.extend([SHADOW_ATLAS_BINDING, SHADOW_SAMPLER_BINDING]);
         if bindless {
             material.extend([
                 abi::NATIVE_GI_TEXTURE_HEAP_BINDING,
@@ -187,14 +211,6 @@ fn evaluator_binding_contract_matches_portable_and_bindless_descriptors() {
                 abi::NATIVE_GI_TEXTURE_GENERATIONS_BINDING,
             ]);
         }
-        assert_eq!(
-            material.len() as u32,
-            if bindless {
-                abi::NATIVE_GI_BINDLESS_MATERIAL_EVALUATOR_BINDING_COUNT
-            } else {
-                abi::NATIVE_GI_MATERIAL_EVALUATOR_BINDING_COUNT
-            }
-        );
         assert_eq!(bindings("native-gi-material-evaluator-vt-layout"), material);
         let execution = if tree {
             vec![

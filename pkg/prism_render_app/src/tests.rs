@@ -10039,3 +10039,533 @@ fn depth_resolves_occlusion_on_a_gpu() {
         "the nearer quad survives the later, farther draw"
     );
 }
+
+/// The directional half of the hit-point shadow path: a secondary hit under a
+/// sun loses its light to the cascade the *composite* would have sampled, and
+/// nothing changes unless the frame published both a cascade set and the camera
+/// that set was fitted around.
+#[test]
+fn physical_gpu_gi_hit_loses_its_directional_light_to_the_cascade_the_camera_picks() {
+    use crate::lighting::{
+        LightingDirectionalInput, LightingTraceSceneInput, LightingTriangleRadiance,
+    };
+    use crate::lighting_trace_gpu::{
+        BorrowedPackedTraceScene, LightingTraceGpu, NativeGiMaterialEvaluatorInput,
+        PackedTraceScene, TraceRay,
+    };
+    use crate::shadow::{ShadowDirectional, ShadowFramePlan, ShadowFramePolicy};
+    use prism_render_architecture::lighting::contract::BudgetCompiler;
+    use prism_render_architecture::lighting::LightSceneHandle;
+    use prism_render_architecture::ray_scene::{
+        Bvh, GpuBvhBuffers, RayHitAttributeRecord, RayHitIdentity, Triangle,
+    };
+    use prism_render_driver::{
+        BufferDescriptor, BufferUsages, DeviceType, RenderDevice, RenderQueue,
+    };
+    use prism_render_driver_wgpu::WgpuInstance;
+
+    use prism_render_driver as rhi;
+
+    const FRAME_INDEX: u64 = 29;
+    const SURFACE_ID: u64 = 0x5A11CF;
+    const ATLAS_EDGE: u32 = 64;
+    /// The camera the cascade set is fitted around, ten units along +Z from the
+    /// shaded surface. `distance(world_position, camera_position)` is what the
+    /// composite selects a cascade by, so the fixture has to name it.
+    const CAMERA_POSITION: [f32; 3] = [0.0, 0.0, 10.0];
+    /// The caster stands this far in front of the hit point, along the light.
+    const CASTER_DISTANCE: f32 = 5.0;
+
+    let extent = Extent3d::new_2d(4, 4);
+    let mut runtime = match RenderRuntime::headless(WgpuInstance::new(), extent) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            assert!(
+                !require_gpu(),
+                "PRISM_REQUIRE_GPU=1 but physical GPU runtime creation failed: {error}"
+            );
+            eprintln!("SKIPPED physical host GI directional shadow graph: {error}");
+            return;
+        }
+    };
+    if !matches!(
+        runtime.adapter_info().device_type,
+        DeviceType::IntegratedGpu | DeviceType::DiscreteGpu
+    ) {
+        assert!(
+            !require_gpu(),
+            "PRISM_REQUIRE_GPU=1 requires a physical GPU, found {:?} ({})",
+            runtime.adapter_info().device_type,
+            runtime.adapter_info().name
+        );
+        eprintln!(
+            "SKIPPED physical host GI directional shadow graph: adapter is {:?} ({})",
+            runtime.adapter_info().device_type,
+            runtime.adapter_info().name
+        );
+        return;
+    }
+
+    let triangle = Triangle::new([-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [0.0, 1.0, -1.0], 73);
+    let mut material_registry = lighting_test_material_registry();
+    let material_record = material_registry
+        .record_at(1)
+        .expect("lighting fixture publishes the scene material");
+    let material_identity = RayHitIdentity::new(11, 73, material_record.handle.generation)
+        .with_material_proof(
+            material_record.handle.index,
+            material_record.revision,
+            material_registry.snapshot().epoch,
+            material_registry
+                .execution_binding_at(material_record.handle.index)
+                .expect("lighting fixture installs execution proof")
+                .to_words(),
+        );
+    // The hit point's shading normal is the authored +Z, and the sun comes from
+    // +Z, so `N·L` is 1: the only term that can darken the lane is the cascade
+    // map.
+    let bvh = Arc::new(
+        GpuBvhBuffers::from_bvh(&Bvh::build(&[triangle]))
+            .with_hit_attributes(vec![RayHitAttributeRecord::new(
+                material_identity,
+                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                [[0.0, 0.0, 1.0]; 3],
+            )])
+            .expect("valid secondary shading attributes"),
+    );
+    let packed_scene = PackedTraceScene::from(&*bvh);
+    let surface = LightingSurfaceInput {
+        position: [0.0, 0.0, 0.0],
+        normal: [0.0, 0.0, -1.0],
+        albedo: [0.8, 0.5, 0.25],
+        ambient: [0.0; 3],
+    };
+    let radiance = vec![LightingTriangleRadiance {
+        primitive_id: 73,
+        rgb: [4.0, 2.0, 1.0],
+    }];
+    let trace_scene = LightingTraceSceneInput::new(
+        bvh.clone(),
+        vec![SURFACE_ID],
+        LightingReceiverFootprints::Explicit(Arc::from([None])),
+        1,
+        0.001,
+        10.0,
+        Arc::from(radiance.clone()),
+        1,
+    );
+    let rays = [TraceRay {
+        origin: surface.position,
+        t_min: trace_scene.ray_epsilon,
+        direction: [0.0, 0.0, -1.0],
+        t_max: trace_scene.ray_tmax,
+        direction_pdf: 1.0 / core::f32::consts::PI,
+        selection_u01: 0.5,
+        differentials: None,
+    }];
+    // One infinite sun straight down -Z toward the surface. No punctual light is
+    // present, so any change in the lane is the cascade map's.
+    let sun = [0.0, 0.0, 1.0];
+    let directional = LightingDirectionalInput {
+        direction_to_light: sun,
+        visibility: 1.0,
+        illuminance: [1.0, 1.0, 1.0],
+        _padding: 0.0,
+    };
+    let mut extracted = ExtractedLightingInputs::default();
+    extracted.surfaces = vec![surface];
+    extracted.surface_material_indices = vec![0];
+    extracted.directionals = vec![directional];
+    extracted.directional_handles = vec![LightSceneHandle::new(7, 1)];
+    extracted.trace_scene = Some(trace_scene);
+    let availability = extracted.candidate_availability(runtime.device().capabilities());
+    assert_eq!(availability, GiCandidateAvailability::SoftwareBvhGpu);
+    let config = RenderAppConfig::new(extent);
+    let plan = BudgetCompiler::compile(
+        extracted.stats,
+        config.lighting_budget,
+        config.lighting_caps,
+        config.lighting_tier,
+        availability,
+    );
+    assert!(plan.recipes.contains(&RecipeId::WorldRestir));
+    assert!(plan.recipes.contains(&RecipeId::SpecializedDeterministic));
+
+    let lighting = LightingGpuState::new(&mut runtime).expect("lighting GPU bundle");
+    lighting
+        .prepare(&plan, &extracted, FRAME_INDEX, &runtime)
+        .expect("lighting tables prepare");
+    let target = RenderTarget::new(runtime.device(), extent);
+    let device_handle = runtime.device_handle();
+    let mut material_buffers =
+        MaterialParameterBuffers::new_owned(device_handle.clone(), 2, 1, 1, BufferUsages::NONE);
+    let dirty = material_registry.take_dirty();
+    material_buffers.sync_registry(runtime.device(), runtime.queue(), &material_registry, dirty);
+    let mut execution_buffers = crate::material::NativeExecutionTableBuffers::new();
+    execution_buffers
+        .sync_registry(device_handle.clone(), runtime.queue(), &material_registry)
+        .expect("canonical execution-table upload is available");
+    assert!(runtime.wait_idle(), "material snapshots publish on GPU");
+    let material_snapshot = material_buffers
+        .snapshot()
+        .expect("material allocation snapshot");
+    let execution_snapshot = execution_buffers.snapshot().expect("execution snapshot");
+    let material_bindings = crate::lighting_gpu::LightingCompositeMaterialBuffers {
+        headers: Some(material_snapshot.headers()),
+        headers_size_bytes: u64::from(material_snapshot.header_capacity())
+            * core::mem::size_of::<prism_render_material::GpuMaterialHeader>() as u64,
+        parameters: Some(material_snapshot.parameters()),
+        parameters_size_bytes: u64::from(material_snapshot.parameter_capacity_words()) * 4,
+        texture_rows: Some(material_snapshot.textures()),
+        texture_rows_size_bytes: u64::from(material_snapshot.texture_capacity_rows())
+            * core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64,
+        execution_plans: Some(execution_snapshot.plan_buffer()),
+        execution_plans_size_bytes: execution_snapshot.plan_rows().len() as u64
+            * (prism_render_material::EXECUTION_PLAN_ROW_WORDS * 4) as u64,
+        execution_programs: Some(execution_snapshot.program_buffer()),
+        execution_programs_size_bytes: execution_snapshot.program_rows().len() as u64 * 20,
+        optical_programs: Some(execution_snapshot.optical_program_buffer()),
+        optical_programs_size_bytes: execution_snapshot.optical_program_rows().len() as u64
+            * (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+        optical_nodes: Some(execution_snapshot.optical_node_buffer()),
+        optical_nodes_size_bytes: execution_snapshot.optical_node_rows().len() as u64
+            * (prism_render_material::OPTICAL_NODE_ROW_WORDS * 4) as u64,
+        material_version: material_snapshot.execution_table_version(),
+        execution_version: execution_snapshot.version(),
+        material_epoch: material_snapshot.material_epoch(),
+        vt_publication_generation: 1,
+        texture_binding_version: 1,
+        texture_image_version: 1,
+    };
+    lighting.set_composite_material_resources(Some(test_composite_material_resources(
+        &runtime,
+        &material_snapshot,
+        &execution_snapshot,
+    )));
+
+    // The shadow planner is fed the same sun the evaluator shades with, plus the
+    // camera the cascade fit is centred on.
+    let shadow_plan: ShadowFramePlan = ShadowFramePolicy::default().plan_with_punctuals(
+        prism_math::Vec3::new(CAMERA_POSITION[0], CAMERA_POSITION[1], CAMERA_POSITION[2]),
+        &[ShadowDirectional {
+            direction_to_light: prism_math::Vec3::new(sun[0], sun[1], sun[2]),
+            cast_shadows: true,
+        }],
+        &[],
+        &[],
+        &[],
+    );
+    assert!(
+        shadow_plan.is_active(),
+        "the fitted sun must publish a shadow block: {:?}",
+        shadow_plan.fallback
+    );
+    let uniforms = &shadow_plan.uniforms;
+    assert_eq!(
+        uniforms.directional_count, 1,
+        "slot 0 shadows directional row 0"
+    );
+    assert!(uniforms.cascade_count > 0, "at least one cascade was fitted");
+    // The receiver is the hit point on the triangle's plane.
+    let receiver = prism_math::Vec3::new(0.0, 0.0, -1.0);
+    let distance = (receiver - prism_math::Vec3::new(CAMERA_POSITION[0], CAMERA_POSITION[1], CAMERA_POSITION[2]))
+        .length();
+    // The composite's own selection, reproduced: keep scanning and let the last
+    // enabled cascade whose far split still contains the receiver win.
+    let mut chosen: Option<usize> = None;
+    for index in 0..uniforms.cascade_count as usize {
+        let candidate = uniforms.cascades[index];
+        if candidate.enabled > 0.5 && distance <= candidate.split_far {
+            chosen = Some(index);
+        }
+    }
+    let chosen = chosen.unwrap_or_else(|| {
+        panic!(
+            "a receiver {distance} from the camera must fall inside one of the {} fitted cascades",
+            uniforms.cascade_count
+        )
+    });
+    let slot = uniforms.cascades[chosen];
+    let caster_layer = slot.layer_base as u32 + chosen as u32;
+    assert!(
+        shadow_plan.layer_count > caster_layer,
+        "the atlas must span the resolved cascade's layer"
+    );
+    let matrix = prism_math::Mat4::from_cols_array(
+        &shadow_plan.matrices[chosen * 16..chosen * 16 + 16]
+            .try_into()
+            .expect("one 4x4 cascade matrix"),
+    );
+    let project = |world: prism_math::Vec3| {
+        let clip = matrix * world.extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        prism_math::Vec3::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z)
+    };
+    let hit = project(receiver);
+    assert!(
+        hit.x >= 0.0 && hit.x <= 1.0 && hit.y >= 0.0 && hit.y <= 1.0 && hit.z >= 0.0 && hit.z <= 1.0,
+        "the receiver must project inside the cascade: {hit:?}"
+    );
+    let caster_depth = project(receiver + prism_math::Vec3::new(sun[0], sun[1], sun[2]) * CASTER_DISTANCE).z;
+    // `N·L` is 1, so the slope term is zero and the shader compares against
+    // `hit.z - depth_bias`.
+    let reference = hit.z - slot.depth_bias;
+    assert!(
+        caster_depth <= reference,
+        "the caster {caster_depth} must stand in front of the biased receiver {reference}"
+    );
+
+    let device = runtime.device();
+    let queue = runtime.queue();
+    // A depth atlas cannot be uploaded, so it is established the way the caster
+    // pass establishes it: a clear of the array to the far value, then a clear of
+    // the resolved cascade's layer to the caster plane's depth.
+    let bake_atlas = |caster: Option<(u32, f32)>| -> (rhi::TextureId, rhi::TextureViewId) {
+        let texture = device.create_texture(&rhi::TextureDescriptor {
+            label: Some("gi-hit-cascade-atlas".into()),
+            size: Extent3d {
+                width: ATLAS_EDGE,
+                height: ATLAS_EDGE,
+                depth_or_array_layers: shadow_plan.layer_count,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rhi::TextureDimension::D2,
+            format: rhi::TextureFormat::Depth32Float,
+            usage: rhi::TextureUsages::TEXTURE_BINDING | rhi::TextureUsages::RENDER_ATTACHMENT,
+        });
+        let array_view = device.create_texture_view(
+            texture,
+            &rhi::TextureViewDescriptor {
+                label: Some("gi-hit-cascade-atlas-array".into()),
+                dimension: rhi::TextureViewDimension::D2Array,
+                ..rhi::TextureViewDescriptor::default()
+            },
+        );
+        let mut encoder = rhi::CommandEncoder::new();
+        for layer in 0..shadow_plan.layer_count {
+            let clear = match caster {
+                Some((caster_layer, depth)) if caster_layer == layer => depth,
+                _ => 1.0,
+            };
+            let layer_view = device.create_texture_view(
+                texture,
+                &rhi::TextureViewDescriptor {
+                    label: Some("gi-hit-cascade-atlas-layer".into()),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..rhi::TextureViewDescriptor::default()
+                },
+            );
+            encoder.push_render_pass(
+                rhi::RenderPassDescriptor {
+                    label: Some("gi-hit-cascade-atlas-layer".into()),
+                    color_attachments: Vec::new(),
+                    depth_stencil_attachment: Some(rhi::DepthStencilAttachment {
+                        view: layer_view,
+                        depth: Some(rhi::DepthOperations {
+                            load: rhi::DepthLoadOp::Clear(clear),
+                            store: rhi::StoreOp::Store,
+                        }),
+                        stencil: None,
+                    }),
+                },
+                Vec::new(),
+            );
+        }
+        queue.submit(&[encoder.finish()]);
+        (texture, array_view)
+    };
+    let (_caster_atlas, caster_view) = bake_atlas(Some((caster_layer, caster_depth)));
+    let (_empty_atlas, empty_view) = bake_atlas(None);
+    assert!(runtime.wait_idle(), "the fixture atlases clear on GPU");
+    let comparison = device.create_sampler(&rhi::SamplerDescriptor {
+        compare: Some(rhi::CompareFunction::LessEqual),
+        ..rhi::SamplerDescriptor::default()
+    });
+    // The composite samples `camera_view.position` out of this exact block; the
+    // evaluator binds the same 16 bytes at group 0 binding 3.
+    let camera_buffer = device.create_buffer(&BufferDescriptor::new(
+        crate::lighting_gpu::CAMERA_VIEW_BYTES,
+        BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    ));
+    runtime.queue().write_buffer(
+        camera_buffer,
+        0,
+        bytemuck::cast_slice(&[CAMERA_POSITION[0], CAMERA_POSITION[1], CAMERA_POSITION[2], 0.0]),
+    );
+
+    let owner = Arc::new(
+        crate::material::MaterialFrameSnapshotBundle::new(
+            material_snapshot.clone(),
+            execution_snapshot.clone(),
+        )
+        .expect("coherent material frame"),
+    );
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum ShadowState {
+        NoBlock,
+        NoCamera,
+        Caster,
+        ClearedCaster,
+    }
+    let lobe_budget = device.create_buffer(&BufferDescriptor::new(
+        32,
+        BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    ));
+    runtime
+        .queue()
+        .write_buffer(lobe_budget, 0, bytemuck::cast_slice(&[0u32; 8]));
+    let mut readings = Vec::new();
+    for state in [
+        ShadowState::NoBlock,
+        ShadowState::NoCamera,
+        ShadowState::Caster,
+        ShadowState::ClearedCaster,
+    ] {
+        let mut evaluator = NativeGiMaterialEvaluatorInput::from_material_bundle(&owner)
+            .with_scene_lighting(&extracted)
+            .with_lobe_sample_budget(lobe_budget);
+        match state {
+            ShadowState::NoBlock => {}
+            ShadowState::NoCamera => {
+                // A published cascade set with no camera: the band has to refuse
+                // before it reads the map, so this frame is the pre-shadow frame.
+                evaluator = evaluator
+                    .with_frame_shadow(shadow_plan)
+                    .with_shadow_atlas(caster_view, comparison);
+            }
+            ShadowState::Caster => {
+                evaluator = evaluator
+                    .with_frame_shadow(shadow_plan)
+                    .with_shadow_atlas(caster_view, comparison)
+                    .with_camera_view(camera_buffer);
+            }
+            ShadowState::ClearedCaster => {
+                evaluator = evaluator
+                    .with_frame_shadow(shadow_plan)
+                    .with_shadow_atlas(empty_view, comparison)
+                    .with_camera_view(camera_buffer);
+            }
+        }
+        let lighting_pass = lighting
+            .target_pass(&plan, &target, &runtime, [0.0; 3], material_bindings, None)
+            .expect("GI surface admits its target-aware recipe");
+        let hit_output = device.create_buffer(&BufferDescriptor::new(
+            crate::lighting_trace_gpu::HOST_TRACE_OUTPUT_BYTES,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        ));
+        let mut trace = LightingTraceGpu::new(device_handle.clone());
+        let recorder = trace
+            .prepare_graph_with_material_evaluator(
+                runtime.queue(),
+                &BorrowedPackedTraceScene::from(&packed_scene),
+                &rays,
+                hit_output,
+                crate::lighting_trace_gpu::HOST_TRACE_OUTPUT_BYTES,
+                Some(lighting_pass.gi_candidate_target()),
+                Some(evaluator),
+                None,
+            )
+            .expect("material evaluator, cascade atlas, and GI targets prepare");
+        let queues = RenderQueues::new();
+        let functions = DrawFunctions::new();
+        let mut graph = crate::frame::target_graph_with_trace(
+            &target,
+            &queues,
+            &functions,
+            Some(lighting_pass),
+            Some(recorder),
+        );
+        graph.retain_external_owner(material_snapshot.external_owner());
+        graph.retain_external_owner(execution_snapshot.external_owner());
+        let stages = *graph
+            .blackboard()
+            .get::<crate::frame::FrameGraphStages>()
+            .expect("host frame graph publishes its stage receipt");
+        stages.assert_contract();
+        assert_eq!(stages.trace_dispatches, 1);
+        assert_eq!(stages.gi_recipes, 1);
+        let recorded = graph
+            .execute(runtime.device(), runtime.queue())
+            .expect("offscreen host graph submits on the physical GPU");
+        assert!(runtime.wait_idle(), "host graph GPU work completes");
+        drop(recorded);
+        let gi = runtime
+            .queue()
+            .read_buffer(
+                lighting.gi_output_buffer(),
+                crate::lighting_gpu::OUTPUT_BYTES,
+            )
+            .expect("host graph GI output readback must complete")
+            .chunks_exact(4)
+            .map(|bytes| f32::from_ne_bytes(bytes.try_into().expect("f32-sized output")))
+            .collect::<Vec<_>>();
+        readings.push((state, gi));
+    }
+
+    let baseline = &readings[0].1;
+    let no_camera = &readings[1].1;
+    let shadowed = &readings[2].1;
+    let cleared = &readings[3].1;
+    let bits = |values: &[f32]| {
+        values
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<u32>>()
+    };
+    let digest = |values: &[f32]| {
+        values
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |accumulator, value| {
+                (accumulator ^ u64::from(value.to_bits())).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+    };
+    eprintln!(
+        "GI lane (cascade atlas, cascade {chosen} of {} at layer {caster_layer}, caster depth {caster_depth}, receiver depth {}): unshadowed {:?} digest {:#018x}, no-camera {:?} digest {:#018x}, caster {:?} digest {:#018x}, cleared {:?} digest {:#018x}",
+        uniforms.cascade_count,
+        hit.z,
+        &baseline[..4],
+        digest(baseline),
+        &no_camera[..4],
+        digest(no_camera),
+        &shadowed[..4],
+        digest(shadowed),
+        &cleared[..4],
+        digest(cleared),
+    );
+
+    assert!(
+        baseline.iter().any(|channel| *channel > 0.0),
+        "the unshadowed frame must carry the sun: {baseline:?}"
+    );
+    for channel in 0..3 {
+        let lit = baseline[channel];
+        let dark = shadowed[channel];
+        assert!(
+            lit > 1.0e-6,
+            "channel {channel}: the unshadowed frame must carry a measurable signal, got {lit}"
+        );
+        assert!(
+            dark < lit * 1.0e-3,
+            "channel {channel}: a caster in the resolved cascade must darken the GI lane \
+             (lit {lit}, shadowed {dark})"
+        );
+        assert!(dark >= 0.0, "channel {channel}: radiance cannot go negative");
+    }
+    // A frame that cannot name the camera is the frame the code produced before
+    // the cascade band existed: bit-for-bit, not merely within tolerance.
+    assert_eq!(
+        bits(no_camera),
+        bits(baseline),
+        "a cascade set without a camera must leave the lane bit-identical to the no-shadow frame \
+         (no-camera {no_camera:?}, baseline {baseline:?})"
+    );
+    // Clearing the resolved cascade is likewise the pre-shadow frame.
+    assert_eq!(
+        bits(cleared),
+        bits(baseline),
+        "an unoccluded frame must reproduce the no-shadow-block frame bit for bit \
+         (cleared {cleared:?}, baseline {baseline:?})"
+    );
+}

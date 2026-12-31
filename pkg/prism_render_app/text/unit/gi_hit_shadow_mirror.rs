@@ -23,12 +23,13 @@ use super::incident_lighting::{
     SHADOW_MATRIX_WORDS_PER_LAYER, SHADOW_UNIFORM_WORDS,
 };
 use crate::shadow::{
-    AREA_SHADOW_SLOTS, SHADOW_CASCADE_SLOTS, SHADOW_MATRIX_COUNT, SHADOW_MATRIX_STRIDE,
-    SHADOW_POINT_CUBES, SHADOW_POINT_SLOTS, SHADOW_POINT_STRIDE, SHADOW_SPOT_SLOTS,
-    SHADOW_SPOT_STRIDE, SHADOW_UNIFORM_BYTES, ShadowFramePolicy, ShadowPointSlot, ShadowSpotSlot,
+    AREA_SHADOW_SLOTS, CASCADE_COUNT, MAX_SHADOW_DIRECTIONALS, SHADOW_CASCADE_SLOTS,
+    SHADOW_CASCADE_STRIDE, SHADOW_MATRIX_COUNT, SHADOW_MATRIX_STRIDE, SHADOW_POINT_CUBES,
+    SHADOW_POINT_SLOTS, SHADOW_POINT_STRIDE, SHADOW_SPOT_SLOTS, SHADOW_SPOT_STRIDE,
+    SHADOW_UNIFORM_BYTES, ShadowCascadeSlot, ShadowFramePolicy, ShadowPointSlot, ShadowSpotSlot,
     ShadowUniforms,
 };
-use prism_math::{Mat4, Vec3};
+use prism_math::{Mat4, Vec3, orthographic_rh};
 use prism_render_architecture::lighting::shadow_point::{
     CubeFace, point_face_matrix, point_hardware_depth, point_near_plane,
 };
@@ -256,6 +257,9 @@ struct MirrorAtlas {
     layers: u32,
     depth: Vec<f32>,
     reads: core::cell::Cell<u32>,
+    /// Fetches per array layer, so a test can assert *which* cascade a receiver
+    /// resolved to instead of only that some layer was sampled.
+    layer_reads: core::cell::RefCell<Vec<u32>>,
 }
 
 impl MirrorAtlas {
@@ -265,6 +269,7 @@ impl MirrorAtlas {
             layers,
             depth: vec![1.0; (resolution * resolution * layers) as usize],
             reads: core::cell::Cell::new(0),
+            layer_reads: core::cell::RefCell::new(vec![0; layers as usize]),
         }
     }
 
@@ -278,6 +283,7 @@ impl MirrorAtlas {
     /// sampler: `1.0` when the stored depth is not in front of the reference.
     fn compare(&self, layer: u32, uv: (u32, u32), reference: f32) -> f32 {
         self.reads.set(self.reads.get() + 1);
+        self.layer_reads.borrow_mut()[layer as usize] += 1;
         let x = uv.0.min(self.resolution - 1);
         let y = uv.1.min(self.resolution - 1);
         let index = ((layer * self.resolution + y) * self.resolution + x) as usize;
@@ -299,6 +305,15 @@ impl MirrorAtlas {
 
     fn take_reads(&self) -> u32 {
         self.reads.replace(0)
+    }
+
+    /// The per-layer fetch counts since the last call, which then restarts the
+    /// tally so one test can probe several receivers in sequence.
+    fn take_layer_reads(&self) -> Vec<u32> {
+        let mut reads = self.layer_reads.borrow_mut();
+        let taken = reads.clone();
+        reads.fill(0);
+        taken
     }
 }
 
@@ -726,4 +741,516 @@ fn a_frame_without_a_block_never_reaches_the_shadow_sampler() {
     // shadowed light publishes no block, which is what the empty plan says.
     let plan = ShadowFramePolicy::default().plan([0.0, 0.0, 0.0].into(), &[]);
     assert!(!plan.is_active(), "no shadowed light leaves the plan inactive");
+}
+
+// ---------------------------------------------------------------------------
+// The directional band: the composite's `shadow_visibility`.
+//
+// A cascade is a shell around the *camera*, and the composite picks one by the
+// receiver's distance from `camera_view.position`. A hit point is not a pixel,
+// so it recreates that decision from two published inputs: the camera block the
+// composite itself samples (evaluator group 0 binding 3) and the cascade band of
+// the same `ShadowUniforms` the composite binds. Everything below therefore
+// pairs the shader's literals with the composite's constants instead of
+// transcribing them: if each side kept its own copy of `CASCADE_COUNT`, the slot
+// stride or the flag bits, this file could not tell the two copies apart — and
+// that is exactly the drift it exists to prevent.
+// ---------------------------------------------------------------------------
+
+/// The `ShadowUniforms` header words the composite publishes before the cascade
+/// band: `directional_count`, `cascade_count`, `resolution`, `flags`.
+const CASCADE_WORD_BASE: usize = 4;
+
+/// Suffix block flag bits (`incident_lighting::FLAGS_*`): the block exists, and
+/// the frame could name the camera the cascade band measures from.
+const FLAG_SHADOW_BLOCK: u32 = 1;
+const FLAG_CAMERA_VIEW: u32 = 2;
+
+/// The composite's PCF gate inside the uniform block's own flag word.
+const FLAG_PCF: u32 = 1;
+
+fn cascade_field(uniforms: &[u32], slot: usize, field: usize) -> f32 {
+    f32_word(uniforms, CASCADE_WORD_BASE + slot * SLOT_WORD_STRIDE + field)
+}
+
+#[test]
+fn the_shader_and_the_composite_share_one_cascade_band_layout() {
+    // Sizes and the band's start: the shader locates the cascade slots from
+    // these words and the composite writes its struct above them.
+    assert_eq!(shader_u32("NATIVE_SHADOW_WORD_CASCADES") as usize, CASCADE_WORD_BASE);
+    assert_eq!(
+        CASCADE_WORD_BASE + SHADOW_CASCADE_SLOTS * 8,
+        shader_u32("NATIVE_SHADOW_WORD_SPOTS") as usize,
+        "the cascade band ends where the shader's spot band starts"
+    );
+    assert_eq!(shader_u32("NATIVE_SHADOW_CASCADE_CAPACITY") as usize, SHADOW_CASCADE_SLOTS);
+    assert_eq!(SHADOW_CASCADE_SLOTS, MAX_SHADOW_DIRECTIONALS * CASCADE_COUNT);
+    assert_eq!(shader_u32("NATIVE_SHADOW_CASCADES_PER_SET") as usize, CASCADE_COUNT);
+    assert_eq!(shader_u32("NATIVE_SHADOW_CASCADE_SLOT_WORDS") as usize, SLOT_WORD_STRIDE);
+    // The cascade band uses the punctual slot pitch, so a publication cannot be
+    // addressed with one stride in the producer and another in the shader.
+    assert_eq!(SHADOW_CASCADE_STRIDE, SHADOW_SPOT_STRIDE);
+    assert_eq!(SLOT_WORD_STRIDE * 4, SHADOW_CASCADE_STRIDE);
+
+    // Header words inside the uniform block.
+    assert_eq!(shader_u32("NATIVE_SHADOW_WORD_DIRECTIONAL_COUNT"), 0);
+    assert_eq!(shader_u32("NATIVE_SHADOW_WORD_CASCADE_COUNT"), 1);
+
+    // Slot fields, by the offsets the shader adds to the slot's first word.
+    assert_eq!(shader_u32("NATIVE_SHADOW_CASCADE_SPLIT_FAR"), 1);
+    assert_eq!(shader_u32("NATIVE_SHADOW_CASCADE_DEPTH_BIAS"), 3);
+    assert_eq!(shader_u32("NATIVE_SHADOW_CASCADE_NORMAL_BIAS"), 4);
+    assert_eq!(shader_u32("NATIVE_SHADOW_CASCADE_ENABLED"), 5);
+    assert_eq!(shader_u32("NATIVE_SHADOW_CASCADE_LAYER_BASE"), 6);
+
+    // Flag bits: the uniform block's PCF and normal-offset bits, and the suffix
+    // block's camera bit, which is what gates the whole band.
+    assert_eq!(shader_u32("NATIVE_SHADOW_FLAG_PCF"), FLAG_PCF);
+    assert_eq!(shader_u32("NATIVE_SHADOW_FLAG_NORMAL_OFFSET"), FLAG_NORMAL_OFFSET);
+    assert_eq!(shader_u32("NATIVE_INCIDENT_FLAG_CAMERA_VIEW"), FLAG_CAMERA_VIEW);
+    assert_eq!(
+        shader_u32("NATIVE_INCIDENT_FLAG_CAMERA_VIEW"),
+        super::incident_lighting::FLAGS_CAMERA_VIEW
+    );
+    assert_eq!(FLAG_SHADOW_BLOCK, super::incident_lighting::FLAGS_SHADOW_BLOCK);
+    // The camera bit is announced in the publication's own header, whose word 5
+    // is the flags word, so the gate reads through `native_incident_base()`.
+    // Reading the same word off the shadow block's offset silently clears the
+    // gate in every frame that does publish a camera.
+    assert!(shader_text(
+        "(execution_table[native_incident_base()+5u]&NATIVE_INCIDENT_FLAG_CAMERA_VIEW)==0u"
+    ));
+    // The suffix validator has to admit both announced bits. Clearing only bit 0
+    // there rejects the whole publication for carrying a camera, which empties
+    // every count and puts the sun out rather than merely skipping the band.
+    assert!(shader_text("(flags&0xfffffffcu)!=0u"));
+    assert!(shader_text("let block_words=select(0u,932u,(flags&1u)==1u);"));
+
+    // Bias defaults: an unpublished slot is all zeros in the composite's own
+    // disabled block, so a frame that publishes nothing cannot bias a depth it
+    // never rendered.
+    let disabled = ShadowUniforms::disabled();
+    let words = uniform_words(&disabled);
+    for field in 0..SLOT_WORD_STRIDE {
+        assert_eq!(
+            words[CASCADE_WORD_BASE + field], 0,
+            "disabled cascade slot word {field} is zero"
+        );
+    }
+    assert_eq!(ShadowCascadeSlot::default().depth_bias, 0.0);
+    assert_eq!(ShadowCascadeSlot::default().normal_bias, 0.0);
+
+    // The shader reads the two bias words, and indexes the matrix table and the
+    // atlas layer the way the composite's producer writes them: one set is
+    // `light_index * CASCADE_COUNT` slots of both.
+    assert!(shader_text("NATIVE_SHADOW_CASCADE_DEPTH_BIAS)"));
+    assert!(shader_text("NATIVE_SHADOW_CASCADE_NORMAL_BIAS)"));
+    assert!(shader_text(
+        "let matrix_index=light_index*NATIVE_SHADOW_CASCADES_PER_SET+u32(chosen);"
+    ));
+    assert!(shader_text("let layer=i32(layer_base)+chosen;"));
+    // The selection loop keeps scanning after a candidate matches, so the
+    // tightest cascade that contains the receiver wins.
+    assert!(shader_text("if enabled>0.5&&distance<=split_far {chosen=i32(index);}"));
+    assert!(shader_text("let distance=length(world_position-native_camera_view.position);"));
+}
+
+const CASCADE_RESOLUTION: u32 = 16;
+const CAMERA_HEIGHT: f32 = 30.0;
+/// The primary camera. Cascades are shells around it, so the fixture hangs the
+/// receivers on the ray it looks down.
+const CAMERA: Vec3 = Vec3::new(0.0, CAMERA_HEIGHT, 0.0);
+/// Split ladders of four published directionals; they differ so a set base read
+/// from the wrong set cannot pass.
+const DIRECTIONAL_SPLITS: [[f32; CASCADE_COUNT]; MAX_SHADOW_DIRECTIONALS] = [
+    [3.0, 6.0, 9.0, 12.0],
+    [10.0, 20.0, 30.0, 40.0],
+    [50.0, 60.0, 70.0, 80.0],
+    [90.0, 100.0, 110.0, 120.0],
+];
+
+fn receiver_at(distance: f32) -> Vec3 {
+    Vec3::new(0.0, CAMERA_HEIGHT - distance, 0.0)
+}
+
+/// One cascade's world-to-light-clip matrix, looking down from the camera along
+/// -Y. Each cascade sees a longer z range, as a real ladder does.
+fn cascade_matrix(index: usize) -> Mat4 {
+    let cascade = index % CASCADE_COUNT;
+    // eye = (x, z, y - CAMERA_HEIGHT): the receivers hang below the camera, so
+    // they project in front of it and their depth grows with their distance.
+    let view = Mat4::from_cols_array(&[
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, -CAMERA_HEIGHT, 1.0,
+    ]);
+    let far = 60.0 * (cascade as f32 + 1.0);
+    orthographic_rh(-32.0, 32.0, -32.0, 32.0, 0.1, far) * view
+}
+
+/// The hardware depth a flat caster two units in front of `distance` writes into
+/// its cascade's layer.
+fn caster_depth(distance: f32, cascade: usize) -> f32 {
+    project(receiver_at(distance - 2.0), cascade_matrix(cascade)).z - 0.005
+}
+
+#[derive(Clone)]
+struct DirectionalFrame {
+    uniforms: Vec<u32>,
+    matrices: Vec<u32>,
+}
+
+/// A two-directional frame: both sets are published and enabled, the first set
+/// owning atlas layers 0..4 and the second 4..8.
+fn directional_frame() -> DirectionalFrame {
+    let mut uniforms = ShadowUniforms::disabled();
+    uniforms.resolution = CASCADE_RESOLUTION;
+    uniforms.directional_count = 2;
+    uniforms.cascade_count = CASCADE_COUNT as u32;
+    uniforms.flags = FLAG_PCF;
+    for set in 0..MAX_SHADOW_DIRECTIONALS {
+        for cascade in 0..CASCADE_COUNT {
+            uniforms.cascades[set * CASCADE_COUNT + cascade] = ShadowCascadeSlot {
+                split_near: if cascade == 0 {
+                    0.0
+                } else {
+                    DIRECTIONAL_SPLITS[set][cascade - 1]
+                },
+                split_far: DIRECTIONAL_SPLITS[set][cascade],
+                texel_world_size: 0.05,
+                depth_bias: 0.0,
+                normal_bias: 0.0,
+                enabled: 1.0,
+                // The composite's producer writes `set * CASCADE_COUNT`.
+                layer_base: (set * CASCADE_COUNT) as f32,
+                _pad: 0.0,
+            };
+        }
+    }
+    let mut matrices = alloc_vec_zeroed(SHADOW_MATRIX_WORDS);
+    for index in 0..MAX_SHADOW_DIRECTIONALS * CASCADE_COUNT {
+        let base = index * SHADOW_MATRIX_WORDS_PER_LAYER;
+        for (offset, value) in cascade_matrix(index).to_cols_array().into_iter().enumerate() {
+            matrices[base + offset] = value.to_bits();
+        }
+    }
+    DirectionalFrame {
+        uniforms: uniform_words(&uniforms),
+        matrices,
+    }
+}
+
+/// The same frame with the second set's ladder published widest-first.
+///
+/// The composite's producer writes an ascending ladder, but the loop it samples
+/// with keeps scanning after a match, so with an ascending ladder the *widest*
+/// enabled cascade always wins and only one cascade of a set is ever sampled.
+/// A descending publication is a legal one — the shader's contract is the loop
+/// over the slots, not the order the producer happens to write — and it is what
+/// makes the selection land on two different cascades.
+fn descending_ladder(mut frame: DirectionalFrame) -> DirectionalFrame {
+    const SET: usize = 1;
+    const DESCENDING: [f32; CASCADE_COUNT] = [40.0, 20.0, 10.0, 5.0];
+    for cascade in 0..CASCADE_COUNT {
+        let base = CASCADE_WORD_BASE + (SET * CASCADE_COUNT + cascade) * SLOT_WORD_STRIDE;
+        frame.uniforms[base] = if cascade == 0 {
+            0.0_f32.to_bits()
+        } else {
+            DESCENDING[cascade].to_bits()
+        };
+        frame.uniforms[base + 1] = DESCENDING[cascade].to_bits();
+    }
+    frame
+}
+
+/// The shader's `native_incident_shadow_directional_visibility`, gate for gate.
+#[allow(clippy::too_many_arguments)]
+fn directional_visibility(
+    atlas: &MirrorAtlas,
+    uniforms: &[u32],
+    matrices: &[u32],
+    block_flags: u32,
+    camera: Option<Vec3>,
+    light_index: u32,
+    world: Vec3,
+    normal: Vec3,
+    to_light: Vec3,
+) -> f32 {
+    if block_flags & FLAG_SHADOW_BLOCK == 0 {
+        return 1.0;
+    }
+    if block_flags & FLAG_CAMERA_VIEW == 0 {
+        return 1.0;
+    }
+    // The flag promises a camera; the zeroed dummy a camera-less frame binds
+    // cannot be measured from, so the band still refuses.
+    let Some(camera_position) = camera else {
+        return 1.0;
+    };
+    let cascade_count = uniforms[1];
+    if cascade_count == 0 {
+        return 1.0;
+    }
+    if light_index >= uniforms[0] {
+        return 1.0;
+    }
+    let distance = (world - camera_position).length();
+    let published = cascade_count.min(CASCADE_COUNT as u32);
+    let set = light_index as usize * CASCADE_COUNT;
+    let mut chosen: Option<usize> = None;
+    for index in 0..published as usize {
+        let slot = set + index;
+        if cascade_field(uniforms, slot, 5) > 0.5 && distance <= cascade_field(uniforms, slot, 1) {
+            chosen = Some(index);
+        }
+    }
+    let Some(chosen) = chosen else { return 1.0 };
+    let slot = set + chosen;
+    let offset_position = if uniforms[3] & FLAG_NORMAL_OFFSET == 0 {
+        world
+    } else {
+        world + normal * cascade_field(uniforms, slot, 4)
+    };
+    let matrix_index = light_index as usize * CASCADE_COUNT + chosen;
+    let layer = cascade_field(uniforms, slot, 6) as i32 + chosen as i32;
+    if layer < 0 || layer as u32 >= SHADOW_MATRIX_COUNT as u32 {
+        return 1.0;
+    }
+    let uv_depth = project(offset_position, decode_layer(matrices, matrix_index as u32));
+    if uv_depth.x < 0.0
+        || uv_depth.y < 0.0
+        || uv_depth.z < 0.0
+        || uv_depth.x > 1.0
+        || uv_depth.y > 1.0
+        || uv_depth.z > 1.0
+    {
+        return 1.0;
+    }
+    let depth = uv_depth.z - cascade_field(uniforms, slot, 3) * (1.0 + slope(normal.dot(to_light)));
+    let uv = Vec2Like {
+        x: uv_depth.x,
+        y: uv_depth.y,
+    };
+    if uniforms[3] & FLAG_PCF == 0 {
+        let texel = |value: f32| ((value * CASCADE_RESOLUTION as f32).floor().max(0.0) as u32);
+        return atlas.compare(layer as u32, (texel(uv.x), texel(uv.y)), depth);
+    }
+    pcf(atlas, layer as u32, uv, depth, CASCADE_RESOLUTION)
+}
+
+const DIRECTIONAL_NORMAL: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+const DIRECTIONAL_TO_LIGHT: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+
+fn directional_visibility_in(
+    frame: &DirectionalFrame,
+    atlas: &MirrorAtlas,
+    light_index: u32,
+    distance: f32,
+) -> f32 {
+    directional_visibility(
+        atlas,
+        &frame.uniforms,
+        &frame.matrices,
+        FLAG_SHADOW_BLOCK | FLAG_CAMERA_VIEW,
+        Some(CAMERA),
+        light_index,
+        receiver_at(distance),
+        DIRECTIONAL_NORMAL,
+        DIRECTIONAL_TO_LIGHT,
+    )
+}
+
+#[test]
+fn a_directional_hit_shadows_through_the_cascade_the_composite_picks() {
+    let frame = directional_frame();
+    // The producer writes an ascending ladder and the composite's loop keeps
+    // scanning, so the *widest* enabled cascade that still contains the receiver
+    // is the one sampled: a receiver 12 units out resolves to set 1's cascade 3,
+    // i.e. atlas layer 7 and matrix 7.
+    let mut atlas = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    atlas.fill_layer(7, caster_depth(12.0, 3));
+    assert_eq!(
+        directional_visibility_in(&frame, &atlas, 1, 12.0),
+        0.0,
+        "a caster in the resolved cascade shadows the hit"
+    );
+    let reads = atlas.take_layer_reads();
+    assert_eq!(reads[7], 9, "the 3x3 kernel reads the resolved cascade's layer");
+    assert_eq!(reads[4] + reads[5] + reads[6], 0, "no tighter cascade was consulted");
+
+    // A farther receiver inside the same widest split resolves to the same
+    // cascade — the caster two units in front of the near receiver is still in
+    // front of it.
+    assert_eq!(directional_visibility_in(&frame, &atlas, 1, 22.0), 0.0);
+    assert_eq!(atlas.take_layer_reads()[7], 9);
+
+    // Clearing the layer restores the light: the multiplier is the map's, and an
+    // empty map is the identity.
+    let mut cleared = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    cleared.fill_layer(7, 1.0);
+    assert_eq!(directional_visibility_in(&frame, &cleared, 1, 12.0), 1.0);
+    assert_eq!(cleared.take_layer_reads()[7], 9);
+
+    // A hit point behind the widest split is outside every cascade, so nothing
+    // is sampled and the light is unchanged.
+    let cold = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    let widest = DIRECTIONAL_SPLITS[1][CASCADE_COUNT - 1];
+    assert_eq!(directional_visibility_in(&frame, &cold, 1, widest + 1.0), 1.0);
+    assert_eq!(cold.take_reads(), 0, "past the last split: no texel is fetched");
+}
+
+#[test]
+fn the_cascade_edges_select_their_own_layer() {
+    // Two receivers, 22 and 12 units from the camera, and a ladder published
+    // widest-first so they resolve to *different* cascades: cascade 0 (layer 4,
+    // matrix 4) and cascade 1 (layer 5, matrix 5). Both orders are probed and
+    // the sampled layer is counted, so neither "always the first slot" nor
+    // "always the last slot" can pass.
+    let frame = descending_ladder(directional_frame());
+
+    let mut wide = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    wide.fill_layer(4, caster_depth(22.0, 0));
+    assert_eq!(directional_visibility_in(&frame, &wide, 1, 22.0), 0.0);
+    assert_eq!(directional_visibility_in(&frame, &wide, 1, 12.0), 1.0);
+    let reads = wide.take_layer_reads();
+    assert_eq!(reads[4], 9, "the far receiver sampled cascade 0's layer");
+    assert_eq!(reads[5], 9, "the near receiver sampled cascade 1's layer");
+    assert_eq!(reads[6] + reads[7], 0, "the wider-than-needed slots were not used");
+
+    let mut tight = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    tight.fill_layer(5, caster_depth(12.0, 1));
+    assert_eq!(directional_visibility_in(&frame, &tight, 1, 12.0), 0.0);
+    assert_eq!(directional_visibility_in(&frame, &tight, 1, 22.0), 1.0);
+    let reads = tight.take_layer_reads();
+    assert_eq!(reads[5], 9);
+    assert_eq!(reads[4], 9);
+    assert_eq!(reads[6] + reads[7], 0);
+
+    // The first directional keeps its own set: it owns layers 0..4 and keeps the
+    // ascending ladder, so a receiver 12 units out resolves to its cascade 3 —
+    // layer 3, matrix 3 — and nothing of the second set is touched.
+    let mut first = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    first.fill_layer(3, caster_depth(12.0, 3));
+    assert_eq!(directional_visibility_in(&frame, &first, 0, 12.0), 0.0);
+    let reads = first.take_layer_reads();
+    assert_eq!(reads[3], 9, "the first set's cascade 3 is layer 3");
+    assert_eq!(reads[4], 0, "the second set was not reached");
+    assert_eq!(reads[5], 0);
+}
+
+#[test]
+fn every_directional_rejection_returns_before_the_atlas_is_read() {
+    let frame = directional_frame();
+    let mut atlas = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    atlas.fill_layer(7, caster_depth(12.0, 3));
+
+    let probe = |atlas: &MirrorAtlas,
+                 uniforms: &[u32],
+                 block_flags: u32,
+                 camera: Option<Vec3>,
+                 light_index: u32,
+                 world: Vec3| {
+        directional_visibility(
+            atlas,
+            uniforms,
+            &frame.matrices,
+            block_flags,
+            camera,
+            light_index,
+            world,
+            DIRECTIONAL_NORMAL,
+            DIRECTIONAL_TO_LIGHT,
+        )
+    };
+    let resolved = FLAG_SHADOW_BLOCK | FLAG_CAMERA_VIEW;
+    let at = receiver_at(12.0);
+
+    // Control: the accepted configuration would have sampled.
+    assert_eq!(probe(&atlas, &frame.uniforms, resolved, Some(CAMERA), 1, at), 0.0);
+    assert_eq!(atlas.take_reads(), 9, "the control reads the map");
+
+    // A frame with no shadow block never had a map to sample.
+    assert_eq!(probe(&atlas, &frame.uniforms, 0, Some(CAMERA), 1, at), 1.0);
+    assert_eq!(atlas.take_reads(), 0, "no block: no texel is fetched");
+
+    // A block published without a camera: the distance a cascade is selected by
+    // is unknown, so the band refuses rather than guessing a position.
+    assert_eq!(
+        probe(&atlas, &frame.uniforms, FLAG_SHADOW_BLOCK, Some(CAMERA), 1, at),
+        1.0
+    );
+    assert_eq!(atlas.take_reads(), 0, "no camera flag: no texel is fetched");
+
+    // The flag set but the block zeroed — what a camera-less frame binds.
+    assert_eq!(probe(&atlas, &frame.uniforms, resolved, None, 1, at), 1.0);
+    assert_eq!(atlas.take_reads(), 0, "a camera-less block is not measured from");
+
+    // No cascades published.
+    let mut no_cascades = frame.uniforms.clone();
+    no_cascades[1] = 0;
+    assert_eq!(probe(&atlas, &no_cascades, resolved, Some(CAMERA), 1, at), 1.0);
+    assert_eq!(atlas.take_reads(), 0, "no cascade: no texel is fetched");
+
+    // An index past the published directional count.
+    assert_eq!(probe(&atlas, &frame.uniforms, resolved, Some(CAMERA), 2, at), 1.0);
+    assert_eq!(atlas.take_reads(), 0, "a light outside the band is not sampled");
+
+    // Disabling the resolved cascade drops the hit into the next enabled one,
+    // whose layer is empty. The read counter still moves, so the refusal is the
+    // map's and not a gate's.
+    let mut narrowed = frame.clone();
+    narrowed.uniforms[CASCADE_WORD_BASE + (CASCADE_COUNT + 3) * SLOT_WORD_STRIDE + 5] =
+        0.0_f32.to_bits();
+    assert_eq!(probe(&atlas, &narrowed.uniforms, resolved, Some(CAMERA), 1, at), 1.0);
+    assert_eq!(atlas.take_layer_reads()[6], 9, "the next enabled cascade was sampled");
+    assert_eq!(atlas.take_reads(), 9);
+
+    // Every cascade of that set disabled: the caster pass rendered none of them.
+    let mut disabled = narrowed.clone();
+    for cascade in 0..CASCADE_COUNT {
+        disabled.uniforms[CASCADE_WORD_BASE + (CASCADE_COUNT + cascade) * SLOT_WORD_STRIDE + 5] =
+            0.0_f32.to_bits();
+    }
+    assert_eq!(probe(&atlas, &disabled.uniforms, resolved, Some(CAMERA), 1, at), 1.0);
+    assert_eq!(atlas.take_reads(), 0, "every cascade disabled: nothing is sampled");
+
+    // A receiver outside the cascade's fit.
+    let outside = Vec3::new(200.0, CAMERA_HEIGHT - 12.0, 0.0);
+    assert_eq!(probe(&atlas, &frame.uniforms, resolved, Some(CAMERA), 1, outside), 1.0);
+    assert_eq!(atlas.take_reads(), 0, "outside the fit: no texel is fetched");
+}
+
+#[test]
+fn the_normal_offset_gate_moves_the_sampled_position() {
+    // The bias moves the receiver, not the stored depth: the caster's depth is
+    // placed between the un-offset and the offset receiver, so the gate decides
+    // which side of the caster the hit point is on. Both are inside the same
+    // cascade, so the same layer is sampled either way.
+    let frame = directional_frame();
+    let unbiased = project(receiver_at(12.0), cascade_matrix(7)).z;
+    let biased = project(receiver_at(12.0) + DIRECTIONAL_NORMAL * 1.5, cascade_matrix(7)).z;
+    assert!(biased < unbiased, "the fixture must move the receiver toward the light");
+    let mut atlas = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    atlas.fill_layer(7, (unbiased + biased) * 0.5);
+
+    // Gate closed: the offset word is ignored and the caster is in front.
+    assert_eq!(directional_visibility_in(&frame, &atlas, 1, 12.0), 0.0);
+    assert_eq!(atlas.take_layer_reads()[7], 9);
+
+    // Gate open with the slot's own bias: the receiver moves 1.5 units toward the
+    // camera, projects shallower than the caster, and keeps its light.
+    let mut offset = frame.uniforms.clone();
+    offset[3] |= FLAG_NORMAL_OFFSET;
+    offset[CASCADE_WORD_BASE + (CASCADE_COUNT + 3) * SLOT_WORD_STRIDE + 4] = 1.5_f32.to_bits();
+    let offset_frame = DirectionalFrame {
+        uniforms: offset,
+        matrices: frame.matrices.clone(),
+    };
+    assert_eq!(directional_visibility_in(&offset_frame, &atlas, 1, 12.0), 1.0);
+    assert_eq!(
+        atlas.take_layer_reads()[7],
+        9,
+        "the same cascade's layer was sampled, only the reference moved"
+    );
 }
