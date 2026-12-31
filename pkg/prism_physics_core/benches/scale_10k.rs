@@ -138,7 +138,7 @@ fn print_island_report(world: &mut PhysicsWorld) {
     let mut scratch = DetectionScratch::new();
     detect_contacts_into(world, &mut scratch);
     let manifolds = scratch.manifolds().to_vec();
-    let mut view = world.bodies.solver_view_mut();
+    let view = world.bodies.solver_view_mut();
     let constraints = ContactConstraint::build(&view, &manifolds);
     let islands = SolveIslands::build_with_ragdolls(&view, &constraints, &[], &[]);
     let active: Vec<usize> = (0..islands.island_count()).collect();
