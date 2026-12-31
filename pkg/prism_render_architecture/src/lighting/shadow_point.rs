@@ -193,6 +193,60 @@ pub fn point_near_plane(far: f32) -> f32 {
     (far * POINT_SHADOW_NEAR_RATIO).max(1.0e-3)
 }
 
+/// Far plane for a point or spot light with a declared range.
+///
+/// A non-positive or non-finite range means "no window": the light reaches the
+/// default far plane instead of switching shadows off, because a range-less
+/// emitter still lights the scene.
+#[must_use]
+pub fn punctual_far_plane(range: f32) -> f32 {
+    if range.is_finite() && range > 0.0 {
+        range
+    } else {
+        POINT_SHADOW_DEFAULT_FAR
+    }
+}
+
+/// Spot cone cosines recovered from the shader's window parameters.
+///
+/// The direct-light shader evaluates a spot as
+/// `cone = clamp(dot(axis, -to_light) * spot_scale + spot_offset, 0, 1)`, i.e. a
+/// linear ramp from `1` at `cos(inner)` to `0` at `cos(outer)`. Inverting that
+/// ramp gives the two cosines a shadow fit needs:
+///
+/// ```text
+/// spot_scale  = 1 / (cos_inner - cos_outer)
+/// spot_offset = -cos_outer / (cos_inner - cos_outer)
+/// cos_inner   = (1 - spot_offset) / spot_scale
+/// cos_outer   = -spot_offset / spot_scale
+/// ```
+///
+/// Returns `(cos_inner, cos_outer)` with `cos_inner > cos_outer`. `None` when
+/// the scale is zero (an omnidirectional point light), non-finite, or the pair
+/// does not describe a cone — a fit built from a degenerate ramp would produce
+/// a 0° or 180° frustum and silently unshadow the light.
+#[must_use]
+pub fn spot_cone_cosines(spot_scale: f32, spot_offset: f32) -> Option<(f32, f32)> {
+    if !spot_scale.is_finite() || !spot_offset.is_finite() || spot_scale <= 0.0 {
+        return None;
+    }
+    let cos_inner = ((1.0 - spot_offset) / spot_scale).clamp(-1.0, 1.0);
+    let cos_outer = (-spot_offset / spot_scale).clamp(-1.0, 1.0);
+    // For a positive scale the two are always `1 / scale` apart before the
+    // clamp, so this guard is defensive: it exists so a future non-linear ramp
+    // cannot slip through as a cone with no core.
+    if cos_inner.is_nan() || cos_outer.is_nan() || cos_inner <= cos_outer {
+        return None;
+    }
+    // A cone wider than the face frustum cannot be represented by one
+    // perspective layer; the planner has to reject or split it rather than
+    // render a map that covers less than the light.
+    if cos_outer >= 1.0 {
+        return None;
+    }
+    Some((cos_inner, cos_outer))
+}
+
 /// Projects `point` into the cube face that covers it.
 ///
 /// Returns `None` when the point coincides with the light, when either input is

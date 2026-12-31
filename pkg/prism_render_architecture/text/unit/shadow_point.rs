@@ -8,7 +8,8 @@
 use crate::lighting::shadow_area::Occluder;
 use crate::lighting::shadow_point::{
     CubeFace, POINT_SHADOW_FACE_COUNT, PointFaceProjection, point_face_projection,
-    point_near_plane, point_shadow_bias, point_visibility_reference,
+    point_near_plane, point_shadow_bias, point_visibility_reference, punctual_far_plane,
+    spot_cone_cosines,
 };
 
 fn occluder(min: [f32; 3], max: [f32; 3]) -> Occluder {
@@ -300,4 +301,63 @@ fn a_projection_round_trips_through_the_face_centre() {
         assert!((uv[0] - 0.5).abs() <= 1.0e-6);
         assert!((uv[1] - 0.5).abs() <= 1.0e-6);
     }
+}
+
+#[test]
+fn a_spot_cone_inverts_the_shader_ramp_exactly() {
+    // The direct-light shader ramps `dot * scale + offset` from 0 at the outer
+    // angle to 1 at the inner one; the two values below are what a 20° inner /
+    // 25° outer spot compiles to.
+    let cos_inner = 0.9_f32;
+    let cos_outer = 0.8_f32;
+    let scale = 1.0 / (cos_inner - cos_outer);
+    let offset = -cos_outer * scale;
+    let (inner, outer) = spot_cone_cosines(scale, offset).expect("a real ramp inverts");
+    assert!((inner - cos_inner).abs() <= 1.0e-5);
+    assert!((outer - cos_outer).abs() <= 1.0e-5);
+    assert!(inner > outer);
+}
+
+#[test]
+fn a_degenerate_spot_ramp_has_no_cone() {
+    // An omnidirectional point light carries `spot_scale == 0`.
+    assert_eq!(spot_cone_cosines(0.0, -1.0), None);
+    assert_eq!(spot_cone_cosines(-1.0, -1.0), None);
+    assert_eq!(spot_cone_cosines(f32::NAN, 0.0), None);
+    assert_eq!(spot_cone_cosines(1.0, f32::INFINITY), None);
+    // A 90° ramp with a needle inner cone is still a cone: the shader turns
+    // the light off exactly at the face axis' horizon.
+    let (inner, outer) = spot_cone_cosines(1.0, 0.0).expect("a 90 degree cone is valid");
+    assert!((inner - 1.0).abs() <= 1.0e-6);
+    assert!(outer.abs() <= 1.0e-6);
+    // A ramp whose outer cosine is above 1 has no cutoff at all; one
+    // perspective layer cannot cover it.
+    assert_eq!(spot_cone_cosines(1.0, -2.0), None);
+    // A ramp that reaches 1 beyond the axis saturates its inner cosine at 1:
+    // the spot has a hard core instead of a soft inner edge. That is a valid
+    // cone, not a degenerate one.
+    let (inner, outer) = spot_cone_cosines(1.0, -0.5).expect("a saturated ramp is a cone");
+    assert!((inner - 1.0).abs() <= 1.0e-6);
+    assert!((outer - 0.5).abs() <= 1.0e-6);
+}
+
+#[test]
+fn a_wide_spot_cone_keeps_a_negative_outer_cosine() {
+    // A 120° spot has cos_outer = -0.5; that is still a cone and must not be
+    // clamped into a hemisphere-sized frustum silently.
+    let cos_inner = 0.0_f32;
+    let cos_outer = -0.5_f32;
+    let scale = 1.0 / (cos_inner - cos_outer);
+    let offset = -cos_outer * scale;
+    let (inner, outer) = spot_cone_cosines(scale, offset).expect("wide cones invert");
+    assert!((inner - cos_inner).abs() <= 1.0e-5);
+    assert!((outer - cos_outer).abs() <= 1.0e-5);
+}
+
+#[test]
+fn the_far_plane_falls_back_only_for_a_missing_range() {
+    assert!((punctual_far_plane(12.0) - 12.0).abs() <= 1.0e-6);
+    assert_eq!(punctual_far_plane(0.0), crate::lighting::shadow_point::POINT_SHADOW_DEFAULT_FAR);
+    assert_eq!(punctual_far_plane(-3.0), crate::lighting::shadow_point::POINT_SHADOW_DEFAULT_FAR);
+    assert_eq!(punctual_far_plane(f32::NAN), crate::lighting::shadow_point::POINT_SHADOW_DEFAULT_FAR);
 }
