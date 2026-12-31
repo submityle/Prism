@@ -40,6 +40,8 @@ const SAVE_KEY: &str = "material:save";
 const SAVE_XML_KEY: &str = "material:save-xml";
 const VALIDATE_KEY: &str = "material:validate";
 const PUBLISH_KEY: &str = "material:publish";
+/// Action key that writes a one-line asset report into the panel status.
+const REPORT_KEY: &str = "material:report";
 /// Action keys selecting the panel's body projection. The views are
 /// presentation state only: switching never edits the document.
 const VIEW_LAYERS_KEY: &str = "material:view:layers";
@@ -732,6 +734,103 @@ impl MaterialLayerStackPanel {
             .remove_layer(id)
             .map_err(|error| error.to_string())?;
         self.status = format!("removed layer {id}");
+        Ok(())
+    }
+
+    /// Inserts a layer immediately above or below `id`.
+    ///
+    /// The new layer copies its neighbour's surface, interface refractive
+    /// indices, medium and roughness, which is what "insert here" means when
+    /// the author is splitting an existing stack. Its id comes from
+    /// [`unique_layer_id`], so repeated inserts never collide, and the insert
+    /// goes through the workbench edit path (revision, dirty fence, undo).
+    fn insert_relative(&mut self, id: &str, below: bool) -> Result<(), String> {
+        let stack = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?;
+        let index = stack
+            .layer_index(id)
+            .ok_or_else(|| format!("unknown layer {id}"))?;
+        let neighbour = stack.layer(id).map_err(|error| error.to_string())?;
+        let surface = neighbour.surface();
+        let (eta_a, eta_b) = neighbour.interface();
+        let (absorption, thickness) = neighbour.medium();
+        let roughness = neighbour.interface_roughness();
+        let at = if below { index + 1 } else { index };
+        let new_id = unique_layer_id(&stack, "layer");
+        let spec = LayerSpec::new(&new_id, surface, eta_a, eta_b, absorption, thickness)
+            .map_err(|error| error.to_string())?;
+        let mut draft = stack;
+        draft
+            .insert_layer(at, spec)
+            .map_err(|error| error.to_string())?;
+        if roughness != 0.0 {
+            draft
+                .set_parameter(
+                    &new_id,
+                    LayerParameter::InterfaceRoughness,
+                    LayerParameterValue::Scalar(roughness),
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        let configured = draft
+            .layer(&new_id)
+            .map_err(|error| error.to_string())?
+            .clone();
+        let revision = self
+            .workbench
+            .insert_layer(at, configured)
+            .map_err(|error| error.to_string())?;
+        let selection = self.workbench.select_layer(&new_id);
+        self.status = match selection {
+            Ok(()) => format!(
+                "inserted layer {new_id} {} {id} (revision {revision})",
+                if below { "below" } else { "above" }
+            ),
+            Err(error) => format!(
+                "inserted layer {new_id} at revision {revision}, but selection failed: {error}"
+            ),
+        };
+        Ok(())
+    }
+
+    /// Writes a one-line asset report for the current revision into the status.
+    ///
+    /// The report is read-only: it re-derives the preview, the recorded
+    /// validation verdict and the XML size, and never bumps the revision, the
+    /// dirty fence or a stored validation report. It exists so an author can
+    /// copy one line into a submission ticket without opening three views.
+    fn report(&mut self) -> Result<(), String> {
+        let view = self
+            .workbench
+            .view(&self.profile)
+            .map_err(|error| error.to_string())?;
+        let xml_bytes = self.export_xml().map_err(|error| error.to_string())?.len();
+        let validation = match self.validation.as_ref() {
+            Some(report) => format!("{:?}", report.status),
+            None => "not run".to_owned(),
+        };
+        let stale = match self.validated_revision {
+            Some(revision) if revision != view.revision => " (stale)",
+            _ => "",
+        };
+        self.status = format!(
+            "report: {name} rev={revision} layers={layers} film={film} \
+             validation={validation}{stale} decision={decision:?} admitted={admitted} \
+             hash={hash:016x} xml={xml_bytes}B",
+            name = view.name,
+            revision = view.revision,
+            layers = view.layer_count,
+            film = film_spectrum_label(view.film_spectrum),
+            decision = view.preview.decision,
+            admitted = view.preview.admitted,
+            hash = self
+                .preview()
+                .ok()
+                .and_then(|preview| preview.program.as_ref().map(|program| program.hash().get()))
+                .unwrap_or(0),
+        );
         Ok(())
     }
 
@@ -1741,6 +1840,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             (SAVE_XML_KEY, "Save XML", 88.0),
             (VALIDATE_KEY, "Validate", 88.0),
             (PUBLISH_KEY, "Publish", 80.0),
+            (REPORT_KEY, "Report", 80.0),
         ] {
             toolbar = toolbar.child(button(key, label, width));
             bindings.push((key.to_owned(), UiTrigger::Activate));
@@ -1921,6 +2021,11 @@ impl DesktopPanel for MaterialLayerStackPanel {
             if layer.index + 1 < view.layer_count {
                 let key = action_key(&layer.id, "down");
                 buttons = buttons.child(button(&key, "Move down", 84.0));
+                bindings.push((key, UiTrigger::Activate));
+            }
+            for (suffix, label) in [("insert-above", "Add ^"), ("insert-below", "Add v")] {
+                let key = action_key(&layer.id, suffix);
+                buttons = buttons.child(button(&key, label, 60.0));
                 bindings.push((key, UiTrigger::Activate));
             }
             let key = action_key(&layer.id, "roughness-down");
@@ -2222,6 +2327,11 @@ impl DesktopPanel for MaterialLayerStackPanel {
             SaveXml,
             Validate,
             Publish(Option<PathBuf>),
+            Report,
+            InsertRelative {
+                id: String,
+                below: bool,
+            },
             Select(String),
             MoveUp(String),
             MoveDown(String),
@@ -2273,6 +2383,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             SAVE_XML_KEY => Action::SaveXml,
             VALIDATE_KEY => Action::Validate,
             PUBLISH_KEY => Action::Publish(None),
+            REPORT_KEY => Action::Report,
             VIEW_LAYERS_KEY => Action::View(MaterialPanelView::Layers),
             VIEW_GRAPH_KEY => Action::View(MaterialPanelView::Graph),
             VIEW_MEDIUM_KEY => Action::View(MaterialPanelView::Medium),
@@ -2364,6 +2475,14 @@ impl DesktopPanel for MaterialLayerStackPanel {
                             "roughness-down" => Action::RoughnessDown(id.to_owned()),
                             "roughness-up" => Action::RoughnessUp(id.to_owned()),
                             "remove" => Action::Remove(id.to_owned()),
+                            "insert-above" => Action::InsertRelative {
+                                id: id.to_owned(),
+                                below: false,
+                            },
+                            "insert-below" => Action::InsertRelative {
+                                id: id.to_owned(),
+                                below: true,
+                            },
                             _ => {
                                 if let Some(name) = suffix.strip_prefix("param:") {
                                     if name.is_empty() || parameter_by_name(name).is_none() {
@@ -2481,6 +2600,8 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Action::MoveDown(id) => self.move_layer(&id, false),
             Action::RoughnessDown(id) => self.adjust_roughness(&id, -ROUGHNESS_STEP),
             Action::RoughnessUp(id) => self.adjust_roughness(&id, ROUGHNESS_STEP),
+            Action::Report => self.report(),
+            Action::InsertRelative { id, below } => self.insert_relative(&id, below),
             Action::Remove(id) => self.remove(&id),
             Action::ExteriorDeclare => self.declare_exterior(),
             Action::ExteriorClear => self.clear_exterior(),

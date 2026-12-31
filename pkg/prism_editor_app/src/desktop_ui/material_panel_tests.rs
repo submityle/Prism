@@ -2879,3 +2879,113 @@ fn material_panel_graph_and_medium_edits_are_reachable_at_900px() {
     let text = view_text(&panel.build().unwrap());
     assert!(text.contains("thickness=0.250 scattering=0.000 [+/-]"), "{text}");
 }
+
+#[test]
+fn material_panel_inserts_a_neighbour_layer_and_reports_its_revision() {
+    let mut ui = ui();
+    ui.mount_native_panel("material", "Material", Box::new(panel()))
+        .unwrap();
+
+    // Insert below the coat: the new layer lands between coat and base and
+    // copies the neighbour's optics, which is what "split this interface"
+    // means while authoring.
+    click(&mut ui, "material:layer:coat:insert-below");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        let stack = panel.layer_stack().unwrap();
+        let ids: Vec<_> = stack.layers().iter().map(LayerSpec::id).collect();
+        assert_eq!(ids, ["coat", "layer", "base"]);
+        let inserted = stack.layer("layer").unwrap();
+        assert_eq!(inserted.interface(), (1.0, 1.5));
+        assert_eq!(inserted.medium(), ([0.1, 0.2, 0.3], 0.25));
+        assert_eq!(inserted.surface(), surface(4, 11));
+        assert_eq!(panel.workbench().selected_layer(), Some("layer"));
+        assert_eq!(panel.workbench().revision(), 1);
+        assert!(panel.workbench().is_dirty());
+        assert_eq!(
+            panel.status(),
+            "inserted layer layer below coat (revision 1)"
+        );
+    }
+
+    // Insert above the same neighbour: the id generator never reuses `layer`.
+    click(&mut ui, "material:layer:coat:insert-above");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        let stack = panel.layer_stack().unwrap();
+        let ids: Vec<_> = stack.layers().iter().map(LayerSpec::id).collect();
+        assert_eq!(ids, ["layer-2", "coat", "layer", "base"]);
+        assert_eq!(panel.workbench().selected_layer(), Some("layer-2"));
+        assert_eq!(panel.workbench().revision(), 2);
+        assert_eq!(
+            panel.status(),
+            "inserted layer layer-2 above coat (revision 2)"
+        );
+    }
+
+    // Both inserts are ordinary edits: undo walks them back one at a time.
+    ui.key(DesktopKey::Undo).unwrap();
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        let stack = panel.layer_stack().unwrap();
+        let ids: Vec<_> = stack.layers().iter().map(LayerSpec::id).collect();
+        assert_eq!(ids, ["coat", "layer", "base"]);
+        assert_eq!(panel.workbench().revision(), 3);
+    }
+}
+
+#[test]
+fn material_panel_report_summarizes_the_revision_without_editing_it() {
+    let mut ui = ui();
+    ui.mount_native_panel("material", "Material", Box::new(panel()))
+        .unwrap();
+
+    click(&mut ui, "material:report");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        let status = panel.status();
+        assert!(status.starts_with("report: stack "), "{status}");
+        for needle in [
+            "rev=0",
+            "layers=2",
+            "film=three-channel",
+            "validation=not run",
+            "decision=",
+            "admitted=",
+            "hash=",
+            "xml=",
+        ] {
+            assert!(status.contains(needle), "{needle} missing from {status}");
+        }
+        // Read-only: the report never touches the document, its dirty fence or
+        // the recorded validation.
+        assert_eq!(panel.workbench().revision(), 0);
+        assert!(!panel.workbench().is_dirty());
+        assert!(panel.validation().is_none());
+    }
+
+    // A later edit is reflected in the next report, and the report itself never
+    // becomes an undo entry.
+    click(&mut ui, "material:layer:coat:roughness-up");
+    click(&mut ui, "material:report");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        assert!(panel.status().contains("rev=1"), "{}", panel.status());
+        assert!(panel.status().contains("layers=2"), "{}", panel.status());
+        ui.key(DesktopKey::Undo).unwrap();
+    }
+    let panel = ui
+        .native_panel::<MaterialLayerStackPanel>("material")
+        .unwrap();
+    assert_eq!(panel.workbench().revision(), 2);
+}
