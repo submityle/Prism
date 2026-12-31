@@ -73,6 +73,7 @@ pub mod change_observers;
 mod change_observers_tests;
 pub mod command;
 pub mod component;
+pub mod component_codec;
 pub mod component_hooks;
 #[cfg(test)]
 mod component_hooks_tests;
@@ -124,6 +125,7 @@ pub mod prelude {
     pub use crate::change_observers::ChangeContext;
     pub use crate::command::{ChildBuilder, CommandQueue, Commands};
     pub use crate::component::Component;
+    pub use crate::component_codec::{CanonicalCodecError, ComponentCodec};
     pub use crate::component_hooks::{ComponentHook, ComponentHooks, HookContext};
     pub use crate::culling::{ChunkCullStats, Frustum, Plane};
     pub use crate::entity::Entity;

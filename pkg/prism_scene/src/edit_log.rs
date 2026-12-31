@@ -1397,6 +1397,18 @@ impl SceneEditState {
         self.values.get(&(instance, component)).map(Vec::as_slice)
     }
 
+    /// Every component-value slot, ascending by `(instance, component)`.
+    ///
+    /// The fold target is a `BTreeMap`, so this order is the map's own total
+    /// order: two states holding the same slots iterate identically regardless of
+    /// the order they were built in. Borrowing the bytes keeps a replay report
+    /// free of copies; a caller that needs to keep them clones.
+    pub fn values(&self) -> impl Iterator<Item = (u64, u64, &[u8])> {
+        self.values
+            .iter()
+            .map(|(&(instance, component), bytes)| (instance, component, bytes.as_slice()))
+    }
+
     /// The override-set bytes of one instance, if present.
     #[must_use]
     pub fn overrides(&self, instance: u64) -> Option<&[u8]> {

@@ -16,6 +16,7 @@ use core::alloc::Layout;
 use core::any::{type_name, TypeId};
 
 use crate::collections::HashMap;
+use crate::component_codec::ComponentCodec;
 use crate::component_hooks::ComponentHooks;
 use crate::storage::SharedValue;
 
@@ -40,6 +41,35 @@ pub trait Component: Send + Sync + 'static {
     /// new-id branch of [`Components::register`].
     #[inline]
     fn install_storage_glue(_components: &mut Components, _id: ComponentId) {}
+
+    /// The canonical byte spelling of this value, or `None` when the type
+    /// declares no encoding.
+    ///
+    /// Encoding is opt-in: the default `None` keeps every existing component
+    /// type opaque, so adding this method never changes how a type is stored,
+    /// moved, hashed or compared. A type that overrides it promises two things
+    /// (see [`crate::component_codec`]):
+    ///
+    /// 1. **Uniqueness** — two equal values produce identical bytes, and two
+    ///    different values produce different bytes. Equal values that spell
+    ///    differently (padding, pointer identity, hash-map iteration order)
+    ///    are a bug in the hook, because a decoder cannot tell them apart.
+    /// 2. **Determinism** — the bytes depend on the value alone, not on the
+    ///    world, the allocator, the thread, or the order values were created in.
+    ///
+    /// Returning `None` for a *particular* value is allowed and meaningful: it
+    /// says "this value cannot be written to a record" (for example a value
+    /// holding a non-finite float). A caller sees that as
+    /// [`CanonicalCodecError::NotEncodable`](crate::component_codec::CanonicalCodecError::NotEncodable)
+    /// rather than as silent non-reproducibility.
+    ///
+    /// The encoder is only half of a codec; the matching decoder is supplied to
+    /// [`Components::register_canonical_codec`]. A type that overrides this hook
+    /// without registering a decoder has an encoder nothing can read back.
+    #[inline]
+    fn encode_canonical(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// How a component type is physically stored.
@@ -383,6 +413,14 @@ pub struct Components {
     /// Set once any required-component edge is declared, letting the structural
     /// paths skip required-component expansion in the common case.
     required_registered: bool,
+    /// Canonical codecs, ascending by component id so lookups are a binary
+    /// search and every iteration order is deterministic. Empty until a type
+    /// opts in through [`Components::register_canonical_codec`] or the
+    /// reflection bridge, which is why encoding costs nothing by default.
+    ///
+    /// Crate-visible because the codec operations live in
+    /// [`crate::component_codec`]; nothing outside the crate can observe it.
+    pub(crate) codecs: Vec<(ComponentId, ComponentCodec)>,
 }
 
 impl Components {
@@ -395,6 +433,7 @@ impl Components {
             hooks_registered: false,
             direct_required: HashMap::default(),
             required_registered: false,
+            codecs: Vec::new(),
         }
     }
 

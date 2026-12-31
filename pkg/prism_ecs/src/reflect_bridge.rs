@@ -202,6 +202,12 @@ impl World {
             .ops
             .insert(stable, ReflectComponentOps::of::<T>(component));
         self.reflect.by_component.insert(component, stable);
+        // A reflected type is reconstructible from bytes by construction — the
+        // schema that serializes it also parses it back — so it earns a
+        // canonical codec for free. A codec registered *before* this call is
+        // left alone: a hand-written encoding is more specific than the derived
+        // one and must not be silently downgraded.
+        crate::component_codec::install_reflect_codec::<T>(self.components_mut(), component);
         stable
     }
 
