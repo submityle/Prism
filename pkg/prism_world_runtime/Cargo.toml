@@ -58,6 +58,13 @@ streaming_tick = ["std", "prism_world/scene_host"]
 # otherwise needs neither, and because naming the adapter without a frame driver
 # is not useful.
 world_frame = ["streaming_tick", "dep:prism_scene", "dep:prism_world_frame"]
+# The frame residency stage's real backend over the HLOD proxy provider
+# (`FrameResidencyHost`): acquire loads a proxy, publish mirrors the displayed
+# level, release defers a payload another owner still holds. Opt-in for the same
+# reason as `world_frame` — naming the adapter without the frame crate is not
+# useful — but it deliberately does not imply `world_frame`, because driving the
+# stage needs no world frame driver.
+frame_residency = ["dep:prism_world_frame"]
 # Cross-tile navigation hosting over `prism_world_terrain` grids: caches one grid
 # per tile, chains the per-tile searches across measured seams, and turns a missing
 # grid into a recorded load demand. Off by default because it pulls the terrain

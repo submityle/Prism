@@ -50,6 +50,13 @@ pub use hlod_provider::{
     HlodProxyProvider, HlodProxyReadError, HlodProxyReader, HlodResidencyError,
     HlodResidencyProvider, HlodResidentGeometry, HlodUnloadDrain, HlodUnloadOutcome,
 };
+#[cfg(feature = "frame_residency")]
+mod frame_residency_backend;
+#[cfg(feature = "frame_residency")]
+pub use frame_residency_backend::{
+    asset_key, provider_budget_for, residency_key, FrameResidencyBackend, FrameResidencyCounters,
+    FrameResidencyError, FrameResidencyHost, FrameResidencyHostError, VisibleSlot,
+};
 mod sdf_local_volume;
 pub use sdf_local_volume::{WorldSdfLocalVolume, WorldSdfLocalVolumeError};
 mod sdf_objects;
@@ -241,6 +248,9 @@ mod asset_container_provider_tests;
 mod carve_bridge_tests;
 #[cfg(all(test, feature = "std"))]
 mod file_provider_tests;
+#[cfg(all(test, feature = "frame_residency"))]
+#[path = "../text/unit/frame_residency_backend.rs"]
+mod frame_residency_backend_tests;
 #[cfg(all(test, feature = "gpu_proxy"))]
 mod gpu_proxy_cell_host_tests;
 #[cfg(test)]
