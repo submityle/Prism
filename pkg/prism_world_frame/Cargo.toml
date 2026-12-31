@@ -87,3 +87,7 @@ required-features = ["physics"]
 name = "region_stage"
 path = "text/unit/region_stage.rs"
 required-features = ["region"]
+
+[[test]]
+name = "residency_stage"
+path = "text/unit/residency_stage.rs"

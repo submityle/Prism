@@ -100,6 +100,7 @@ mod error;
 #[cfg(feature = "region")]
 pub mod region_stage;
 mod report;
+pub mod residency_stage;
 mod stage;
 mod traits;
 
@@ -124,6 +125,11 @@ pub use report::{
     WorldFramePhysicsSummary, WorldFrameReport, WorldFrameResidencySummary,
     WorldFrameSimulationSummary, WorldFrameStreamingSummary, WorldFrameSubStep, WorldFrameTail,
     WorldFrameTailSkip,
+};
+pub use residency_stage::{
+    ResidencyBackend, ResidencyDemand, ResidencyDimension, ResidencyHandle, ResidencyKey,
+    ResidencyLimits, ResidencyPhase, ResidencyRequest, ResidencySnapshot, ResidencySpend,
+    ResidencyStage, ResidencyStageError, ResidencyStageReport, ResidencySwitch, ResidencyUsage,
 };
 pub use stage::WorldFrameStage;
 pub use traits::{
