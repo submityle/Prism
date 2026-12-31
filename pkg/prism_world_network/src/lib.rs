@@ -31,6 +31,7 @@ mod scene_tree_delta;
 mod server_mesh;
 mod session;
 mod session_driver;
+mod terrain_delta;
 mod transport_sim;
 #[cfg(feature = "std")]
 mod udp_transport;
@@ -132,6 +133,15 @@ pub use session_driver::{
     ChunkOutcome, ClientReplica, DriverBudget, DriverBudgetKind, DriverError, ReceiveReport,
     RetractionBatch, SessionDriver, TickOutcome, TickReport, VersionTransition,
     FRAME_TAG_RESIDENCY, FRAME_TAG_RETRACTION, FRAME_TAG_SCENE_TREE, STALL_TICKS,
+};
+pub use terrain_delta::{
+    decode_frame as decode_terrain_frame, encode_frame as encode_terrain_frame, gate_tile,
+    TerrainApplyReport, TerrainAssembly, TerrainBudget, TerrainBudgetKind, TerrainChangeSpan,
+    TerrainChunkAssembler, TerrainDelta, TerrainDeltaChunk, TerrainError, TerrainFrame,
+    TerrainRatio, TerrainResyncRequest, TerrainSampleRun, TerrainSampleWindow, TerrainState,
+    TerrainTick, TerrainTickPlanner, TerrainTileChange, TerrainTileGate, TerrainTileKey,
+    TerrainTileVersion, MAX_TERRAIN_CHUNKS, MAX_TERRAIN_TILE_LEVEL, TERRAIN_FRAME_TAG,
+    TERRAIN_LEGACY_PROTOCOL_VERSIONS, TERRAIN_PROTOCOL_VERSION,
 };
 pub use transport_sim::{
     DeliveryOutcome, DeterministicRng, ImpairmentProfile, PacketSimulator, SimCounters, SimPacket,

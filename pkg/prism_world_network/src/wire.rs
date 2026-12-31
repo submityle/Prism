@@ -16,6 +16,10 @@ use crate::scene_tree_delta::{
     decode_frame as decode_scene_tree_frame, encode_frame as encode_scene_tree_frame,
     SceneTreeBudget, SceneTreeError,
 };
+use crate::terrain_delta::{
+    decode_frame as decode_terrain_frame, encode_frame as encode_terrain_frame, TerrainBudget,
+    TerrainError,
+};
 use crate::{
     AabbI64, AoiSubscription, DeltaEnvelope, GlobalPos, SectorId, SessionId, SubscriptionId,
     TransportPacket, WorldMessage,
@@ -29,6 +33,7 @@ const KIND_UNSUBSCRIBE: u8 = 3;
 const KIND_ACK: u8 = 4;
 const KIND_RESIDENCY: u8 = 5;
 const KIND_SCENE_TREE: u8 = 6;
+const KIND_TERRAIN: u8 = 7;
 pub(crate) const HEADER_BYTES: usize = 4 + 1 + 16 + 8 + 1 + 4;
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
@@ -366,6 +371,8 @@ pub enum WireCodecError {
     Residency(ResidencyError),
     /// The scene tree delta codec rejected the scene tree payload.
     SceneTree(SceneTreeError),
+    /// The terrain delta codec rejected the terrain payload.
+    Terrain(TerrainError),
     /// An allocation failed before any output was published.
     AllocationFailed,
 }
@@ -416,6 +423,11 @@ pub fn encode_packet(packet: &TransportPacket) -> Result<Vec<u8>, WireCodecError
                 KIND_SCENE_TREE,
                 encode_scene_tree_frame(frame, &SceneTreeBudget::TRANSPORT_CEILING)
                     .map_err(WireCodecError::SceneTree)?,
+            ),
+            WorldMessage::Terrain(frame) => (
+                KIND_TERRAIN,
+                encode_terrain_frame(frame, &TerrainBudget::TRANSPORT_CEILING)
+                    .map_err(WireCodecError::Terrain)?,
             ),
         },
         TransportPacket::Ack { .. } => (KIND_ACK, Vec::new()),
@@ -551,6 +563,10 @@ pub fn decode_packet(bytes: &[u8]) -> Result<TransportPacket, WireCodecError> {
         KIND_SCENE_TREE => WorldMessage::SceneTree(
             decode_scene_tree_frame(payload, &SceneTreeBudget::TRANSPORT_CEILING)
                 .map_err(WireCodecError::SceneTree)?,
+        ),
+        KIND_TERRAIN => WorldMessage::Terrain(
+            decode_terrain_frame(payload, &TerrainBudget::TRANSPORT_CEILING)
+                .map_err(WireCodecError::Terrain)?,
         ),
         KIND_ACK if payload.is_empty() => {
             return Ok(TransportPacket::Ack { session, sequence });

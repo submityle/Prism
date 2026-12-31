@@ -103,7 +103,9 @@ fn the_header_field_matrix_rejects_every_illegal_extreme() {
     assert!(decode_packet(&good).is_ok());
 
     // --- kind: 0 and everything past the last defined kind
-    for kind in [0u8, 7, u8::MAX] {
+    // Kind 7 is terrain geometry replication (see `terrain_delta`), so the
+    // first unassigned kind is now 8.
+    for kind in [0u8, 8, u8::MAX] {
         let mut bad = frame.clone();
         bad[OFFSET_KIND] = kind;
         assert_eq!(

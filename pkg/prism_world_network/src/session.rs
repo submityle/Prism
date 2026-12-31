@@ -12,6 +12,7 @@ use core::cell::RefCell;
 
 use crate::residency_delta::ResidencyFrame;
 use crate::scene_tree_delta::SceneTreeFrame;
+use crate::terrain_delta::TerrainFrame;
 use crate::wire::{
     decode_packet, encode_packet, ByteFrameDecoder, ByteTransport, FrameDecodeStatus,
     FrameDecoderError, WireCodecError,
@@ -64,6 +65,9 @@ pub enum WorldMessage {
     /// A scene tree replication frame: a chunked scene-tree delta or a request
     /// for a full snapshot.
     SceneTree(SceneTreeFrame),
+    /// A terrain geometry replication frame: a chunked per-tile delta or a
+    /// request for full replacements of named tiles.
+    Terrain(TerrainFrame),
 }
 
 /// A packet exchanged through a host-provided transport.
@@ -764,9 +768,11 @@ impl Session {
             WorldMessage::Subscribe(_)
             | WorldMessage::Unsubscribe(_)
             | WorldMessage::Residency(ResidencyFrame::ResyncRequest(_))
-            | WorldMessage::SceneTree(SceneTreeFrame::ResyncRequest(_)) => Ok(()),
+            | WorldMessage::SceneTree(SceneTreeFrame::ResyncRequest(_))
+            | WorldMessage::Terrain(TerrainFrame::ResyncRequest(_)) => Ok(()),
             WorldMessage::Residency(ResidencyFrame::DeltaChunk(_))
-            | WorldMessage::SceneTree(SceneTreeFrame::DeltaChunk(_)) => {
+            | WorldMessage::SceneTree(SceneTreeFrame::DeltaChunk(_))
+            | WorldMessage::Terrain(TerrainFrame::DeltaChunk(_)) => {
                 self.authorize_replication_publish()
             }
         }
