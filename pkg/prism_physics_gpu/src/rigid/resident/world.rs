@@ -67,7 +67,7 @@ use crate::context::{GpuContext, GpuFault};
 use crate::xpbd::SoftParams;
 
 use super::error::{LatchedFailure, ResidentRigidError};
-use super::joint::{ResidentJoint, ResidentJointSnapshot, pack_joints};
+use super::joint::{ResidentJoint, ResidentJointSnapshot, articulation_lists, pack_joints};
 use super::layout::{
     COUNTER_ARRAY_LEN, GpuBody, GpuImpulse, GpuJoint, GpuJointImpulse, GpuManifold, GpuParams,
     MAX_POINTS,
@@ -192,6 +192,24 @@ struct JointArgsParams {
     /// `(joint workgroup size, body workgroup size, scan block width, row scan
     /// level count)`.
     workgroups: [u32; 4],
+}
+
+/// Uniform parameters of the articulation stage, mirroring
+/// `ArticulationParams` in `resident_rigid_articulation.wgsl`.
+///
+/// The sleep thresholds are copied from the world parameters rather than shared
+/// with them because the articulation kernels bind their own group: the body
+/// array and the joint table they need are not part of any existing group that
+/// also carries the sleep constants. The configuration is immutable after
+/// construction, so the two copies cannot drift.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct ArticulationParams {
+    /// `(body count, body capacity, island count, joint count)`.
+    counts: [u32; 4],
+    /// `(frame duration, sleep linear velocity squared, sleep angular velocity
+    /// squared, sleep time)`.
+    info: [f32; 4],
 }
 
 ///
@@ -491,6 +509,29 @@ fn joint_layout(device: &Device, label: &str) -> BindGroupLayout {
     })
 }
 
+/// The bind-group layout the articulation kernels share.
+///
+/// One uniform block plus seven storage buffers: the bodies, the joint table, the
+/// per-body incident-joint slab and its offsets, the per-island body slab and its
+/// offsets, and the wake-request table. The bodies buffer is the same allocation
+/// the contact and joint groups bind, and the joint table is the same immutable
+/// allocation the joint group reads; neither group needs to know about the other.
+fn articulation_layout(device: &Device, label: &str) -> BindGroupLayout {
+    device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[
+            buffer_entry(0, BufferBindingType::Uniform),
+            buffer_entry(1, BufferBindingType::Storage { read_only: false }),
+            buffer_entry(2, BufferBindingType::Storage { read_only: true }),
+            buffer_entry(3, BufferBindingType::Storage { read_only: true }),
+            buffer_entry(4, BufferBindingType::Storage { read_only: true }),
+            buffer_entry(5, BufferBindingType::Storage { read_only: true }),
+            buffer_entry(6, BufferBindingType::Storage { read_only: true }),
+            buffer_entry(7, BufferBindingType::Storage { read_only: false }),
+        ],
+    })
+}
+
 /// Builds a compute-visible buffer binding layout entry for `binding`.
 fn buffer_entry(binding: u32, ty: BufferBindingType) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
@@ -557,6 +598,9 @@ struct Pipelines {
     /// Kept alive so the joint gate pipeline it produced stays valid.
     #[expect(dead_code, reason = "kept alive so its pipeline stays valid")]
     joint_args_module: ShaderModule,
+    /// Kept alive so the articulation pipelines it produced stay valid.
+    #[expect(dead_code, reason = "kept alive so its pipelines stay valid")]
+    articulation_module: ShaderModule,
 
     reset_scratch: ComputePipeline,
     capture_frame_pose: ComputePipeline,
@@ -589,6 +633,10 @@ struct Pipelines {
     joint_relax: ComputePipeline,
     joint_apply_position: ComputePipeline,
     joint_apply: ComputePipeline,
+
+    articulation_tick: ComputePipeline,
+    articulation_wake: ComputePipeline,
+    articulation_promote: ComputePipeline,
 
     clear_bounds: ComputePipeline,
     build_bounds: ComputePipeline,
@@ -645,6 +693,16 @@ pub struct GpuResidentRigidWorld {
     /// `joint_slots * JOINT_ROWS * 2`: every joint contributes its row set once
     /// to each of its two bodies.
     joint_row_capacity: u32,
+    /// Number of joint-connected islands the articulation stage tracks. One per
+    /// joint-connected component of the immutable joint table, so an unjointed
+    /// body is an island of one.
+    island_count: u32,
+    /// Per-island body slab, ascending body index within each island and islands
+    /// in ascending smallest-body order. Kept host-side so [`Self::island_bodies`]
+    /// can describe the decomposition without a readback.
+    island_bodies: Vec<u32>,
+    /// `island_count + 1` slab boundaries into [`Self::island_bodies`].
+    island_offsets: Vec<u32>,
     /// Number of leaves in the hierarchy (equal to the body count).
     leaf_count: u32,
     /// Number of interior hierarchy nodes.
@@ -684,6 +742,16 @@ pub struct GpuResidentRigidWorld {
     joint_row_tails: Buffer,
     /// Per-body number of incident joints, for the row-set relaxation.
     joint_fanout: Buffer,
+    /// The articulation kernels' parameter block: counts and sleep thresholds.
+    articulation_params: Buffer,
+    /// Per-body incident-joint slab, ascending joint index per body.
+    body_joints: Buffer,
+    /// `body_count + 1` slab boundaries into `body_joints`.
+    body_joint_offsets: Buffer,
+    /// Per-island body slab, the connectivity the articulation passes walk.
+    component_bodies: Buffer,
+    /// `island_count + 1` slab boundaries into `component_bodies`.
+    component_offsets: Buffer,
     /// Per-leaf candidate-pair histogram, scanned into slab offsets.
     leaf_counts: Buffer,
     /// Per-body incidence histogram, scanned into slab offsets.
@@ -728,6 +796,8 @@ pub struct GpuResidentRigidWorld {
     bg_bbox: BindGroup,
     /// Bind group over the joint table, its impulses and its row table.
     bg_joint: BindGroup,
+    /// Bind group over the articulation stage's sleep state and connectivity.
+    bg_articulation: BindGroup,
 
     /// The per-leaf pair histogram scan.
     leaf_scan: ScanChain,
@@ -813,6 +883,14 @@ impl GpuResidentRigidWorld {
         // bind group total even when the feature is off; nothing dispatches over
         // it, so the cost is 176 bytes of unused device storage and no work.
         let joint_slots = config.joint_capacity.max(1);
+
+        // The articulation stage's connectivity: the joint-connected islands the
+        // sleep and wake decisions are taken over, and the per-body incident-joint
+        // slab the quiet test reads. Both are properties of the immutable joint
+        // table, baked once here so no device pass has to re-derive them.
+        let articulation = articulation_lists(&packed_joints, body_count);
+        let island_count = u32::try_from(articulation.component_offsets.len().saturating_sub(1))
+            .map_err(|_| ResidentRigidError::TooManyBodies { bodies: count })?;
 
         // The per-body scratch arrays carry one extra lane. The incidence scan
         // needs a zero sentinel past the last body to turn a histogram into slab
@@ -1012,6 +1090,73 @@ impl GpuResidentRigidWorld {
             "resident-rigid-joint-pairs",
             u64::from(joint_row_capacity) * IMPULSE_BYTES,
         );
+        // The articulation stage's own tables. They are immutable once written —
+        // the connectivity is a property of the joint table, which never changes —
+        // so they are sized from the baked lists and seeded with them, with a
+        // one-element floor to keep every binding non-empty when a scene has no
+        // joints at all.
+        let articulation_params_value = ArticulationParams {
+            counts: [body_count, body_capacity, island_count, joint_count],
+            info: [
+                config.time_step,
+                config.sleep_linear_velocity * config.sleep_linear_velocity,
+                config.sleep_angular_velocity * config.sleep_angular_velocity,
+                config.sleep_time,
+            ],
+        };
+        let articulation_params = buffer::uniform(
+            &device,
+            "resident-rigid-articulation-params",
+            &articulation_params_value,
+        );
+        let body_joints_buf = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-body-joints",
+            (articulation.body_joints.len().max(1) as u64) * 4,
+        );
+        if !articulation.body_joints.is_empty() {
+            queue.write_buffer(
+                &body_joints_buf,
+                0,
+                bytemuck::cast_slice(&articulation.body_joints),
+            );
+        }
+        let body_joint_offsets = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-body-joint-offsets",
+            (articulation.body_joint_offsets.len().max(1) as u64) * 4,
+        );
+        if !articulation.body_joint_offsets.is_empty() {
+            queue.write_buffer(
+                &body_joint_offsets,
+                0,
+                bytemuck::cast_slice(&articulation.body_joint_offsets),
+            );
+        }
+        let component_bodies = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-component-bodies",
+            (articulation.component_bodies.len().max(1) as u64) * 4,
+        );
+        if !articulation.component_bodies.is_empty() {
+            queue.write_buffer(
+                &component_bodies,
+                0,
+                bytemuck::cast_slice(&articulation.component_bodies),
+            );
+        }
+        let component_offsets = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-component-offsets",
+            (articulation.component_offsets.len().max(1) as u64) * 4,
+        );
+        if !articulation.component_offsets.is_empty() {
+            queue.write_buffer(
+                &component_offsets,
+                0,
+                bytemuck::cast_slice(&articulation.component_offsets),
+            );
+        }
         let leaf_counts = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-leaf-counts",
@@ -1150,9 +1295,16 @@ impl GpuResidentRigidWorld {
             immediate_size: 0,
         });
         let joint_bind_layout = joint_layout(&device, "resident-rigid-joint-layout");
+        let articulation_bind_layout =
+            articulation_layout(&device, "resident-rigid-articulation-layout");
         let joint_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("resident-rigid-joint-pipeline-layout"),
             bind_group_layouts: &[Some(&joint_bind_layout)],
+            immediate_size: 0,
+        });
+        let articulation_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("resident-rigid-articulation-pipeline-layout"),
+            bind_group_layouts: &[Some(&articulation_bind_layout)],
             immediate_size: 0,
         });
 
@@ -1195,6 +1347,12 @@ impl GpuResidentRigidWorld {
             label: Some("prism_resident_rigid_joint_args"),
             source: ShaderSource::Wgsl(
                 include_str!("../../shaders/resident_rigid_joint_args.wgsl").into(),
+            ),
+        });
+        let articulation_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("prism_resident_rigid_articulation"),
+            source: ShaderSource::Wgsl(
+                include_str!("../../shaders/resident_rigid_articulation.wgsl").into(),
             ),
         });
 
@@ -1417,6 +1575,27 @@ impl GpuResidentRigidWorld {
                 "resident-joint-apply",
                 "joint_apply",
             ),
+            articulation_tick: compile(
+                &device,
+                &articulation_module,
+                &articulation_pl_layout,
+                "resident-articulation-tick",
+                "articulation_tick",
+            ),
+            articulation_wake: compile(
+                &device,
+                &articulation_module,
+                &articulation_pl_layout,
+                "resident-articulation-wake",
+                "articulation_wake",
+            ),
+            articulation_promote: compile(
+                &device,
+                &articulation_module,
+                &articulation_pl_layout,
+                "resident-articulation-promote",
+                "articulation_promote",
+            ),
             clear_bounds: compile(
                 &device,
                 &clear_module,
@@ -1474,6 +1653,7 @@ impl GpuResidentRigidWorld {
             motion_args_module,
             joint_module,
             joint_args_module,
+            articulation_module,
         };
 
         // ---- bind groups ---------------------------------------------------
@@ -1658,6 +1838,20 @@ impl GpuResidentRigidWorld {
                 entry(8, &joint_fanout),
             ],
         });
+        let bg_articulation = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("resident-rigid-articulation-bind"),
+            layout: &articulation_bind_layout,
+            entries: &[
+                entry(0, &articulation_params),
+                entry(1, &bodies_buf),
+                entry(2, &joints_buf),
+                entry(3, &body_joints_buf),
+                entry(4, &body_joint_offsets),
+                entry(5, &component_bodies),
+                entry(6, &component_offsets),
+                entry(7, &wake_flags),
+            ],
+        });
 
         // ---- scans ---------------------------------------------------------
         let leaf_scan = ScanChain::new(
@@ -1711,6 +1905,9 @@ impl GpuResidentRigidWorld {
             joint_capacity: config.joint_capacity,
             joint_slots,
             joint_row_capacity,
+            island_count,
+            island_bodies: articulation.component_bodies.clone(),
+            island_offsets: articulation.component_offsets.clone(),
             leaf_count,
             num_internal,
             params,
@@ -1730,6 +1927,11 @@ impl GpuResidentRigidWorld {
             joint_row_counts,
             joint_row_tails,
             joint_fanout,
+            articulation_params,
+            body_joints: body_joints_buf,
+            body_joint_offsets,
+            component_bodies,
+            component_offsets,
             leaf_counts,
             body_counts,
             body_tails,
@@ -1749,6 +1951,7 @@ impl GpuResidentRigidWorld {
             bg_clear,
             bg_bbox,
             bg_joint,
+            bg_articulation,
             leaf_scan,
             body_scan,
             joint_row_scan,
@@ -1804,6 +2007,29 @@ impl GpuResidentRigidWorld {
         self.joint_row_capacity
     }
 
+    /// The number of islands the articulation stage tracks.
+    ///
+    /// An island is one joint-connected component of the immutable joint table, so
+    /// a body with no incident joint is an island of one and an unjointed world has
+    /// one island per body. Sleeping and waking are decided per island, which is
+    /// what makes a settled articulated scene gate as a whole instead of never.
+    #[must_use]
+    pub fn island_count(&self) -> u32 {
+        self.island_count
+    }
+
+    /// The body indices of one island, ascending.
+    ///
+    /// Returns `None` for an island index at or past [`Self::island_count`]. The
+    /// decomposition is a construction-time property of the joint table, so this
+    /// answers from host state and never reads the device.
+    #[must_use]
+    pub fn island_bodies(&self, island: u32) -> Option<&[u32]> {
+        let first = *self.island_offsets.get(island as usize)? as usize;
+        let last = *self.island_offsets.get(island as usize + 1)? as usize;
+        self.island_bodies.get(first..last)
+    }
+
     /// The number of joint table slots actually allocated: the configured
     /// capacity, or one placeholder slot when the feature is off.
     #[must_use]
@@ -1855,6 +2081,11 @@ impl GpuResidentRigidWorld {
             &self.joint_row_counts,
             &self.joint_row_tails,
             &self.joint_fanout,
+            &self.articulation_params,
+            &self.body_joints,
+            &self.body_joint_offsets,
+            &self.component_bodies,
+            &self.component_offsets,
             &self.leaf_counts,
             &self.body_counts,
             &self.body_tails,
@@ -2146,7 +2377,19 @@ impl GpuResidentRigidWorld {
         // A contact with an awake body wakes its sleeping partner now, before
         // the solver asks whether that partner is movable: waking inside the
         // solve would leave a one-frame window in which a sleeping body is
-        // penetrated and does not respond.
+        // penetrated and does not respond. An articulated partner is reached the
+        // same way, one pass earlier: `articulation_wake` turns "some body of this
+        // island is awake" into a wake request for the whole island, so the joint
+        // rows below never connect an awake body to an asleep one.
+        if self.joint_count > 0 {
+            self.dispatch_single(
+                &mut encoder,
+                &self.pipelines.articulation_wake,
+                "articulation-wake",
+                &self.bg_articulation,
+                self.island_count.div_ceil(WORKGROUP),
+            );
+        }
         self.dispatch(
             &mut encoder,
             &self.pipelines.wake_apply,
@@ -2373,13 +2616,36 @@ impl GpuResidentRigidWorld {
             body_count,
             parity,
         );
-        self.dispatch(
-            &mut encoder,
-            &self.pipelines.sleep_update,
-            "sleep-update",
-            body_count,
-            parity,
-        );
+        // Sleep: with no joints, one pass decides per body exactly as it always
+        // has. With joints, the timer advances per body under the articulated
+        // criterion and the freeze happens per island, so an articulated scene
+        // gates as one unit or not at all. The two decisions cannot share a pass:
+        // a body may only be frozen together with the rest of its island, and only
+        // the island scan knows whether that is allowed.
+        if self.joint_count > 0 {
+            self.dispatch_single(
+                &mut encoder,
+                &self.pipelines.articulation_tick,
+                "articulation-tick",
+                &self.bg_articulation,
+                body_count.div_ceil(WORKGROUP),
+            );
+            self.dispatch_single(
+                &mut encoder,
+                &self.pipelines.articulation_promote,
+                "articulation-promote",
+                &self.bg_articulation,
+                self.island_count.div_ceil(WORKGROUP),
+            );
+        } else {
+            self.dispatch(
+                &mut encoder,
+                &self.pipelines.sleep_update,
+                "sleep-update",
+                body_count,
+                parity,
+            );
+        }
         self.dispatch_single(
             &mut encoder,
             &self.pipelines.clear_bounds,

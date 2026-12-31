@@ -388,6 +388,132 @@ pub(crate) fn pack_joints(
         .collect()
 }
 
+/// The connectivity of the immutable joint table, in the form the articulation
+/// kernels walk.
+///
+/// Sleeping and waking are island properties, and an island is a joint-connected
+/// component of the packed table. The decomposition is a construction-time
+/// property of an immutable table, so it is computed once here rather than
+/// re-derived on device every frame: the alternative is a per-frame labelling pass
+/// over the joint table, which costs more than baking it and — worse — would have
+/// to agree with itself across frames for the sleep timers to mean anything.
+///
+/// Two flat integer lists carry the result, both in a fixed order so a kernel can
+/// walk them without an atomic deciding anything:
+///
+/// * the per-body incident-joint slab (`body_joints` / `body_joint_offsets`), which
+///   the quiet test reads to find the anchors a body shares with its neighbours;
+/// * the per-island body slab (`component_bodies` / `component_offsets`), which the
+///   wake and promotion passes walk.
+///
+/// Islands are ordered by their smallest body index and bodies inside an island by
+/// ascending index, so the decomposition depends on the joint *set*, not on the
+/// order the joints were authored in.
+pub(crate) struct ArticulationLists {
+    /// Every body exactly once, ascending within an island.
+    pub component_bodies: Vec<u32>,
+    /// `island count + 1` boundaries into [`Self::component_bodies`].
+    pub component_offsets: Vec<u32>,
+    /// Incident joint indices, ascending per body.
+    pub body_joints: Vec<u32>,
+    /// `body count + 1` boundaries into [`Self::body_joints`].
+    pub body_joint_offsets: Vec<u32>,
+}
+
+/// Builds the connectivity lists for `joints` over `body_count` bodies.
+///
+/// `joints` is the packed table, so the body pair of each joint is already
+/// validated and in range. A body with no incident joint is an island of one: it
+/// keeps the unarticulated sleep rule and can be woken by contacts alone.
+pub(crate) fn articulation_lists(joints: &[GpuJoint], body_count: u32) -> ArticulationLists {
+    let count = body_count as usize;
+    // Union-find over the joint edges. Path halving with the smaller root winning
+    // keeps the representative of an island equal to its smallest body index, so
+    // the island numbering below is a function of the body set alone.
+    let mut parent: Vec<u32> = (0..body_count).collect();
+    fn find(parent: &mut [u32], mut index: u32) -> u32 {
+        while parent[index as usize] != index {
+            let grandparent = parent[parent[index as usize] as usize];
+            parent[index as usize] = grandparent;
+            index = grandparent;
+        }
+        index
+    }
+    for joint in joints {
+        let (a, b) = (joint.ab[0], joint.ab[1]);
+        let (root_a, root_b) = (find(&mut parent, a), find(&mut parent, b));
+        if root_a != root_b {
+            let (low, high) = if root_a < root_b {
+                (root_a, root_b)
+            } else {
+                (root_b, root_a)
+            };
+            parent[high as usize] = low;
+        }
+    }
+    let mut island_of = vec![0u32; count];
+    let mut island_count = 0u32;
+    for index in 0..body_count {
+        let root = find(&mut parent, index);
+        if root == index {
+            island_of[index as usize] = island_count;
+            island_count += 1;
+        } else {
+            // The representative is a smaller body index, whose island id is
+            // already assigned: the sweep is ascending.
+            island_of[index as usize] = island_of[root as usize];
+        }
+    }
+    let mut island_offsets = vec![0u32; island_count as usize + 1];
+    for island in &island_of {
+        island_offsets[*island as usize + 1] += 1;
+    }
+    for island in 0..island_count as usize {
+        island_offsets[island + 1] += island_offsets[island];
+    }
+    let mut cursor = island_offsets[..island_count as usize].to_vec();
+    let mut component_bodies = vec![0u32; count];
+    for index in 0..body_count {
+        let slot = &mut cursor[island_of[index as usize] as usize];
+        component_bodies[*slot as usize] = index;
+        *slot += 1;
+    }
+
+    let mut body_joint_offsets = vec![0u32; count + 1];
+    for joint in joints {
+        body_joint_offsets[joint.ab[0] as usize + 1] += 1;
+        if joint.ab[1] != joint.ab[0] {
+            body_joint_offsets[joint.ab[1] as usize + 1] += 1;
+        }
+    }
+    for index in 0..count {
+        body_joint_offsets[index + 1] += body_joint_offsets[index];
+    }
+    let mut tails = body_joint_offsets[..count].to_vec();
+    let mut body_joints = vec![0u32; body_joint_offsets[count] as usize];
+    for (index, joint) in joints.iter().enumerate() {
+        let (a, b) = (joint.ab[0], joint.ab[1]);
+        // A body's slab lists each incident joint once; a self-joint would list
+        // its body twice, and validation rejects one, but the slab stays
+        // consistent either way.
+        let slot = &mut tails[a as usize];
+        body_joints[*slot as usize] = index as u32;
+        *slot += 1;
+        if b != a {
+            let slot = &mut tails[b as usize];
+            body_joints[*slot as usize] = index as u32;
+            *slot += 1;
+        }
+    }
+
+    ArticulationLists {
+        component_bodies,
+        component_offsets: island_offsets,
+        body_joints,
+        body_joint_offsets,
+    }
+}
+
 /// Packs one joint, deriving body `b`'s hinge axis from the construction poses.
 fn pack_joint(
     index: usize,
