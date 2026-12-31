@@ -2,8 +2,8 @@
 //! never round-trip through the CPU.
 //!
 //! [`GpuResidentRigidWorld`] owns a body set, its `LBVH`, the broad-phase
-//! histograms, the contact manifolds, the warm-start caches, and the solver
-//! scratch *on the device*. [`GpuResidentRigidWorld::step`] records one frame —
+//! histograms, the contact manifolds, the warm-start caches, the joint table and
+//! its accumulated impulses, and the solver scratch *on the device*. [`GpuResidentRigidWorld::step`] records one frame —
 //! broad phase, narrow phase, incidence, substepped contact solve, integration,
 //! then the hierarchy refit — into a single command buffer whose every
 //! data-dependent dispatch size comes from an indirect argument block the device
@@ -36,14 +36,20 @@
 //! incidence_fill           packed (pair, point, side) per body (indirect)
 //! incidence_sort           deterministic ascending order per body
 //! wake_apply               consume this frame's wake requests
+//! joint_clear              zero the joint scratch rows (only when joints exist)
+//! joint_row_count          joint rows per body
+//! scan (joint rows)        exclusive scan -> per-body joint row offsets
+//! joint_row_fill           packed (joint, row, side) per body
+//! joint_row_sort           deterministic ascending order per body
 //!   for each substep:
 //!     integrate_velocities   gravity + damping
-//!     warm_start_impulse     re-apply accumulators (indirect)
-//!     gather_apply           deterministic per-body impulse sum
+//!     warm_start_impulse     re-apply accumulators (indirect), then gather_apply
+//!     joint_warm_start       re-apply joint accumulators, then joint_apply
 //!     relinearise            live separation from current poses (indirect)
-//!     x velocity_iterations: solve_impulse (indirect), gather_apply
+//!     x velocity_iterations: solve_impulse, gather_apply, joint_solve, joint_apply
 //!     integrate_positions    advance pose
-//!     x relax_iterations:    relax_impulse (indirect), gather_apply
+//!     joint_project          pose-level joint correction, then joint_apply_position
+//!     x relax_iterations:    relax_impulse, gather_apply, joint_relax, joint_apply
 //! restitution_impulse      pre-step approach speed, then gather_apply
 //! update_aabb              primitive boxes in original order
 //! sleep_update             quiet timers, wake requests, sleep promotion
@@ -65,9 +71,9 @@
 //!   buffers and their map callbacks up front.
 //! * **Deterministic.** Pair slots are assigned by owner-leaf order and
 //!   traversal order, never by atomic arrival; the solver is a Jacobi projection
-//!   whose per-body update is a sum over a slab sorted by `(pair, point, side)`.
-//!   Same input, same order, same result — bit-for-bit, which the determinism
-//!   test checks.
+//!   whose per-body update is a sum over a slab sorted by `(pair, point, side)`
+//!   for contacts and by `(joint, row, side)` for joints. Same input, same order,
+//!   same result — bit-for-bit, which the determinism test checks.
 //! * **The broad phase is gated, not skipped.** `motion_probe` records, after the
 //!   last solve pass, whether any body left the pose `capture_frame_pose` stored.
 //!   The next frame's `build_motion_args` turns that into a zero-workgroup
@@ -98,6 +104,14 @@
 //! core still beats it on a sleeping scene because it skips sleeping bodies
 //! wholesale rather than paying per-frame dispatch overhead for a whole array.
 //!
+//! With 2,000 joints added to the same 10,001-body scenes the two regimes cost
+//! (same machine, same run, joints versus none): settled 29.7 ms / 21.9 ms P50,
+//! all-awake 53.2 ms / 41.7 ms P50 — about 35 % and 28 % more, and the settled
+//! frame still reports the gate set with `pairs == 0`. The joint stage does not
+//! take part in the gate, so the settled cost includes its fixed passes; a gated
+//! jointed frame is more expensive than a gated jointless one even though it does
+//! no joint work.
+//!
 //! # Parity with the CPU reference
 //!
 //! `tests/resident_rigid_parity.rs` steps the same scene through this world and
@@ -108,11 +122,83 @@
 //! gather converges measurably differently from a sequential sweep. Sleeping is
 //! disabled in that comparison because it is a device-only optimisation.
 //!
+//! # Joints
+//!
+//! Joints are authored at construction, through
+//! [`GpuResidentRigidWorld::new_with_joints`], and never added or removed while
+//! the world steps: the table is uploaded once, exactly like the body set, and
+//! the per-joint accumulated impulses are device state from then on.
+//! [`ResidentWorldConfig::joint_capacity`] is pure headroom — it defaults to 0,
+//! which builds a world with no joint stage at all and keeps an existing caller's
+//! bytes and frame cost unchanged.
+//!
+//! The contract a joint keeps:
+//!
+//! * **Two kinds.** [`ResidentJoint::Ball`] removes three translational degrees of
+//!   freedom at a coincident point. [`ResidentJoint::Revolute`] removes the same
+//!   point plus the two rotations about the axes perpendicular to its hinge, so an
+//!   arm can only turn about the authored axis.
+//! * **Warm started per joint slot.** A joint's accumulated point impulse is
+//!   adopted by position in the table, and its row set for a body is built
+//!   count → scan → fill in ascending `(joint, row)` order, so the solve order is a
+//!   function of the authored table and nothing else.
+//! * **Joints and contacts see each other inside the iteration.** Joint rows are
+//!   solved immediately after each contact `gather_apply` in the same substep and
+//!   the same iteration count: block Gauss-Seidel between the two row sets, Jacobi
+//!   within each. A jointed body leaning on the ground converges as one system
+//!   rather than as a joint applied to a body the contacts have already finished
+//!   with.
+//! * **The velocity solve carries no Baumgarte bias.** A warm-started accumulator
+//!   that carries a bias term re-injects that term as momentum every substep, which
+//!   is not a small error: a 1:1000 mass-ratio chain free-falls in a scene that
+//!   should hang. Position error is removed instead by a pose-level pass
+//!   (`joint_project`) that changes no velocity, so it cannot add energy; the relax
+//!   iterations then re-solve the anchor velocities against the corrected pose.
+//! * **Limits are unilateral and position-level.** A ball joint's `cone_limit` is a
+//!   half-angle on the total deviation of the second body from its construction
+//!   orientation (swing and twist together — a ball joint has no second authored
+//!   axis to separate them, so this is stricter than a swing-only cone). A revolute
+//!   joint's `limit` is a symmetric-or-not interval on the hinge angle. Both are
+//!   enforced by a position correction plus a velocity that cancels only the
+//!   component driving deeper into the stop, so a limit removes energy at impact
+//!   instead of bouncing.
+//! * **A motor is a bounded drive.** [`ResidentJointMotor`] asks for the impulse
+//!   that would reach `target_velocity`, clamps that impulse to
+//!   `max_effort * substep` before applying it, and never accumulates: an
+//!   under-powered motor saturates and holds a sub-target speed rather than winding
+//!   up, and a motor driving into a stop settles instead of oscillating.
+//! * **Construction-time rejection, never a half-solved frame.** A joint naming a
+//!   body that does not exist, connecting two immovable bodies, carrying a
+//!   zero-length or non-finite revolute axis, a non-finite anchor, a cone outside
+//!   `[0, π]`, a stop pair with `lower > upper`, a span beyond one turn, or a motor
+//!   whose target or effort is not finite is rejected by
+//!   [`validate_scene_with_joints`] before any device allocation.
+//!   [`GpuResidentRigidWorld::read_joints`] reads the table back as
+//!   [`ResidentJointSnapshot`] values for inspection, and costs one host sync like
+//!   any other readback.
+//!
+//! Deliberately not implemented on a joint: runtime add/remove, breaking, joint
+//! friction or damping, position-target/PD motor modes, distance, fixed, and
+//! prismatic joints (all of those exist on the CPU core and would each need their
+//! own row layout), and misaligned authored anchors are *not* rejected — a joint
+//! whose two anchors start apart snaps together on the first substep, which is a
+//! legitimate way to author a pose but shows up as a velocity spike.
+//!
+//! One measured caveat belongs in this contract: with the default 4 substeps at
+//! 60 Hz a 1:1000 mass-ratio chain does not hold — the Jacobi accumulation needs
+//! roughly 16 substeps for that. The parity tests state the configuration they use
+//! and their distributions.
+//!
 //! # Not supported (by design, not by omission)
 //!
 //! * Soft bodies, cloth, `MPM` particles, fluids, and fracture: those live in
 //!   their own resident modules and do not interoperate with this stepper yet.
-//! * Articulations, joints, and motors: this stepper has no joint stage.
+//! * Articulations beyond single joints: a joint constrains a pair of bodies.
+//!   Chains and trees are authored as a set of pairs (which is all a ragdoll
+//!   needs) and solved as a second row set in the same iterations; there is no
+//!   loop-closing constraint graph, no joint-limit coupling across a chain, and no
+//!   articulated-body reduced-coordinate solve. See [`ResidentJoint`] for what a
+//!   single joint does and does not constrain.
 //! * Two halfspaces in one scene: plane against plane has no bounded contact
 //!   patch, so that is the one shape pair the construction check still rejects
 //!   with [`ResidentRigidError::UnsupportedPair`]. Every other pair carries an
