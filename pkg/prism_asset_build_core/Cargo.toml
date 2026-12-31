@@ -48,5 +48,9 @@ path = "text/integration/cache_gc_evidence.rs"
 name = "cache_gc_crash_safety"
 path = "text/integration/cache_gc_crash_safety.rs"
 
+[[test]]
+name = "remote_cache_protocol"
+path = "text/integration/remote_cache_protocol.rs"
+
 [lints]
 workspace = true

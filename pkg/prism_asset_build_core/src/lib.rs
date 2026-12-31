@@ -72,6 +72,9 @@ pub mod publication;
 pub mod recipe;
 /// Final release integrity and anti-rollback gate.
 pub mod release;
+/// Canonical remote-cache frames, content-addressed verification, and classified
+/// local fallback.
+pub mod remote_cache;
 /// Declared CPU, memory, I/O and device admission budgets.
 pub mod resources;
 /// Deterministic incremental runtime package generation and patch binding.
