@@ -443,3 +443,150 @@ impl WorldFrameResidency for () {
         Ok(ResidencyReceipt::EMPTY)
     }
 }
+
+/// One rebuild stage's contribution to a [`RegionRebuildReceipt`].
+///
+/// The label is the rebuild stage's own stable name, so the frame report stays
+/// terrain-free while still naming which stage of the rebuild produced (or
+/// deferred) each unit of work.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WorldFrameRegionStage {
+    /// Stable rebuild-stage label.
+    pub stage: &'static str,
+    /// Items the stage rebuilt.
+    pub rebuilt: u32,
+    /// Items the stage found up to date.
+    pub skipped: u32,
+    /// Items the stage could not rebuild yet.
+    pub deferred: u32,
+}
+
+/// What the terrain write-back stage did in one frame.
+///
+/// The receipt is the stage's report *and* the frame's summary: it carries the
+/// work the stage actually spent (read back from the rebuild report, never a
+/// constant), the counters a zero-output frame must pin at zero, and the two
+/// fingerprints that prove a rejected or repeated frame changed nothing.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RegionRebuildReceipt {
+    /// Frame the receipt belongs to.
+    pub frame: u64,
+    /// Work units the write-back and rebuild actually consumed.
+    pub work_units: u64,
+    /// Tile payloads republished by the write-back.
+    pub published_tiles: u32,
+    /// Samples written by the write-back.
+    pub published_samples: u32,
+    /// Per-stage rebuild counters, in rebuild order.
+    pub stages: Vec<WorldFrameRegionStage>,
+    /// Items rebuilt across every stage.
+    pub rebuilt: u32,
+    /// Items found up to date across every stage.
+    pub skipped: u32,
+    /// Items deferred across every stage.
+    pub deferred: u32,
+    /// Fingerprint of the rebuild plan this frame ran.
+    pub fingerprint: u64,
+    /// Fingerprint of the geometry the rebuild left behind.
+    pub geometry_fingerprint: u64,
+    /// Whether every named item was rebuilt (no deferral left).
+    pub complete: bool,
+    /// Whether the stage has to resume this work on a later frame.
+    pub resumable: bool,
+}
+
+impl RegionRebuildReceipt {
+    /// The receipt of a frame that changed nothing.
+    ///
+    /// A frame with no erosion output is not a frame with no cost: this receipt
+    /// is still recorded, so the report proves the stage ran and spent nothing
+    /// rather than proving nothing about it.
+    pub const fn nothing(frame: u64) -> Self {
+        Self {
+            frame,
+            work_units: 0,
+            published_tiles: 0,
+            published_samples: 0,
+            stages: Vec::new(),
+            rebuilt: 0,
+            skipped: 0,
+            deferred: 0,
+            fingerprint: 0,
+            geometry_fingerprint: 0,
+            complete: true,
+            resumable: false,
+        }
+    }
+
+    /// Whether this frame wrote or rebuilt anything at all.
+    pub const fn is_empty(&self) -> bool {
+        self.work_units == 0
+            && self.rebuilt == 0
+            && self.skipped == 0
+            && self.published_tiles == 0
+            && self.published_samples == 0
+    }
+}
+
+/// The terrain write-back stage.
+///
+/// The stage is split in three so the frame can refuse it before it mutates
+/// anything: [`WorldFrameRegionRebuild::prepare`] derives the whole write-back
+/// and rebuild plan without touching the world, [`WorldFrameRegionRebuild::prepared_work`]
+/// reports what that plan will cost, and only then may the driver charge the
+/// budget and call [`WorldFrameRegionRebuild::commit`].
+pub trait WorldFrameRegionRebuild {
+    /// Failure surface of this stage.
+    type Error: WorldFrameStageError;
+
+    /// The plan [`WorldFrameRegionRebuild::prepare`] derived.
+    type Prepared;
+
+    /// Whether a terrain write-back stage is installed.
+    fn is_present(&self) -> bool {
+        true
+    }
+
+    /// Derives this frame's write-back and rebuild without mutating anything.
+    ///
+    /// Returns `Ok(None)` when the frame has no terrain work at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stage's own error; the driver reports it at
+    /// [`crate::WorldFrameStage::Region`]. A failure here must leave the world
+    /// untouched.
+    fn prepare(&mut self, frame: u64) -> Result<Option<Self::Prepared>, Self::Error>;
+
+    /// Work units the prepared plan will charge, declared before it runs.
+    fn prepared_work(&self, prepared: &Self::Prepared) -> u64;
+
+    /// Applies a prepared write-back and rebuilds the regions it invalidated.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stage's own error, carrying what it published when it had
+    /// already mutated geometry.
+    fn commit(&mut self, prepared: Self::Prepared) -> Result<RegionRebuildReceipt, Self::Error>;
+}
+
+impl WorldFrameRegionRebuild for () {
+    type Error = Infallible;
+    type Prepared = ();
+
+    fn is_present(&self) -> bool {
+        false
+    }
+
+    fn prepare(&mut self, _frame: u64) -> Result<Option<Self::Prepared>, Self::Error> {
+        Ok(None)
+    }
+
+    fn prepared_work(&self, _prepared: &Self::Prepared) -> u64 {
+        0
+    }
+
+    fn commit(&mut self, _prepared: Self::Prepared) -> Result<RegionRebuildReceipt, Self::Error> {
+        Ok(RegionRebuildReceipt::nothing(0))
+    }
+}

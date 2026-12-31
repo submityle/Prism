@@ -12,6 +12,7 @@ prism_world = { path = "../prism_world", default-features = false }
 prism_world_residency = { path = "../prism_world_residency", optional = true }
 prism_world_sim = { path = "../prism_world_sim", default-features = false, optional = true }
 prism_world_physics_bridge = { path = "../prism_world_physics_bridge", optional = true }
+prism_world_terrain = { path = "../prism_world_terrain", optional = true }
 
 [features]
 # The orchestration core needs nothing but `prism_world`'s fixed-step clock, so
@@ -30,6 +31,11 @@ physics = ["dep:prism_world_physics_bridge"]
 # `HlodStreamingSelector`); `prism_world_residency` is `no_std`, but a host that
 # owns its own residency policy does not need it.
 residency = ["dep:prism_world_residency"]
+# Terrain write-back and region rebuild ([`WorldFrameRegionRebuild`] over
+# `HeightfieldEditStore` + `rebuild_regions`). Off by default because it links
+# the terrain crate; the stage is what turns one frame's erosion into that
+# frame's rebuilt bricks, seams, collision and nav.
+region = ["dep:prism_world_terrain"]
 # Every shipped adapter. Used by the adapter test targets and by hosts that
 # compose the complete frame.
 #
@@ -37,7 +43,7 @@ residency = ["dep:prism_world_residency"]
 # `World` and the `SceneTreeLedger` it publishes into for the duration of a tick,
 # so the binding has to live where those are owned. `WorldFrameStreaming` is the
 # contract a host implements against its own driver.
-all = ["simulation", "physics", "residency"]
+all = ["simulation", "physics", "residency", "region"]
 
 [lints]
 workspace = true
@@ -76,3 +82,8 @@ required-features = ["residency"]
 name = "physics_adapter"
 path = "text/unit/physics_adapter.rs"
 required-features = ["physics"]
+
+[[test]]
+name = "region_stage"
+path = "text/unit/region_stage.rs"
+required-features = ["region"]

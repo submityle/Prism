@@ -10,7 +10,7 @@ use prism_world::fixed_step::{FixedAlpha, FrameStepReport, StepDrops, StepIndex}
 
 use crate::budget::{WorldFrameWorkDimension, WorldFrameWorkSnapshot};
 use crate::stage::WorldFrameStage;
-use crate::traits::WorldFrameStreamingPhase;
+use crate::traits::{RegionRebuildReceipt, WorldFrameStreamingPhase};
 
 /// One executed fixed sub-step and what each stage spent on it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,6 +181,12 @@ pub struct WorldFrameReport {
     pub physics: WorldFramePhysicsSummary,
     /// Streaming spend.
     pub streaming: WorldFrameStreamingSummary,
+    /// Terrain write-back and region rebuild, when the stage ran.
+    ///
+    /// A frame whose terrain stage ran is recorded even when it changed nothing
+    /// (a receipt of zeros), so "no erosion output" is an assertion about
+    /// counters rather than an absence in the report.
+    pub region: Option<RegionRebuildReceipt>,
     /// Residency plan, when the tail ran.
     pub residency: Option<WorldFrameResidencySummary>,
     /// Whether the frame reached its tail.
@@ -210,6 +216,7 @@ impl Default for WorldFrameReport {
             simulation: WorldFrameSimulationSummary::default(),
             physics: WorldFramePhysicsSummary::default(),
             streaming: WorldFrameStreamingSummary::default(),
+            region: None,
             residency: None,
             tail: WorldFrameTail::Skipped(WorldFrameTailSkip::NoSubSteps),
         }
@@ -222,7 +229,9 @@ impl WorldFrameReport {
     /// A frame is degraded when the clock dropped work or when it aborted, even
     /// if the failure was recovered from within the same frame.
     pub fn is_degraded(&self) -> bool {
-        self.drops.is_degraded() || self.steps_aborted > 0
+        self.drops.is_degraded()
+            || self.steps_aborted > 0
+            || self.region.as_ref().is_some_and(|region| !region.complete)
     }
 
     /// Whether the frame entered `stage`.

@@ -20,9 +20,9 @@ use crate::report::{
 };
 use crate::stage::WorldFrameStage;
 use crate::traits::{
-    StreamingPassReceipt, WorldFramePassKind, WorldFramePhysics, WorldFramePublished,
-    WorldFrameResidency, WorldFrameSimulator, WorldFrameStageError, WorldFrameStreaming,
-    WorldFrameStreamingPhase,
+    RegionRebuildReceipt, StreamingPassReceipt, WorldFramePassKind, WorldFramePhysics,
+    WorldFramePublished, WorldFrameRegionRebuild, WorldFrameResidency, WorldFrameSimulator,
+    WorldFrameStageError, WorldFrameStreaming, WorldFrameStreamingPhase,
 };
 
 /// Static configuration of a driver.
@@ -107,18 +107,20 @@ struct FrameFault {
 
 /// The frame body: every stage transition happens here, never in a callback of
 /// its own.
-struct FrameRunner<'a, Sim, Phy, Str, Res>
+struct FrameRunner<'a, Sim, Phy, Str, Res, Reg>
 where
     Sim: WorldFrameSimulator,
     Phy: WorldFramePhysics,
     Str: WorldFrameStreaming,
     Res: WorldFrameResidency,
+    Reg: WorldFrameRegionRebuild,
 {
     policy: SubStepScheduler,
     simulation: &'a mut Sim,
     physics: &'a mut Phy,
     streaming: &'a mut Str,
     residency: &'a mut Res,
+    region: &'a mut Reg,
     demand: &'a Str::Demand,
     view: &'a Res::View,
     ledger: WorldFrameWorkLedger,
@@ -127,20 +129,31 @@ where
     simulation_summary: WorldFrameSimulationSummary,
     physics_summary: WorldFramePhysicsSummary,
     streaming_summary: WorldFrameStreamingSummary,
+    region_summary: Option<RegionRebuildReceipt>,
     residency_summary: Option<WorldFrameResidencySummary>,
     passes_total: u32,
     passes_seen: u32,
+    /// Frame number, as the clock planned it. The terrain write-back is a
+    /// function of the frame's simulated output, so it is driven by the frame's
+    /// own last sub-step rather than by a wall clock of its own.
+    frame: u64,
+    steps_planned: u32,
+    simulation_steps: u32,
+    /// Whether the terrain stage already ran this frame, so a second trigger
+    /// point can not run it twice.
+    region_done: bool,
     prepared: bool,
     tail_ran: bool,
     seal_failure: Option<FrameFault>,
 }
 
-impl<'a, Sim, Phy, Str, Res> FrameRunner<'a, Sim, Phy, Str, Res>
+impl<Sim, Phy, Str, Res, Reg> FrameRunner<'_, Sim, Phy, Str, Res, Reg>
 where
     Sim: WorldFrameSimulator,
     Phy: WorldFramePhysics,
     Str: WorldFrameStreaming,
     Res: WorldFrameResidency,
+    Reg: WorldFrameRegionRebuild,
 {
     /// Records that the frame entered `stage`, keeping first-entry order.
     ///
@@ -344,6 +357,83 @@ where
         Ok(())
     }
 
+    /// Runs the terrain write-back and region rebuild of this frame.
+    ///
+    /// The stage is split in three so a budget refusal cannot leave a partially
+    /// written world behind: [`WorldFrameRegionRebuild::prepare`] derives the
+    /// whole write-back without mutating anything, [`WorldFrameRegionRebuild::prepared_work`]
+    /// reports what it will cost, this function charges that cost, and only then
+    /// does [`WorldFrameRegionRebuild::commit`] touch the world. A refusal
+    /// therefore happens before the first change.
+    ///
+    /// It runs once per frame, at the end of the frame's last simulation step —
+    /// the scheduler always calls that step before the frame's final streaming
+    /// pass, so the rebuild lands between [`WorldFrameStage::Simulate`] and
+    /// [`WorldFrameStage::Stream`] and the streaming commit can only publish
+    /// post-edit geometry.
+    fn run_region(&mut self) -> Result<(), FrameFault> {
+        if self.region_done {
+            return Ok(());
+        }
+        self.region_done = true;
+        // The stage is entered even when no handle is composed, exactly like the
+        // streaming and residency stages: `stage_order` records the canonical order
+        // a frame reached, while the receipt records what the stage did.
+        self.enter(WorldFrameStage::Region);
+        if !self.region.is_present() {
+            return Ok(());
+        }
+        let frame = self.frame;
+        let prepared = match self.region.prepare(frame) {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(self.stage_fault(WorldFrameStage::Region, &error)),
+        };
+        let Some(prepared) = prepared else {
+            // No erosion output this frame. The stage still ran and still
+            // reports: a receipt of zeros is the evidence that nothing was
+            // rebuilt, which is stronger than an absent report.
+            self.region_summary = Some(RegionRebuildReceipt::nothing(frame));
+            return Ok(());
+        };
+        let declared = self.region.prepared_work(&prepared);
+        self.charge(
+            WorldFrameStage::Region,
+            WorldFrameWorkDimension::Region,
+            declared,
+        )?;
+        let receipt = match self.region.commit(prepared) {
+            Ok(receipt) => receipt,
+            Err(error) => return Err(self.stage_fault(WorldFrameStage::Region, &error)),
+        };
+        if receipt.frame != frame {
+            // A receipt for another frame cannot be trusted for anything else,
+            // and the commit that produced it may already have published: say so
+            // instead of reporting a clean frame.
+            return Err(FrameFault {
+                stage: WorldFrameStage::Region,
+                cause: WorldFrameCause::Contract {
+                    stage: WorldFrameStage::Region,
+                    rule: WorldFrameContractRule::FrameNumber {
+                        expected: frame,
+                        reported: receipt.frame,
+                    },
+                },
+                published: Some(WorldFramePublished {
+                    cells: receipt.published_tiles,
+                    trees: 0,
+                }),
+            });
+        }
+        self.check_overspend(
+            WorldFrameStage::Region,
+            WorldFrameWorkDimension::Region,
+            declared,
+            receipt.work_units,
+        )?;
+        self.region_summary = Some(receipt);
+        Ok(())
+    }
+
     /// Builds the frame report from the clock's report plus what the frame did.
     fn finalize(&mut self, clock: &FrameStepReport) -> WorldFrameReport {
         let mut report = WorldFrameReport::opening(clock);
@@ -353,6 +443,7 @@ where
         report.simulation = self.simulation_summary;
         report.physics = self.physics_summary;
         report.streaming = core::mem::take(&mut self.streaming_summary);
+        report.region = self.region_summary.take();
         report.residency = self.residency_summary;
         report.tail = if clock.steps_planned == 0 {
             WorldFrameTail::Skipped(WorldFrameTailSkip::NoSubSteps)
@@ -407,18 +498,21 @@ where
     }
 }
 
-impl<Sim, Phy, Str, Res> SubStepBody for FrameRunner<'_, Sim, Phy, Str, Res>
+impl<Sim, Phy, Str, Res, Reg> SubStepBody for FrameRunner<'_, Sim, Phy, Str, Res, Reg>
 where
     Sim: WorldFrameSimulator,
     Phy: WorldFramePhysics,
     Str: WorldFrameStreaming,
     Res: WorldFrameResidency,
+    Reg: WorldFrameRegionRebuild,
 {
     type Error = FrameFault;
 
     fn begin_frame(&mut self, plan: FramePlan) -> Result<(), Self::Error> {
         self.enter(WorldFrameStage::Prepare);
         self.passes_total = self.pass_count(plan.steps);
+        self.frame = plan.frame;
+        self.steps_planned = plan.steps;
         self.charge(
             WorldFrameStage::Prepare,
             WorldFrameWorkDimension::SubSteps,
@@ -529,6 +623,10 @@ where
             .simulation_summary
             .dirty_regions
             .saturating_add(u64::from(receipt.dirty_regions));
+        self.simulation_steps = self.simulation_steps.saturating_add(1);
+        if self.simulation_steps == self.steps_planned {
+            self.run_region()?;
+        }
         Ok(())
     }
 
@@ -657,12 +755,13 @@ fn resolve_failure(
 ///
 /// The driver owns the clock, the budget and the four stage handles; it owns no
 /// subsystem algorithm. [`WorldFrameDriver::advance`] is the only way time moves.
-pub struct WorldFrameDriver<Sim, Phy, Str, Res>
+pub struct WorldFrameDriver<Sim, Phy, Str, Res, Reg = ()>
 where
     Sim: WorldFrameSimulator,
     Phy: WorldFramePhysics,
     Str: WorldFrameStreaming,
     Res: WorldFrameResidency,
+    Reg: WorldFrameRegionRebuild,
 {
     scheduler: SubStepScheduler,
     budget: WorldFrameBudget,
@@ -670,9 +769,10 @@ where
     physics: Phy,
     streaming: Str,
     residency: Res,
+    region: Reg,
 }
 
-impl<Sim, Phy, Str, Res> WorldFrameDriver<Sim, Phy, Str, Res>
+impl<Sim, Phy, Str, Res> WorldFrameDriver<Sim, Phy, Str, Res, ()>
 where
     Sim: WorldFrameSimulator,
     Phy: WorldFramePhysics,
@@ -698,6 +798,7 @@ where
             physics,
             streaming,
             residency,
+            region: (),
         }
     }
 
@@ -725,6 +826,41 @@ where
             residency,
         )
         .try_with_streaming_stride(config.streaming_stride)
+    }
+}
+
+impl<Sim, Phy, Str, Res, Reg> WorldFrameDriver<Sim, Phy, Str, Res, Reg>
+where
+    Sim: WorldFrameSimulator,
+    Phy: WorldFramePhysics,
+    Str: WorldFrameStreaming,
+    Res: WorldFrameResidency,
+    Reg: WorldFrameRegionRebuild,
+{
+    /// Builds a driver that also owns the terrain write-back stage.
+    ///
+    /// The five-stage constructor stays available through the `Reg = ()` default,
+    /// so a host that has no terrain pipeline is unaffected; a host that has one
+    /// builds it here and sizes its rebuild with
+    /// [`WorldFrameBudget::with_region_work`].
+    pub fn new_with_region(
+        clock: FixedStepClock,
+        budget: WorldFrameBudget,
+        simulation: Sim,
+        physics: Phy,
+        streaming: Str,
+        residency: Res,
+        region: Reg,
+    ) -> Self {
+        Self {
+            scheduler: SubStepScheduler::new(clock),
+            budget,
+            simulation,
+            physics,
+            streaming,
+            residency,
+            region,
+        }
     }
 
     /// The fixed-step clock.
@@ -762,6 +898,16 @@ where
         )
     }
 
+    /// The installed terrain write-back stage, for inspection.
+    pub const fn region(&self) -> &Reg {
+        &self.region
+    }
+
+    /// The installed terrain write-back stage, for repair.
+    pub const fn region_mut(&mut self) -> &mut Reg {
+        &mut self.region
+    }
+
     /// Sets the streaming stride.
     ///
     /// This does not validate that the installed stage can serve a mid-frame
@@ -795,8 +941,10 @@ where
     /// The frame runs in [`WorldFrameStage::ORDER`]: the clock admits the
     /// timestamp, the frame is opened, and then the frame runs the sub-steps the
     /// clock planned, each one physics → simulation → streaming where the stride
-    /// opens a boundary. The last streaming pass publishes and is immediately
-    /// followed by the residency plan; the frame is then sealed.
+    /// opens a boundary. The frame's last simulation step is followed by the
+    /// terrain write-back and region rebuild, so the final streaming pass
+    /// publishes post-edit geometry; that pass publishes and is immediately
+    /// followed by the residency plan, and the frame is then sealed.
     ///
     /// # Errors
     ///
@@ -815,6 +963,7 @@ where
             physics,
             streaming,
             residency,
+            region,
         } = self;
         let policy = *scheduler;
         let mut runner = FrameRunner {
@@ -823,6 +972,7 @@ where
             physics,
             streaming,
             residency,
+            region,
             demand,
             view,
             ledger: WorldFrameWorkLedger::new(*budget),
@@ -833,9 +983,14 @@ where
             simulation_summary: WorldFrameSimulationSummary::default(),
             physics_summary: WorldFramePhysicsSummary::default(),
             streaming_summary: WorldFrameStreamingSummary::default(),
+            region_summary: None,
             residency_summary: None,
             passes_total: 0,
             passes_seen: 0,
+            frame: 0,
+            steps_planned: 0,
+            simulation_steps: 0,
+            region_done: false,
             prepared: false,
             tail_ran: false,
             seal_failure: None,

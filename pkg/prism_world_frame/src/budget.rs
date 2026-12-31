@@ -17,6 +17,8 @@ pub enum WorldFrameWorkDimension {
     Simulation,
     /// Work units the physics stage declares for its sub-steps.
     Physics,
+    /// Work units the terrain write-back stage declares for its one rebuild.
+    Region,
     /// Work units the streaming stage declares for its passes.
     Streaming,
     /// Work units the residency stage declares for its one plan.
@@ -25,10 +27,11 @@ pub enum WorldFrameWorkDimension {
 
 impl WorldFrameWorkDimension {
     /// Every dimension, in the order they are first chargeable.
-    pub const ORDER: [Self; 5] = [
+    pub const ORDER: [Self; 6] = [
         Self::SubSteps,
         Self::Simulation,
         Self::Physics,
+        Self::Region,
         Self::Streaming,
         Self::Residency,
     ];
@@ -42,6 +45,7 @@ impl WorldFrameWorkDimension {
             Self::SubSteps => "sub_steps",
             Self::Simulation => "simulation",
             Self::Physics => "physics",
+            Self::Region => "region",
             Self::Streaming => "streaming",
             Self::Residency => "residency",
         }
@@ -53,8 +57,9 @@ impl WorldFrameWorkDimension {
             Self::SubSteps => 0,
             Self::Simulation => 1,
             Self::Physics => 2,
-            Self::Streaming => 3,
-            Self::Residency => 4,
+            Self::Region => 3,
+            Self::Streaming => 4,
+            Self::Residency => 5,
         }
     }
 }
@@ -71,6 +76,7 @@ pub struct WorldFrameBudget {
     max_substeps: u32,
     simulation_work: u64,
     physics_work: u64,
+    region_work: u64,
     streaming_work: u64,
     residency_work: u64,
 }
@@ -81,11 +87,20 @@ impl WorldFrameBudget {
         max_substeps: u32::MAX,
         simulation_work: u64::MAX,
         physics_work: u64::MAX,
+        region_work: u64::MAX,
         streaming_work: u64::MAX,
         residency_work: u64::MAX,
     };
 
     /// Builds a budget from one ceiling per dimension.
+    ///
+    /// This constructor predates the terrain write-back stage, so it leaves the
+    /// region dimension *closed* (zero) rather than unlimited: a host that
+    /// composes a terrain stage must opt in with
+    /// [`WorldFrameBudget::with_region_work`], and until it does the first frame
+    /// with a delta is refused before the store is touched. A budget that silently
+    /// allowed unbudgeted rebuilds would be the one failure mode this dimension
+    /// exists to prevent.
     pub const fn new(
         max_substeps: u32,
         simulation_work: u64,
@@ -97,9 +112,21 @@ impl WorldFrameBudget {
             max_substeps,
             simulation_work,
             physics_work,
+            region_work: 0,
             streaming_work,
             residency_work,
         }
+    }
+
+    /// Sets the terrain write-back ceiling.
+    pub const fn with_region_work(mut self, region_work: u64) -> Self {
+        self.region_work = region_work;
+        self
+    }
+
+    /// Terrain write-back ceiling, as a work-unit count.
+    pub const fn region_work(self) -> u64 {
+        self.region_work
     }
 
     /// Ceiling of one dimension, as a work-unit count.
@@ -108,6 +135,7 @@ impl WorldFrameBudget {
             WorldFrameWorkDimension::SubSteps => self.max_substeps as u64,
             WorldFrameWorkDimension::Simulation => self.simulation_work,
             WorldFrameWorkDimension::Physics => self.physics_work,
+            WorldFrameWorkDimension::Region => self.region_work,
             WorldFrameWorkDimension::Streaming => self.streaming_work,
             WorldFrameWorkDimension::Residency => self.residency_work,
         }
@@ -182,6 +210,8 @@ pub struct WorldFrameWorkSnapshot {
     pub simulation: WorldFrameWorkRow,
     /// Physics row.
     pub physics: WorldFrameWorkRow,
+    /// Terrain write-back row.
+    pub region: WorldFrameWorkRow,
     /// Streaming row.
     pub streaming: WorldFrameWorkRow,
     /// Residency row.
@@ -195,6 +225,7 @@ impl WorldFrameWorkSnapshot {
             WorldFrameWorkDimension::SubSteps => self.substeps,
             WorldFrameWorkDimension::Simulation => self.simulation,
             WorldFrameWorkDimension::Physics => self.physics,
+            WorldFrameWorkDimension::Region => self.region,
             WorldFrameWorkDimension::Streaming => self.streaming,
             WorldFrameWorkDimension::Residency => self.residency,
         }
@@ -294,6 +325,7 @@ impl WorldFrameWorkLedger {
             substeps: row(WorldFrameWorkDimension::SubSteps),
             simulation: row(WorldFrameWorkDimension::Simulation),
             physics: row(WorldFrameWorkDimension::Physics),
+            region: row(WorldFrameWorkDimension::Region),
             streaming: row(WorldFrameWorkDimension::Streaming),
             residency: row(WorldFrameWorkDimension::Residency),
         }

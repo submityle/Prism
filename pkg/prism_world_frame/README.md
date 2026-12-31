@@ -10,7 +10,7 @@ It implements no subsystem algorithm. If a stage needs behaviour, the stage's
 own crate provides it and this crate calls it.
 
 ```text
-Clock → Prepare → (Physics → Simulate) × N → Stream → Residency → Seal
+Clock → Prepare → (Physics → Simulate) × N → Region → Stream → Residency → Seal
 ```
 
 ## What it guarantees
@@ -22,10 +22,10 @@ Clock → Prepare → (Physics → Simulate) × N → Stream → Residency → S
   tick commits at most once per frame and that commit is the last streaming
   action (its phase ④ is a single atomic reload), and HLOD residency plans only
   after that commit.
-- **Budget.** Five dimensions — sub-steps, simulation work, physics work,
-  streaming work, residency work — are reserved *before* the action that spends
-  them. One unit short is a refusal, not a clamp. A stage that reports more work
-  than it declared is rejected as an overspend.
+- **Budget.** Six dimensions — sub-steps, simulation work, physics work, terrain
+  write-back work, streaming work, residency work — are reserved *before* the
+  action that spends them. One unit short is a refusal, not a clamp. A stage that
+  reports more work than it declared is rejected as an overspend.
 - **Failure.** A frame never swallows an error. `WorldFrameError` carries
   `WorldFrameFailure { stage, cause, rollback, recovery }` plus the partial
   report of the frame that failed, so a host can tell what was kept
@@ -69,6 +69,7 @@ A real host installs the adapters instead of `()`:
 | simulation | `adapters::simulation::WorldSimStage` | `simulation` (default) | `prism_world_sim::WorldSim` |
 | physics | `adapters::physics::SdfPhysicsStage` | `physics` | `prism_world_physics_bridge::SdfPhysicsCommitBarrier` |
 | residency | `adapters::residency::HlodResidencyStage` | `residency` | `prism_world_residency::HlodStreamingSelector` |
+| terrain write-back | `region_stage::WorldFrameTerrainWriteback<S>` | `region` | `prism_world_terrain::rebuild_regions` (erosion mapping via the host's `WorldFrameErosionSource`) |
 | streaming | host-provided | — | `prism_world::streaming_tick::StreamingTickDriver` |
 
 The streaming adapter is the host's job on purpose: `StreamingTickDriver` borrows
@@ -77,7 +78,13 @@ must live where those values are owned. The host calls `tick()` and translates
 the resulting `StreamingTickReport` into a `StreamingPassReceipt`; this crate
 enforces the "at most one commit, and only on the final pass" rule over it.
 
-Only `prism_world` is a hard dependency. The three heavy subsystem crates are
+The terrain stage is opt-in at three levels: the `region` feature, the
+`WorldFrameTerrainWriteback` value, and the `WorldFrameErosionSource` the host
+implements over its carve bridge. With it installed the frame's terrain
+write-back lands between `Simulate` and `Stream`, so a streaming commit can only
+publish post-edit geometry.
+
+Only `prism_world` is a hard dependency. The heavy subsystem crates are
 optional, so a host that installs one stage links only that one — and with no
 features at all the driver still runs a fixed-step frame over the empty stages.
 
@@ -101,4 +108,7 @@ features at all the driver still runs a fixed-step frame over the empty stages.
 
 - `docs/world_frame_driver_zh.md` — frame order with a source citation for every
   ordering constraint, budget policy, failure policy, determinism, boundaries.
+- `docs/region_stage_design_zh.md` — the terrain write-back and region rebuild
+  stage: pipeline order, work accounting, failure classes, resumability, the
+  eight-dimension evaluation and the known gaps.
 - `docs/version/README.md` — version history.

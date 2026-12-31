@@ -30,17 +30,22 @@
 //! 3. per sub-step: [`WorldFrameStage::Physics`], then
 //!    [`WorldFrameStage::Simulate`], then [`WorldFrameStage::Stream`] wherever the
 //!    scheduler opens a boundary.
-//! 4. [`WorldFrameStage::Residency`] — the frame's last streaming pass publishes,
+//! 4. [`WorldFrameStage::Region`] — the frame's last simulation step is written
+//!    back to the terrain and the regions it invalidated are rebuilt, so the
+//!    streaming commit publishes post-edit geometry (feature `region`; see
+//!    [`region_stage`]).
+//! 5. [`WorldFrameStage::Residency`] — the frame's last streaming pass publishes,
 //!    and residency plans against the committed world.
-//! 5. [`WorldFrameStage::Seal`] — seal the physics ledger and the frame.
+//! 6. [`WorldFrameStage::Seal`] — seal the physics ledger and the frame.
 //!
 //! ## What the driver does not do
 //!
 //! It does not step physics, run a simulation tick, publish a cell or select an
 //! HLOD level. It reaches every subsystem through [`WorldFrameSimulator`],
-//! [`WorldFramePhysics`], [`WorldFrameStreaming`] and [`WorldFrameResidency`], and
-//! it calls the existing APIs behind them. If this crate compiles, the existing
-//! subsystem APIs are sufficient to compose a frame.
+//! [`WorldFramePhysics`], [`WorldFrameStreaming`], [`WorldFrameResidency`] and
+//! [`WorldFrameRegionRebuild`], and it calls every existing API behind them. If
+//! this crate compiles, the existing subsystem APIs are sufficient to compose a
+//! frame.
 //!
 //! ## Determinism
 //!
@@ -92,6 +97,8 @@ pub mod adapters;
 mod budget;
 mod driver;
 mod error;
+#[cfg(feature = "region")]
+pub mod region_stage;
 mod report;
 mod stage;
 mod traits;
@@ -108,6 +115,11 @@ pub use error::{
     WorldFrameCause, WorldFrameContractRule, WorldFrameError, WorldFrameFailure,
     WorldFrameRecovery, WorldFrameRollback,
 };
+#[cfg(feature = "region")]
+pub use region_stage::{
+    ErosionWriteback, PreparedWriteback, RegionStageError, WorldFrameErosionSource,
+    WorldFrameTerrainWriteback,
+};
 pub use report::{
     WorldFramePhysicsSummary, WorldFrameReport, WorldFrameResidencySummary,
     WorldFrameSimulationSummary, WorldFrameStreamingSummary, WorldFrameSubStep, WorldFrameTail,
@@ -115,8 +127,9 @@ pub use report::{
 };
 pub use stage::WorldFrameStage;
 pub use traits::{
-    PhysicsFrameReceipt, PhysicsSealReceipt, PhysicsStepReceipt, ResidencyReceipt,
-    SimulationStepReceipt, StreamingPassReceipt, WorldFramePassKind, WorldFramePhysics,
-    WorldFramePublished, WorldFrameResidency, WorldFrameSimulator, WorldFrameStageError,
-    WorldFrameStreaming, WorldFrameStreamingPhase,
+    PhysicsFrameReceipt, PhysicsSealReceipt, PhysicsStepReceipt, RegionRebuildReceipt,
+    ResidencyReceipt, SimulationStepReceipt, StreamingPassReceipt, WorldFramePassKind,
+    WorldFramePhysics, WorldFramePublished, WorldFrameRegionRebuild, WorldFrameRegionStage,
+    WorldFrameResidency, WorldFrameSimulator, WorldFrameStageError, WorldFrameStreaming,
+    WorldFrameStreamingPhase,
 };

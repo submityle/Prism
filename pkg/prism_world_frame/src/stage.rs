@@ -21,6 +21,8 @@ pub enum WorldFrameStage {
     Physics,
     /// Run one world simulation tick of the current fixed step.
     Simulate,
+    /// Write this frame's terrain erosion back and rebuild the touched regions.
+    Region,
     /// Run one streaming pass at a fixed-step boundary.
     Stream,
     /// Select and request residency work once the streaming truth is published.
@@ -49,22 +51,33 @@ impl WorldFrameStage {
     /// 4. [`Self::Simulate`] — the world simulation stays downstream of physics
     ///    for the same reason, and because a simulation tick may consume the
     ///    physics result of the step it belongs to.
-    /// 5. [`Self::Stream`] — streaming may only publish once, atomically, at a
+    /// 5. [`Self::Region`] — the terrain write-back of a frame is a function of
+    ///    that frame's simulation output and a precondition of the geometry the
+    ///    streaming commit publishes. The edit republishes tile payloads and
+    ///    names the bricks, seams, collision tiles and nav tiles it invalidated;
+    ///    `rebuild_regions` is the consumer of exactly those lists, and a
+    ///    streaming commit that published a pre-edit brick would weld pre-edit
+    ///    vertices (`pkg/prism_world_terrain/src/region_rebuild.rs`, "the order is
+    ///    a contract"; `pkg/prism_world_runtime/src/carve_bridge.rs` produces the
+    ///    lists). Nothing downstream of the rebuild may run first, and nothing
+    ///    upstream of it can supply this frame's erosion.
+    /// 6. [`Self::Stream`] — streaming may only publish once, atomically, at a
     ///    fixed-step boundary (`reload_cells_and_trees_atomic`, phase ④ of
     ///    `StreamingTickPhase::ORDER`); the boundary itself is chosen by
     ///    `SubStepScheduler::runs_streaming`.
-    /// 6. [`Self::Residency`] — residency and HLOD selection must observe the
+    /// 7. [`Self::Residency`] — residency and HLOD selection must observe the
     ///    committed world, so they run after the streaming commit
     ///    (`HlodStreamingSelector::plan` derives from the committed view).
-    /// 7. [`Self::Seal`] — the barrier has to be sealed after its last sub-step
+    /// 8. [`Self::Seal`] — the barrier has to be sealed after its last sub-step
     ///    (`SdfPhysicsCommitBarrier::finish_frame` rejects
     ///    `MissingSubSteps`), and the scheduler seals the frame after its last
     ///    body callback (`SubStepBody::end_frame`).
-    pub const ORDER: [Self; 7] = [
+    pub const ORDER: [Self; 8] = [
         Self::Clock,
         Self::Prepare,
         Self::Physics,
         Self::Simulate,
+        Self::Region,
         Self::Stream,
         Self::Residency,
         Self::Seal,
@@ -77,6 +90,7 @@ impl WorldFrameStage {
             Self::Prepare => "prepare",
             Self::Physics => "physics",
             Self::Simulate => "simulate",
+            Self::Region => "region",
             Self::Stream => "stream",
             Self::Residency => "residency",
             Self::Seal => "seal",
@@ -90,9 +104,10 @@ impl WorldFrameStage {
             Self::Prepare => 1,
             Self::Physics => 2,
             Self::Simulate => 3,
-            Self::Stream => 4,
-            Self::Residency => 5,
-            Self::Seal => 6,
+            Self::Region => 4,
+            Self::Stream => 5,
+            Self::Residency => 6,
+            Self::Seal => 7,
         }
     }
 }

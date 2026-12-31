@@ -8,7 +8,7 @@
 
 ## 1. 帧内固定次序
 
-`WorldFrameStage::ORDER` 是帧的七个位置，顺序固定，报告里的
+`WorldFrameStage::ORDER` 是帧的八个位置，顺序固定，报告里的
 `WorldFrameReport::stage_order` 逐位置记录本次帧实际走过的阶段：
 
 | # | 阶段 | 谁在做事 | 出处（既有契约） |
@@ -17,9 +17,10 @@
 | 1 | `Prepare` | 打开物理账本、申请帧级子步预算 | `SubStepScheduler::advance` 先 `body.begin_frame(plan)`；`pkg/prism_world/docs/fixed_step_substep_contract_zh.md` §2 |
 | 2 | `Physics` | 每个子步消费一张票证并步进 | `fixed_step.rs`（`SubStepBody::physics_step` 先于 `simulation_step`）；`pkg/prism_world_physics_bridge/docs/prism_world_sdf_substep_barrier_design_zh.md` §3 |
 | 3 | `Simulate` | 世界模拟 tick | `pkg/prism_world_sim/src/sim.rs`（`WorldSim::step`）；同上 §3 |
-| 4 | `Stream` | 流式五阶段（提交只允许一次） | `pkg/prism_world/src/streaming_tick.rs`（`StreamingTickPhase::ORDER`）；`pkg/prism_world/docs/streaming_tick_design_zh.md` §3、§4 |
-| 5 | `Residency` | HLOD 选择与请求生成 | `pkg/prism_world_residency/src/hlod_streaming.rs`（`HlodStreamingSelector::plan`）；`pkg/prism_world_residency/docs/hlod_streaming_zh.md` |
-| 6 | `Seal` | 封帧、核对账本算术 | `fixed_step.rs`（`FrameSeal::from_report`，`end_frame` 在成功与中止两条路径各调用一次） |
+| 4 | `Region` | 本帧侵蚀 delta 写回 → 砖块/接缝/碰撞/导航重建（feature `region`，见 §8） | `pkg/prism_world_terrain/src/region_rebuild.rs`（`rebuild_regions`、"the order is a contract"）、`pkg/prism_world_terrain/src/heightfield_edit.rs`（`prepare`/`apply`）、`pkg/prism_world_runtime/src/carve_bridge.rs`（侵蚀 → `HeightEditInvalidation`） |
+| 5 | `Stream` | 流式五阶段（提交只允许一次） | `pkg/prism_world/src/streaming_tick.rs`（`StreamingTickPhase::ORDER`）；`pkg/prism_world/docs/streaming_tick_design_zh.md` §3、§4 |
+| 6 | `Residency` | HLOD 选择与请求生成 | `pkg/prism_world_residency/src/hlod_streaming.rs`（`HlodStreamingSelector::plan`）；`pkg/prism_world_residency/docs/hlod_streaming_zh.md` |
+| 7 | `Seal` | 封帧、核对账本算术 | `fixed_step.rs`（`FrameSeal::from_report`，`end_frame` 在成功与中止两条路径各调用一次） |
 
 ### 1.1 每条次序约束为什么是这个顺序
 
@@ -45,19 +46,25 @@
    违反即 `WorldFrameContractRule::InterimCommit`；同一帧出现的第二次提交即
    `SecondCommit`。`text/unit/frame_failure.rs` 与
    `text/unit/frame_order.rs` 各有一条断言。
-5. **驻留选择在提交之后，且失败不留痕。** `HlodStreamingSelector::plan` 的派生阶段
+5. **地形写回在模拟之后、提交之前。** 写回的输入是**本帧**仿真输出（放在 `Simulate`
+   之前就只能看到上一帧的 delta），产物是**流式提交要发布的几何**（放在 `Stream` 之后，
+   接缝就会用改前顶点焊、砖块/网格世代对不上，正是 `region_rebuild` 的
+   `StaleMesh`/`StaleBricks`/`StaleSeamRow` 检查）。触发点是最后一个子步的末尾，
+   一帧一次；`steps_planned == 0` 的帧不进入。详见 §8 与
+   `pkg/prism_world_frame/docs/region_stage_design_zh.md`。
+6. **驻留选择在提交之后，且失败不留痕。** `HlodStreamingSelector::plan` 的派生阶段
    在任何状态改动之前就可失败，被拒的一遍不会改写驻留状态
    （`hlod_streaming.rs`；`hlod_streaming_zh.md`「可断言与确定性」）。编排器把它放在
    `Stream` 之后，正好是「这一帧能看到新提交的资产」的第一步。
-6. **封帧只看算术，不看情绪。** `FrameSeal` 由调度器在成功与被中止两条路径各产生一次
+7. **封帧只看算术，不看情绪。** `FrameSeal` 由调度器在成功与被中止两条路径各产生一次
    （`fixed_step.rs` `abort` 路径同样调用 `end_frame`），编排器在 `Seal` 里核对
    `steps_executed + steps_abandoned == steps_planned`，不等即
    `WorldFrameContractRule::SealArithmetic`。
 
 ## 2. 预算：一维一维在动作前检查，差一即拒
 
-`WorldFrameBudget` 有五个维度，与 `WorldFrameWorkDimension::ORDER` 一一对应：
-子步数、模拟 work、物理 work、流式 work、驻留 work。每一维都在**动作之前**走
+`WorldFrameBudget` 有六个维度，与 `WorldFrameWorkDimension::ORDER` 一一对应：
+子步数、模拟 work、物理 work、地形写回 work、流式 work、驻留 work。每一维都在**动作之前**走
 `WorldFrameWorkLedger::reserve`：`required = used + requested`，`required > limit`
 即 `WorldFrameBudgetExceeded`（带 `used/requested/required/limit` 与 `overshoot()`），
 此时该动作一次都没发生。`text/unit/frame_budget.rs` 用八条测试逐维「减一即拒」：
@@ -67,8 +74,14 @@
 | 子步 | `Prepare` | 已用 0、请求 3、上限 2，物理一次都没跑 |
 | 物理 | `Physics` | 上限 0，`physics.steps == 0` |
 | 模拟 | `Simulate` | 物理已跑 1 步、模拟 0 步 |
+| 地形写回 | `Region` | 编辑未 apply、几何指纹不变（`text/unit/region_stage.rs::budget_refusal_precedes_the_first_change`） |
 | 流式 | `Stream` | 提交未发生 |
 | 驻留 | `Residency` | 已发生的提交保留，`residency.is_none()` |
+
+地形写回维默认**关闭（上限 0）**：`WorldFrameBudget::new(..)` 沿用它原来的五个参数，
+宿主装了地形阶段却忘了给预算，第一帧有 delta 时会在第一次写盘前得到
+`WorldFrameCause::Budget { stage: Region, .. }`，而不是无预算地跑（fail-closed）。
+需要时用 `WorldFrameBudget::with_region_work(limit)` 显式打开。
 
 预算之外还有一层**超额**检查：阶段为自己的动作申报 `x`，实际却记账 `y > x`，
 即 `WorldFrameCause::Overspend { stage, dimension, declared, actual }`
@@ -159,10 +172,12 @@ crate 会把世界所有权也搬进来。因此本 crate 只定义 `WorldFrameS
 
 ## 6. 最小 feature
 
-`default = ["simulation"]`；`physics` / `residency` / `all` 可选。核心编排器在零
+`default = ["simulation"]`；`physics` / `residency` / `region` / `all` 可选。核心编排器在零
 子系统下也能编译并跑固定步长帧（`&()` 实现的空阶段），
 `text/unit/frame_order.rs::the_empty_driver_still_runs_a_fixed_step_frame` 与
 `cargo check -p prism_world_frame --no-default-features` 同时证明这一点。
+`region` 默认**关闭**：关掉时 `WorldFrameTerrainWriteback` 与 `prism_world_terrain`
+都不参与编译，帧行为与扩容前逐位相同（`Reg = ()`）。
 
 ## 7. 边界与决策点
 
@@ -177,3 +192,21 @@ crate 会把世界所有权也搬进来。因此本 crate 只定义 `WorldFrameS
 4. **未做**：`SchedulerOwnedPhysics` 的 ⑤ 阶段钩子没有接进本 crate（流式阶段在
    本 crate 里是「一遍 = 一次调用」，⑤ 属于宿主侧的 tick 内部）；
    多世界/多视口的帧合并、异步提交的完成通知、GPU 侧时间线均不在本 crate 范围内。
+
+## 8. 地形写回与重建阶段（`Region`，feature `region`）
+
+位置、数据流、work 记账口径、失败分类与续跑语义都在
+[`region_stage_design_zh.md`](./region_stage_design_zh.md) 里，此处只记三条与本文档
+直接相关的结论：
+
+1. **位置是契约**：`Region` 在 `Simulate` 之后（输入是本帧仿真输出）、`Stream` 之前
+   （提交发布的是改后几何）。`WorldFrameStage::position()` 与 `ORDER` 同步扩到 8 位，
+   `text/unit/region_stage.rs::stage_order_places_region_between_simulate_and_stream`
+   断言 `Simulate < Region < Stream` 且 `position()` 与 `ORDER` 一致。
+2. **work 是读回来的，不是估的**：申报值 = 宿主映射申报 + `HeightEditPlan::stats().work_units`
+   + `RebuildPlan::work_units()`；上报值用 `RegionRebuildReport::work_units()` 实测，
+   差额走既有的 `Overspend` 检查。预算拒绝发生在 `store.apply` **之前**。
+3. **侵蚀映射走端口**：本 crate 不能依赖 `prism_world_runtime`（它已可选依赖本 crate，
+   反向即 `error: cyclic package dependency`），所以映射由宿主实现
+   `WorldFrameErosionSource`，帧侧只认 `HeightEditPlan`；测试用 terrain 原生
+   `HeightfieldEditStore::prepare` 造真 delta，不复制映射逻辑。
