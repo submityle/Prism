@@ -4548,7 +4548,7 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
 | 白炉 | `sigma_s∈{0.05,0.5,2,32}` × `thickness∈{0.01,0.3,5}` × `cos∈{1,0.5,0.1}` × `twice`，每通道 `|R+T-1| < 1e-3`（实测 0），`tau` 最大 160 |
 | 参考对拍 | `SlabMedium` 20 000 walks、8 行网格：低反照率 worst `8.42e-3`；`a==1` 参考 `|total-1|<2e-2` 而模型精确 1.0；`a>0.35` 用单边带 `-2e-2 < model-ref <= reflected+2e-2`；包络外探针 `tau=5,a=0.8` 打印 0.80135 / 0.32074（约 2.5× 高估，文档化边界） |
 | CPU pin | `medium_collapse` 在 `scattering==0` 时与 `prism_math::ops::exp` 逐 bit 相同（用 `f32::exp` 差 1 ULP） |
-| GPU 对拍 | `physical_gpu_scattering_media_match_cpu_single_scatter_collapse`：2/3 层 × 静态/绑定 6 次 dispatch，`max_rel = 5.995048e-4`、`max_abs = 9.41658e-3`，`1 passed`（306.56 s）；`moved` 2.59e-3 / 1.08e-2 / 1.71e-3，散射确实改变响应 |
+| GPU 对拍 | `physical_gpu_scattering_media_match_cpu_two_flux_media`（L30 改名，此处是 L25 的原始数字）：2/3 层 × 静态/绑定 6 次 dispatch，`max_rel = 5.995048e-4`、`max_abs = 9.41658e-3`，`1 passed`（306.56 s）；`moved` 2.59e-3 / 1.08e-2 / 1.71e-3，散射确实改变响应 |
 | 测试计数 | material `--lib` **1135/0**（+6）、shading `layered` **68/0**（+3）、authoring `--lib --tests` **276/0**、`prism_render_app` GPU 用例 **1/0**、既有 `layered` **26/0** |
 | 编辑器三视图 | `MaterialPanelView{Layers(默认),Graph,Medium}` + `material:view:*`；切换只改呈现状态（不进 undo、不改 revision/dirty/status）；状态行前缀 `view: <label> | status: …`；Graph 视图给 hash/root/nodes/terminals/interfaces/media/layers/decision/layered response/bound response + 5 条成本行；Medium 视图给外部介质、逐层介质与 `medium stack:` 摘要（含 `scattering=none|present`），桥接失败显示 `medium: unavailable (<LayerStackMediumError>)` |
 | 布局 | 三个视图按钮追加在既有工具栏行（激活项 `[layers]`），工具栏以下行坐标不变；摘要视图替换整段作者体，落在同一 900 px 裁剪区，`view_buttons_are_reachable_at_900px` 断言命中框宽高 > 0 且与 `material:undo` 同行 |
@@ -4705,3 +4705,26 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 | 默认取值断言 | `material_panel_publish_writes_xml_and_manifest_from_the_gate` 增 `three_channel` + `absorption_only` |
 | 模式切换断言 | `material_panel_publish_manifest_records_the_spectral_mode` 切到光谱后清单为 `spectral` |
 | 清理 | 删除 `write_publish_files` 上被 L29 取代的旧文档注释 |
+## 8.91 2026-12-31 L30（二）介质散射的双通量透射与反射出口
+
+| 项 | 结果 |
+| --- | --- |
+| GPU 对拍 `physical_gpu_scattering_media_match_cpu_two_flux_media` | **1 passed / 0 failed / 1458 filtered**，227.71 s（lead 复跑；改名前后代码相同） |
+| 对拍误差 | `max_rel = 4.795542e-4`、`max_abs = 8.97789e-3`，预算 `ROUGH_RESPONSE_TOLERANCE = 3.0e-3` 绝对 |
+| 对拍诊断 `moved` | 2l_mixed_boundfalse/boundtrue 1.0140419e-2、2l_both_boundfalse/boundtrue 9.9954605e-3、3l_middle_boundfalse/boundtrue 1.3045222e-3 |
+| `-p prism_render_shading --lib` | **3533 passed / 0 failed / 7 ignored**，33.83 s |
+| `-p prism_render_shading --lib layered` | 76 passed / 0 failed / 1 ignored |
+| `-p prism_render_material --lib` | **1157 passed / 0 failed** |
+| `-p prism_render_material --lib directional_codegen` | 64 passed / 0 failed |
+| CPU 能量界 | `medium_two_flux_keeps_energy_bounded_and_reduces_to_beer`：`sigma_s == 0` 与塌缩 `to_bits` 逐位相等；`a_0 == 1` 时 `T + R == 1`；4×4×2 网格全程 `T + R <= 1` |
+| CPU 真实性 | `medium_two_flux_tracks_the_reference_walk_better_than_the_collapse`：每点相对误差 ≤ 0.35，`albedo=0.8, tau=5` 绝对误差 ≤ 0.01（塌缩同点 > 0.5） |
+| 反射瓣 | `medium_reflection_lobe_is_energy_bounded_and_reciprocal`：能量 ≤ `1/π`，`sqrt(cos_v·cos_l)` 保证互易 |
+| 生成器 | `scattering_media_emit_the_reflection_outlet_and_validate`：2/3 层 × `sigma_s ∈ {0.5, 2.5}` × 厚度 `{0.3, 2.0}` × static/bound，naga 30 全通过，每散射层恰一处 `prism_layer_medium_reflection(`，源码 < 64 KiB |
+| 无散射字节 | `scattering_free_stacks_keep_their_transport_bytes`：19799 / 26953 / 34022 B 不变 |
+| 改动规模 | 5 文件 +759 / −65（WGSL +132/−61、`transport.rs` +71、`directional_codegen/tests.rs` +207、`layered.rs` +222、`layered/tests.rs` +192） |
+
+三点说明：
+
+1. **首轮失败与根因**。首次对拍在 `2l_mixed_boundfalse` 差 3.14e-3（GPU 3.0112033 / CPU 3.0143452，预算 3.0e-3）。逐项核对余弦来源、薄膜、分支权重、`twice`、厚度后确认五项两侧一致，差异来自 CPU 半球求积表：`layer_optics` 的 `attenuation` 闭包仍用旧塌缩，而生成器的 `layer_qat1`/`layer_qat2` 已改用双通量，`return_factor`/`escape`/`diffuse_reflectance` 因此两侧不同源。修复一处（`scattering > 0` 走 `medium_two_flux(..).0`）后误差降到 4.79e-4。附带发现的判据：把瓣在两侧都换成常数 1.0 相对差仍是 4.2e-3，两侧都关掉仍剩 1.45e-3，说明残差里没有瓣的份额。
+2. **没有改容忍度、没有改测试文件**。用例的 `ROUGH_RESPONSE_TOLERANCE` 与夹具都是 L25 的，本轮只重命名（`…_single_scatter_collapse` → `…_two_flux_media`）并更新注释，因为模型已经不是塌缩；上面数字取自改名前的同一次运行。
+3. **唯一的行为性改动**在 CPU 求积表：散射层的内部回返、逃逸与漫反射率现在按双通量透射积分。`scattering == 0` 的栈逐位不变（源码字节 pin 与 `to_bits` 断言都在）。

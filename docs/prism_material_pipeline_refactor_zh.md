@@ -4749,7 +4749,7 @@ out[c]     = T[c] + a[c] * (1 - T[c])  ==  1 - (sigma_a[c] / sigma_t[c]) * (1 - 
 - **参考对拍**（`SlabMedium`，20 000 walks，8 行网格）：低反照率 worst `|model - reference| =
   8.42e-3`；`a == 1` 时参考 `|total - 1| < 2e-2` 而模型精确 1.0；`a > 0.35` 用单边带
   `-2e-2 < model - ref <= reflected + 2e-2`（理论包络：偷走的能量不超过反射瓣）。
-- **GPU 对拍**：`physical_gpu_scattering_media_match_cpu_single_scatter_collapse`，2/3 层 × 静态/绑定
+- **GPU 对拍**：`physical_gpu_scattering_media_match_cpu_two_flux_media`（L30 前名 `…_single_scatter_collapse`），2/3 层 × 静态/绑定
   共 6 次 dispatch，`max_rel = 5.995e-4`（阈值 3e-3），散射使 CPU 响应位移 1.71e-3 ~ 1.08e-2。
 - **CPU pin**：`medium_collapse` 在 `scattering == 0` 时与 `prism_math::ops::exp` 逐 bit 相同；
   用 `f32::exp` 会差 1 ULP（这是该 pin 抓住的第一个真实 bug）。
@@ -5121,6 +5121,7 @@ L25 已交付单次散射塌缩（`medium_collapse`）：散射能量按 `albedo
 - 但 KM 把大量能量记进**反射**（同点 0.49907 对参考 0.28424，`R + T = 0.536` 而参考 0.321），而在役模型把非束能量全部记进**前向**。
 - 分层传输只消费**透射束**：介质反射没有出口（`Op::Layer` 只把束传给下一层，接口反射由 Fresnel 负责）。直接换成 KM，等于把本该返回观察者的能量静默丢弃，透射材质会变暗，而这不是物理变暗、只是记账变暗。
 - 因此在役模型保留，本轮只把测量固化成仪器与本节记录。**解锁条件**：分层传输新增一个“介质散射反射瓣”（与 L27 的绒面瓣、L20 的 glint 瓣同一挂载点，从 `Op::Layer` 向观察者方向吐出一份漫反射），届时 `T` 取 KM、`R` 取 KM 的反射项，能量才能在两个出口之间守恒。
+- **状态（2026-12-31，L30）**：解锁条件已满足并在 §17.7.74 落地——反射出口 `interface_medium_reflection_beam` 与双通量 `medium_two_flux` 同时接入，`§17.7.74.4` 给出 GPU 对拍与参考游走的证据；本节表格保留为选型时的原始测量。
 
 ##### 17.7.71.4 仍未完成
 
@@ -5174,6 +5175,69 @@ L16 的发布动作只做了“每个文件各自 `tmp` + `rename`”，于是�
 
 - `medium_model` 目前只可能在面板里取到 `absorption_only`（面板尚未提供散射输入，散射经 XML 或会话编辑进入），因此该字段的 `single_scatter` 取值还没有面板级用例。
 - 清单版本号仍是 1：新增字段是向后兼容的**读取侧**扩展，但严格读者若做字段白名单需要同步；版本升级留到下一次破坏性变更一起做。
+
+#### 17.7.74 L30（二）：介质散射的反射出口与双通量透射（2026-12-31）
+
+§17.7.71 的裁决把“介质反射出口”列为切换双通量（Kubelka-Munk）的前置条件：当时的在役模型把每一个非弹性光子都折进前向束，厚介质透射因此高估到 21.9 倍（`albedo=0.8, tau=5`：模型 0.80135，参考 0.03650），而光学上本该返回观察者的那部分能量在分层传输里**没有出口**。本轮把这个出口补上，并同时把透射切到双通量——两个出口必须一起改，否则只是把能量从一处搬到另一处。
+
+##### 17.7.74.1 双通量库
+
+`medium_two_flux(absorption, scattering, thickness, cosine, twice) -> ([f32; 3], [f32; 3])`（`pkg/prism_render_shading/src/layered.rs:1964`）返回 `(T, R)` 两束，逐通道：
+
+- `sigma_t = sigma_a + sigma_s`、`a_0 = sigma_s / sigma_t`、板内光学距离 `sd = sigma_s * thickness * (twice ? 2 : 1) / cos`；
+- `a_0 >= 1`（无吸收）：`T = sd / (1 + sd)`、`R = 1 / (1 + sd)`；
+- 否则 `a = 1 / a_0`、`b = sqrt(a² - 1)`、`den = a·sinh(b·sd) + b·cosh(b·sd)`、`T = b / den`、`R = sinh(b·sd) / den`；
+- `sigma_s <= 0` 走历史 Beer 项，**逐位**等于旧的 `medium_collapse`（`cosine <= 0` 的早退只留在散射分支，因为塌缩的退化角在该分支不可达）。
+
+`T + R <= 1` 由构造保证（`a_0 == 1` 时恰好等于 1），把散射份额拆成两束不可能造能量。`sinh`/`cosh` 在两侧都用 `0.5 * (e^x ∓ e^-x)` 手写展开而不是调库函数：CPU 与 WGSL 必须是同一棵表达式树，否则两边各差几 ULP，反射瓣这种“小量叠加”会把误差放大。`b·sd` 超过 80 时 f32 指数溢出，两侧都饱和到 `80.0`；该处比值已收敛到半无限厚极限 `(0, a - b)`，饱和复现到 f32 噪声内。
+
+##### 17.7.74.2 反射出口
+
+`interface_medium_reflection_beam(normal, view, light, eta, absorption, scattering, thickness) -> f32`（`layered.rs:2811`，WGSL 孪生 `prism_layer_medium_reflection`）：
+
+- `lobe = R_mean · (cos_l / π) · t_v · t_l`，与 `prism_layer_sheen_lobe` 同一 `BRDF · cos(light, n)` 约定，可以直接加进反射响应；
+- `R_mean` 是三通道算术平均（瓣是标量，束是矢量：三束反射无法各自挂到同一个标量上，这是一个显式记账损失）；
+- 板内余弦取 `sqrt(cos_v · cos_l)` 而不是 `cos_v`：除以约定里的 `cos_l` 后瓣必须对 `(view, light)` 对称，几何均值在法向入射与 `view == light` 时仍等于真实余弦，并且让互易性可测；
+- 两次穿界面的 Fresnel 透射 `t_v · t_l` 折进来，配合 `R <= 1`、`cos_l / π <= 1/π`、`t_v · t_l <= 1` 把响应压在 `1/π` 以下；非正/非有限散射系数与 IOR、退化几何、任何非有限乘积一律返回 0。
+
+生成器（`directional_codegen/transport.rs:1176`）在每个散射层发一次
+
+```wgsl
+let layer_mrefl7 = prism_layer_medium_reflection(layer_n0, layer_lsl0.direction, layer_lsl0_target_direction, layer_eta6, layer_abs7, layer_sct7, layer_thickness7);
+```
+
+并把它并入反射项列表。方向取**当前 scope** 而不是折射后的 child scope：child 是过界面之后的方向，属另一个量。无散射的栈不发这个寄存器，静态/绑定源码字节保持不变（pin 仍是 19799 / 26953 / 34022 B）。
+
+##### 17.7.74.3 半球求积表必须同源
+
+GPU 对拍首轮失败（`2l_mixed_boundfalse`：GPU 3.0112033 / CPU 3.0143452，差 3.14e-3，预算 3.0e-3）。逐一核对后确认余弦来源、薄膜、分支权重、`twice`、厚度五项两侧完全一致，差异来自 **CPU 半球求积表**：`transport.rs:218` 展开的 `layer_qat1`/`layer_qat2` 已经改用双通量，而 `layer_optics` 的 `attenuation` 闭包（`layered.rs:2155`）仍在用旧塌缩，于是 `return_factor` / `escape` / `diffuse_reflectance` 两侧不是同一个数，再经 `layer_ol_rf` → `layer_l_eff` → `layer_l_gain` 进入直射。
+
+修复只有一处：`attenuation` 在 `scattering > 0` 时改走 `medium_two_flux(..).0`，`scattering == 0` 仍走旧塌缩。这也是本轮唯一的行为性改动——散射层的内部回返、逃逸与漫反射率现在按双通量透射积分，而不是按塌缩。
+
+一个用于定位的现象值得记下来：把瓣在两侧都换成常数 1.0，相对差仍是 4.2e-3；两侧都关掉，仍剩 1.45e-3。这说明残差里没有瓣公式或瓣方向的份额，只能来自求积表。
+
+##### 17.7.74.4 证据
+
+| 项 | 结果 |
+| --- | --- |
+| GPU 对拍 `physical_gpu_scattering_media_match_cpu_two_flux_media` | **1 passed**，`max_rel = 4.795542e-4`、`max_abs = 8.97789e-3`（预算 `ROUGH_RESPONSE_TOLERANCE = 3.0e-3` 绝对） |
+| 对拍自身诊断 `moved` | 2l_mixed 1.0140419e-2、2l_both 9.9954605e-3、3l_middle 1.3045222e-3 |
+| `-p prism_render_shading --lib` 全量 | **3533 passed / 0 failed / 7 ignored** |
+| `-p prism_render_shading --lib layered` | 76 passed / 0 failed / 1 ignored |
+| `-p prism_render_material --lib` | **1157 passed / 0 failed** |
+| `-p prism_render_material --lib directional_codegen` | 64 passed / 0 failed |
+| CPU 能量界 | `medium_two_flux_keeps_energy_bounded_and_reduces_to_beer`：`sigma_s == 0` 与塌缩 `to_bits` 逐位相等；`a_0 == 1` 时 `T + R == 1`；4×4×2 网格全程 `T + R <= 1` |
+| 对参考的真实性 | `medium_two_flux_tracks_the_reference_walk_better_than_the_collapse`：每点相对误差 ≤ 0.35，`albedo=0.8, tau=5` 绝对误差 ≤ 0.01，塌缩同点 > 0.5 |
+| 反射瓣互易与能量界 | `medium_reflection_lobe_is_energy_bounded_and_reciprocal` |
+| 生成器 | `scattering_media_emit_the_reflection_outlet_and_validate`：2/3 层 × `sigma_s ∈ {0.5, 2.5}` × 厚度 `{0.3, 2.0}` × static/bound，naga 30 全通过，每个散射层恰好一处 `prism_layer_medium_reflection(`，源码 < 64 KiB |
+| 无散射字节 | `scattering_free_stacks_keep_their_transport_bytes`：19799 / 26953 / 34022 B 不变 |
+
+##### 17.7.74.5 仍未完成
+
+- 反射瓣把三通道反射折成标量：掠射或强吸收介质里 R、G、B 差得远时会丢色，要保色得让瓣变成 `vec3` 并贯穿到 direct 累加（会改动响应接口与一批调用点）。
+- 求积表现在按双通量透射积分，但 `escape` 仍按“非弹性即前向”的老假设分配回返比例；高反照率厚介质里这会低估内部多次反射的总逃逸量，需要把 `escape` 也拆成前向/返回两束。
+- 折射阴影与 GI 边界仍未考虑散射介质：介质只影响直射的透射与这份反射瓣，环境光与其它物体看到的仍然是表面。
+- 双通量是各向同性、平面平行、无界面反射耦合的近似；`g != 0`（各向异性散射）仍被 `MediumScattering::new` 拒绝，体积内多次散射需要随机游走或扩散近似，不在本轮。
 
 ### 17.8 核心分层之后的次时代升级路线
 
@@ -5883,3 +5947,13 @@ L27 关闭了“纤维/绒面”这一物理能力档的第一条：
 **结论**：作者与流水线之间的接口已经闭合（清单可枚举、可对账、面板可见，层可插可复制可删除、提交有
 一行报告），材质侧剩下的开放项全部落在**证据**与**物理能力档**上；L28 之后不应再加“编辑器动作”，
 下一步应回到体积多次散射或主帧/跨后端证据。
+
+## 18.32 2026-12-31 裁决更新（截至 L30）
+
+| §18.31 条目 | L30 后的状态 |
+| --- | --- |
+| 多次散射体积 / 介质反射出口 | **已关闭（近似档）**：双通量 `(T, R)` 与反射瓣 `interface_medium_reflection_beam` 同时接入，CPU/WGSL 同表达式树，GPU 对拍 `max_rel = 4.79e-4`；半球求积表的 `attenuation` 一并改为双通量透射，两侧首次同源（§17.7.74）。仍未闭合：反射瓣逐通道折叠为标量、`escape` 仍按前向记账、各向异性散射 `g != 0` 被拒、折射阴影与 GI 不看介质 |
+| 发布清单能力档 | **已关闭**：清单新增 `film_spectrum` 与 `medium_model` 两个稳定 tag（§17.7.73） |
+| 其余（主帧全链 readback golden、跨后端/多适配器 P50-P95-P99、realtime↔PT 图像 parity、完整 MaterialX、状态损伤联动、时空重建、GPU 编译调度接入消费方、目录级原子发布、图视图删除层） | 不变，仍开放 |
+
+**结论**：介质这条线在本轮从“只有前向束的塌缩模型”变成“两个出口、两侧同源的近似档”，但它是**平面平行、各向同性、界面无耦合**的近似，不是体积路径追踪；下一步若要再往上走，代价最高的一项是把反射瓣升成三通道并让 `escape` 也分成两束（§17.7.74.5 前两条），收益最大的一项仍是证据链（主帧全链 readback golden 与跨后端/多适配器分位数）。
