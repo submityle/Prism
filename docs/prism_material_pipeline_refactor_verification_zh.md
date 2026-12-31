@@ -4913,3 +4913,24 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 * 比值上界 `8` 是防御性的：`bare` 趋零时比值会发散，钳位保证 `diffuse_reflectance` / `escape` 仍落在 clamp 内，不会把增益推成负值。
 * `diffuse_reflectance` 在粗糙介电界面上往往已经饱和到 0（裸界面与有膜界面都一样），所以色散证据取 `escape` 与 `return_factor`；测试同时接受“饱和为零”与“可分辨色差”两种形态。
 * GPU 对拍在提交后于可编译窗口重跑：`physical_gpu_filmed_layers_match_cpu_interference_response` **1 passed / 0 failed，469.58 s**，`[film] tested=12 max_abs=0.000921 max_rel=0.000858`。上一版（L35）为 `0.003877 / 0.009842`，改善来自两侧的粗糙有膜增益表首次同源：此前 CPU 表用裸 Fresnel 广播、GPU 表用另一形状的标量，响应通道的差主要体现在多散射增益上。
+
+## 8.101 2026-12-31 L38 不可信输入的统一模糊语料
+
+8.101.1 结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_render_material_authoring --lib --tests` | **289 passed / 0 failed**（20 个二进制；新增 `untrusted_corpus` 4 项） |
+| 层栈语料（600 例） | accepted 19 / rejected 581 |
+| 状态绑定语料（400 例） | accepted 6 / rejected 394 |
+| 预设清单语料（400 例） | accepted 38 / rejected 362 |
+| 上限守卫 | `max_xml_bytes`、`max_xml_depth`、`max_layers`、`too_many_bindings`、`byte_limit` 全部在边界两侧断言，且校验错误串里的守卫名 |
+| 版本门 | 版本 1 绑定文档被拒并指向 `from_xml_with_legacy_indices`；迁移后绑定指向原层身份 |
+| 被拒编辑 | `to_xml()` 前后逐字节相同 |
+
+8.101.2 说明
+
+* 语料是**字节级**变异（位翻转/截断/片段复制/插入 `<`/删除），不是语法树级生成，因此它能证明“畸形输入不 panic、不静默接受”，不能证明“语义矛盾被拒”。
+* 每次解析都在 `catch_unwind` 里跑，panic 会被重抛成带原始文档的断言失败——这条测试的价值一半在于把 panic 变成可读报告。
+* 三处“接受”分支都要求再序列化幂等，避免出现“能解出对象但写不回去”的半个解析器。
+* `ThinFilm::new(4.5, ..)` 与 `set_parameter(FilmIor, 4.5)` 的分歧被写成断言：几何构造器只保证物理可表示，`1.0..=4.0` 属于作者侧文档范围。
