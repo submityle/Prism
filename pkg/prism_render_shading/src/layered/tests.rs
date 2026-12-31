@@ -3529,3 +3529,163 @@ fn medium_two_flux_tracks_the_reference_walk_better_than_the_collapse() {
     }
     assert!(checked >= 6, "only {checked} grid points reached the reference");
 }
+
+/// Instrument, not a gate: reports the CPU cost of one layered sample so the
+/// spectral film mode and the layer count have measured numbers instead of
+/// folklore. Run with
+/// `cargo test -p prism_render_shading --lib probe_layered_cpu_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "instrument: reports the layered CPU cost per sample"]
+fn probe_layered_cpu_cost() {
+    use std::time::Instant;
+
+    fn build(layers: usize, film: Option<ThinFilm>) -> CompiledLayeredResponse {
+        let mut b = OpticalGraphBuilder::new();
+        let schema = ClosureSchemaId::new(1);
+        let top = b.surface_with_content_hash(schema, 1).unwrap();
+        let bottom = b.surface_with_content_hash(schema, 2).unwrap();
+        let mut current = bottom;
+        for _ in 0..layers {
+            let interface = b
+                .layered_rough_interface(1.0, 1.45, 0.35, 0.0, None, film, None)
+                .unwrap();
+            let medium = b.medium([0.1, 0.2, 0.3], 0.5).unwrap();
+            current = b.layer(top, current, interface, medium).unwrap();
+        }
+        CompiledLayeredResponse::compile(b.finish(current, Default::default()).unwrap()).unwrap()
+    }
+
+    let ctx = context();
+    let provider = Provider {
+        terminals: vec![
+            (1, clear()),
+            (
+                2,
+                terminal(
+                    SurfaceSample {
+                        base_weight: 1.0,
+                        ..Default::default()
+                    },
+                    [1.0; 3],
+                ),
+            ),
+        ],
+    };
+    let budget = ShadingQuality::High.budget();
+    const SAMPLES: usize = 2_000;
+
+    for layers in [2usize, 3, 4] {
+        for (label, film) in [
+            ("none", None),
+            ("film-3ch", Some(film(1.38, 180.0))),
+        ] {
+            let program = build(layers, film);
+            let modes: [(&str, FilmSpectrum); 2] = [
+                ("three-channel", FilmSpectrum::ThreeChannel),
+                ("spectral", FilmSpectrum::Spectral),
+            ];
+            for (mode_label, spectrum) in modes {
+                if film.is_none() && spectrum == FilmSpectrum::Spectral {
+                    continue;
+                }
+                let program = program.clone().with_film_spectrum(spectrum);
+                let mut workspace = program.workspace();
+
+                let start = Instant::now();
+                program.prepare(&mut workspace, &provider, &ctx).unwrap();
+                let prepare = start.elapsed();
+
+                let start = Instant::now();
+                let mut checksum = 0.0f32;
+                for index in 0..SAMPLES {
+                    let phase = index as f32 * 0.01;
+                    let light = DirectLightSample {
+                        direction: [phase.sin(), phase.cos(), 1.0],
+                        illuminance: [1.0; 3],
+                        visibility: 1.0,
+                    };
+                    let out = program
+                        .evaluate_direct(&mut workspace, light, &budget)
+                        .unwrap();
+                    checksum += out.direct[0] + out.transmission[1] + out.direct[2];
+                }
+                let elapsed = start.elapsed();
+                println!(
+                    "[layered-cost] layers={layers} media={label} mode={mode_label}                      prepare_us={:.2} sample_ns={:.1} (checksum {checksum:.3})",
+                    prepare.as_secs_f64() * 1.0e6,
+                    elapsed.as_secs_f64() * 1.0e9 / SAMPLES as f64,
+                );
+            }
+        }
+    }
+}
+
+/// Order-of-magnitude canary for the CPU evaluator, next to the instrument
+/// above. The CPU path is the reference/validation evaluator, so its cost is
+/// allowed to be far from real time — but it must not blow up by an order of
+/// magnitude unnoticed, because every GPU parity test pays for it.
+///
+/// The bounds are deliberately loose (they are measured in the unoptimised test
+/// profile, which is several times slower than release) and only catch a
+/// complexity change, not a few percent of drift.
+#[test]
+fn layered_cpu_cost_stays_within_the_recorded_envelope() {
+    use std::time::Instant;
+
+    fn build(layers: usize) -> CompiledLayeredResponse {
+        let mut b = OpticalGraphBuilder::new();
+        let schema = ClosureSchemaId::new(1);
+        let top = b.surface_with_content_hash(schema, 1).unwrap();
+        let bottom = b.surface_with_content_hash(schema, 2).unwrap();
+        let mut current = bottom;
+        for _ in 0..layers {
+            let interface = b.interface(1.0, 1.45).unwrap();
+            let medium = b.medium([0.1, 0.2, 0.3], 0.5).unwrap();
+            current = b.layer(top, current, interface, medium).unwrap();
+        }
+        CompiledLayeredResponse::compile(b.finish(current, Default::default()).unwrap()).unwrap()
+    }
+
+    let ctx = context();
+    let provider = Provider {
+        terminals: vec![
+            (1, clear()),
+            (
+                2,
+                terminal(
+                    SurfaceSample {
+                        base_weight: 1.0,
+                        ..Default::default()
+                    },
+                    [1.0; 3],
+                ),
+            ),
+        ],
+    };
+    let budget = ShadingQuality::High.budget();
+
+    // `(layers, samples, budget_ns)`: 73, 585 and 37449 scopes respectively, so
+    // the recorded debug-profile costs are ~0.2 ms, ~2.4 ms and ~21 ms.
+    for (layers, samples, budget_ns) in [(2usize, 32usize, 5_000_000u128), (3, 16, 50_000_000), (4, 8, 500_000_000)] {
+        let program = build(layers);
+        let mut workspace = program.workspace();
+        program.prepare(&mut workspace, &provider, &ctx).unwrap();
+        let start = Instant::now();
+        for index in 0..samples {
+            let phase = index as f32 * 0.01;
+            let light = DirectLightSample {
+                direction: [phase.sin(), phase.cos(), 1.0],
+                illuminance: [1.0; 3],
+                visibility: 1.0,
+            };
+            program
+                .evaluate_direct(&mut workspace, light, &budget)
+                .unwrap();
+        }
+        let per_sample = start.elapsed().as_nanos() / samples as u128;
+        assert!(
+            per_sample < budget_ns,
+            "{layers} layers cost {per_sample} ns per sample, above the recorded envelope {budget_ns} ns"
+        );
+    }
+}
