@@ -29,6 +29,7 @@ pub mod response_source;
 pub mod medium_stack;
 pub mod rough_transport;
 mod sampler;
+pub mod schedule;
 pub mod shading_plan;
 pub mod spectral;
 pub mod state_graph;
@@ -168,6 +169,12 @@ pub use render_state::{
 };
 pub use resources::{MaterialResourceHandle, MaterialResourceKind, MaterialResourceTable};
 pub use sampler::{MaterialSamplerPolicy, MaterialSamplerPolicyError};
+pub use schedule::{
+    ArchetypeKey, CompileJob, CompileRequest, CompileScheduler, MaterialFeatureSet,
+    RequestDisposition, RequestPriority, ScheduleError, SchedulePlan, SchedulerLimits,
+    SchedulerStats, DEFAULT_CACHE_CAPACITY, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_PENDING,
+    DEFAULT_MAX_PER_FRAME, PREFETCH_DEADLINE_FRAMES, VISIBLE_DEADLINE_FRAMES,
+};
 pub use shading_plan::{
     is_exact_stylized_lobe_name, BlendDomain, BuiltinProgram, CacheChannel, CacheContract,
     ChannelMask, CompiledEntry, CompiledEntryError, ContractError, CostClass,
