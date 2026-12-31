@@ -8,8 +8,8 @@
 use crate::lighting::shadow_area::Occluder;
 use crate::lighting::shadow_point::{
     CubeFace, POINT_SHADOW_FACE_COUNT, PointFaceProjection, point_face_projection,
-    point_near_plane, point_shadow_bias, point_visibility_reference, punctual_far_plane,
-    spot_cone_cosines,
+    point_face_matrix, point_hardware_depth, point_linearize_depth, point_near_plane,
+    point_shadow_bias, point_visibility_reference, punctual_far_plane, spot_cone_cosines,
 };
 
 fn occluder(min: [f32; 3], max: [f32; 3]) -> Occluder {
@@ -99,11 +99,12 @@ fn the_axis_triple_is_orthonormal_and_right_handed() {
             let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
             assert!(dot.abs() <= 1.0e-6, "{face:?} axes are not orthogonal");
         }
-        // `right == up × forward`, which is what the projection assumes.
+        // `right == forward × up`, the view-space +X of a right-handed camera
+        // looking down `forward`.
         let cross = [
-            up[1] * forward[2] - up[2] * forward[1],
-            up[2] * forward[0] - up[0] * forward[2],
-            up[0] * forward[1] - up[1] * forward[0],
+            forward[1] * up[2] - forward[2] * up[1],
+            forward[2] * up[0] - forward[0] * up[2],
+            forward[0] * up[1] - forward[1] * up[0],
         ];
         for index in 0..3 {
             assert!(
@@ -360,4 +361,64 @@ fn the_far_plane_falls_back_only_for_a_missing_range() {
     assert_eq!(punctual_far_plane(0.0), crate::lighting::shadow_point::POINT_SHADOW_DEFAULT_FAR);
     assert_eq!(punctual_far_plane(-3.0), crate::lighting::shadow_point::POINT_SHADOW_DEFAULT_FAR);
     assert_eq!(punctual_far_plane(f32::NAN), crate::lighting::shadow_point::POINT_SHADOW_DEFAULT_FAR);
+}
+
+#[test]
+fn hardware_depth_and_linear_distance_round_trip() {
+    let far = 64.0;
+    let near = point_near_plane(far);
+    // The near plane maps to 0 and the far plane to 1.
+    assert!(point_hardware_depth(near, far).abs() <= 1.0e-5);
+    assert!((point_hardware_depth(far, far) - 1.0).abs() <= 1.0e-5);
+    for distance in [near * 1.1, 2.0, 7.5, 16.0, 31.0, 63.0] {
+        let hardware = point_hardware_depth(distance, far);
+        assert!(
+            point_linearize_depth(hardware, far) - distance < 1.0e-2,
+            "distance {distance} did not survive the round trip"
+        );
+    }
+    // A missing depth (cleared to 1) linearizes to the far plane, not to NaN.
+    assert!((point_linearize_depth(1.0, far) - far).abs() <= 1.0e-2);
+}
+
+#[test]
+fn the_face_matrix_agrees_with_the_analytic_projection() {
+    // The caster writes with the matrix and the sampler reads with the analytic
+    // projection; if the two disagree the shadow slides off its occluder.
+    let far = 64.0;
+    let near = point_near_plane(far);
+    let mut checked = 0_u32;
+    for face in CubeFace::ALL {
+        let matrix = prism_math::Mat4::from_cols_array(&point_face_matrix([0.0; 3], face, far));
+        let forward = face.forward();
+        for step in 0..9 {
+            // A point inside the face: some offset along the two other axes.
+            let s = (step as f32 - 4.0) * 0.1;
+            let right = face.right();
+            let up = face.up();
+            let distance = 8.0;
+            let point = [
+                forward[0] * distance + right[0] * s * distance + up[0] * s * 0.5 * distance,
+                forward[1] * distance + right[1] * s * distance + up[1] * s * 0.5 * distance,
+                forward[2] * distance + right[2] * s * distance + up[2] * s * 0.5 * distance,
+            ];
+            let clip = matrix.mul_vec4(prism_math::Vec4::new(point[0], point[1], point[2], 1.0));
+            let ndc = [clip.x / clip.w, clip.y / clip.w, clip.z / clip.w];
+            let analytic =
+                point_face_projection([0.0; 3], point, far).expect("a point inside the face");
+            let uv = [0.5 + 0.5 * ndc[0], 0.5 - 0.5 * ndc[1]];
+            assert!(
+                (uv[0] - analytic.uv[0]).abs() <= 1.0e-4 && (uv[1] - analytic.uv[1]).abs() <= 1.0e-4,
+                "{face:?} uv mismatch: matrix {uv:?} analytic {:?}",
+                analytic.uv
+            );
+            assert!(
+                (ndc[2] - point_hardware_depth(analytic.axis_distance, far)).abs() <= 1.0e-4,
+                "{face:?} depth mismatch"
+            );
+            assert!(analytic.axis_distance > near);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 54);
 }

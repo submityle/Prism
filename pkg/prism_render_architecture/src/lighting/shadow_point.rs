@@ -124,18 +124,22 @@ impl CubeFace {
         }
     }
 
-    /// Right axis of the face, `up × forward`.
+    /// Right axis of the face: the view-space `+X` of a right-handed look-at
+    /// that looks down [`Self::forward`] with [`Self::up`].
     ///
-    /// Derived rather than tabulated so the three axes can never drift out of a
-    /// right-handed frame; the projection below is the only consumer.
+    /// That is `forward × up`, not `up × forward`: a right-handed camera looks
+    /// down `-Z`, so its `+X` is the negation of the naive cross product. The
+    /// sign is load-bearing — [`point_face_projection`] and
+    /// [`point_face_matrix`] must agree or the shadow lands mirrored on the
+    /// occluder — and the agreement is pinned by a test.
     #[must_use]
     pub fn right(self) -> [f32; 3] {
         let up = self.up();
         let forward = self.forward();
         [
-            up[1] * forward[2] - up[2] * forward[1],
-            up[2] * forward[0] - up[0] * forward[2],
-            up[0] * forward[1] - up[1] * forward[0],
+            forward[1] * up[2] - forward[2] * up[1],
+            forward[2] * up[0] - forward[0] * up[2],
+            forward[0] * up[1] - forward[1] * up[0],
         ]
     }
 
@@ -371,6 +375,63 @@ pub fn point_visibility_reference(
     } else {
         1.0
     }
+}
+
+/// Flattened `[f32; 16]` look-at * perspective matrix for one cube face.
+///
+/// The caster pass needs the same matrix the sampler inverts, so it is built
+/// here once from the face table: `look_at_rh(eye, eye + forward, up)` followed
+/// by a 90° perspective with `aspect = 1` and `near = point_near_plane(far)`.
+/// The projection maps depth to `[0, 1]` (WebGPU/Metal), which is what the
+/// composite's depth compare expects.
+#[must_use]
+pub fn point_face_matrix(light_position: [f32; 3], face: CubeFace, far: f32) -> [f32; 16] {
+    let far = punctual_far_plane(far);
+    let near = point_near_plane(far);
+    let eye = prism_math::Vec3::new(light_position[0], light_position[1], light_position[2]);
+    let forward = face.forward();
+    let up = face.up();
+    let target = eye + prism_math::Vec3::new(forward[0], forward[1], forward[2]);
+    let view = prism_math::look_at_rh(
+        eye,
+        target,
+        prism_math::Vec3::new(up[0], up[1], up[2]),
+    );
+    let projection =
+        prism_math::perspective_rh(core::f32::consts::FRAC_PI_2, 1.0, near, far);
+    (projection * view).to_cols_array()
+}
+
+/// Hardware depth a point at `axis_distance` gets in a face's map.
+///
+/// Inverse of [`point_linearize_depth`]; the pair exists so a sampler never
+/// has to re-derive the near plane and drift from the caster's matrix.
+#[must_use]
+pub fn point_hardware_depth(axis_distance: f32, far: f32) -> f32 {
+    let far = punctual_far_plane(far);
+    let near = point_near_plane(far);
+    if !axis_distance.is_finite() || axis_distance <= 0.0 {
+        return 1.0;
+    }
+    // Right-handed [0, 1] perspective: z = far / (far - near) - far * near /
+    // ((far - near) * d), which is `(d - near) / (far - near)` after the
+    // perspective divide is undone.
+    (far * (axis_distance - near)) / (axis_distance * (far - near))
+}
+
+/// Linear light-space distance from a sampled hardware depth.
+#[must_use]
+pub fn point_linearize_depth(hardware_depth: f32, far: f32) -> f32 {
+    let far = punctual_far_plane(far);
+    let near = point_near_plane(far);
+    if !hardware_depth.is_finite() {
+        return f32::INFINITY;
+    }
+    let denominator = far - hardware_depth * (far - near);
+    if denominator.abs() <= 1.0e-9 {
+        return f32::INFINITY;
+    }
+    (far * near) / denominator
 }
 
 #[cfg(test)]
