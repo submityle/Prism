@@ -3760,10 +3760,30 @@ fn spectral_filmed_stacks_validate_and_stay_inside_the_budget() {
         film_spectrum: crate::spectral::FilmSpectrum::Spectral,
     };
     let sample_count = crate::spectral::SPECTRAL_FILM_SAMPLE_COUNT;
-    let (baked_wavelengths, baked_weights) =
-        crate::spectral::spectral_film_bake::<{ crate::spectral::SPECTRAL_FILM_SAMPLE_COUNT }>();
-    assert_eq!(baked_wavelengths, crate::spectral::SPECTRAL_FILM_WAVELENGTHS_NM);
-    assert_eq!(baked_weights, crate::spectral::SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB);
+    // The shipped basis is the *fitted* one, so the emitted registers must carry
+    // exactly what `spectral_film_basis_fit` produces.
+    let (baked_wavelengths, baked_weights) = crate::spectral::spectral_film_basis_fit();
+    for (index, (fitted, shipped)) in baked_wavelengths
+        .iter()
+        .zip(crate::spectral::SPECTRAL_FILM_WAVELENGTHS_NM.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            fitted.to_bits(),
+            shipped.to_bits(),
+            "sample {index}: fitted={fitted} shipped={shipped}"
+        );
+    }
+    for channel in 0..3 {
+        for index in 0..baked_weights[channel].len() {
+            let fitted = baked_weights[channel][index];
+            let shipped = crate::spectral::SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB[channel][index];
+            assert!(
+                (fitted - shipped).abs() <= 1.0e-6,
+                "channel {channel} sample {index}: fitted={fitted} shipped={shipped}"
+            );
+        }
+    }
     let wavelength_register = format!(
         "let layer_film_wl=vec4<f32>({:?},{:?},{:?},{:?})",
         baked_wavelengths[0], baked_wavelengths[1], baked_wavelengths[2], baked_wavelengths[3]

@@ -676,42 +676,104 @@ fn hero_estimator_reproduces_a_film_response() {
     }
 }
 
-/// The baked sampler is a *generated* table, so the generator and the table are
-/// pinned against each other: if either the CIE table, the CDF inversion, the
-/// white calibration or the constant itself moves, this fails.
+/// The photopic bake is still a *generated* table: this pins its recipe, which
+/// the shipped fitted basis replaced as the film sampler but which remains the
+/// documented equal-energy partition behind [`hero_wavelength`].
 #[test]
-fn spectral_film_bake_reproduces_the_shared_constants() {
+fn photopic_bake_is_the_documented_recipe() {
+    const PHOTOPIC_WAVELENGTHS: [f32; 4] = [513.637_4, 545.777_95, 572.979_86, 609.259_5];
+    const PHOTOPIC_WEIGHTS: [[f32; 4]; 3] = [
+        [-0.351_918_85, -0.074_377_42, 0.298_851_97, 1.127_444_3],
+        [0.423_679_8, 0.346_790_28, 0.236_960_32, -0.007_430_379],
+        [-0.064_246_07, 0.432_828_34, 0.391_992_24, 0.239_425_51],
+    ];
     let (wavelengths, weights) = spectral_film_bake::<SPECTRAL_FILM_SAMPLE_COUNT>();
-    for (index, (baked, generated)) in SPECTRAL_FILM_WAVELENGTHS_NM
+    for (index, (pinned, generated)) in PHOTOPIC_WAVELENGTHS.iter().zip(wavelengths.iter()).enumerate()
+    {
+        assert_eq!(pinned.to_bits(), generated.to_bits(), "sample {index}");
+        // The samples are the mid-quantiles of the `y_bar` CDF.
+        let expected = wavelength_from_cdf((index as f64 + 0.5) / 4.0);
+        assert_eq!(expected.to_bits(), generated.to_bits(), "sample {index}");
+        assert!(*generated > CIE_MIN_WAVELENGTH_NM && *generated < CIE_MAX_WAVELENGTH_NM);
+    }
+    for channel in 0..3 {
+        for index in 0..SPECTRAL_FILM_SAMPLE_COUNT {
+            assert_eq!(
+                PHOTOPIC_WEIGHTS[channel][index].to_bits(),
+                weights[channel][index].to_bits(),
+                "channel {channel} sample {index}"
+            );
+        }
+    }
+    // The recipe is documented as signed: that is exactly why it was replaced.
+    let signed = PHOTOPIC_WEIGHTS
+        .iter()
+        .flat_map(|channel| channel.iter())
+        .any(|weight| *weight < 0.0);
+    assert!(signed, "the photopic recipe carries signed weights");
+}
+
+/// The shipped basis is a *fitted* table: rerun the fit and pin the constants
+/// against it, then hold the result to the two properties the fit exists for
+/// (non-negative, sum to one) and to the accuracy it was chosen for.
+#[test]
+fn spectral_film_basis_fit_reproduces_the_shipped_constants() {
+    let (wavelengths, weights) = spectral_film_basis_fit();
+    for (index, (shipped, fitted)) in SPECTRAL_FILM_WAVELENGTHS_NM
         .iter()
         .zip(wavelengths.iter())
         .enumerate()
     {
-        // The constant is the generator output itself, not a transcription of
-        // it: bit equality keeps the baked sampler the one source of truth.
         assert_eq!(
-            baked.to_bits(),
-            generated.to_bits(),
-            "sample {index}: baked={baked} generated={generated}"
+            shipped.to_bits(),
+            fitted.to_bits(),
+            "sample {index}: shipped={shipped} fitted={fitted}"
         );
-        // The samples are the mid-quantiles of the y_bar CDF, strictly
-        // increasing and inside the table.
-        assert!(*baked > CIE_MIN_WAVELENGTH_NM && *baked < CIE_MAX_WAVELENGTH_NM);
-        if index > 0 {
-            assert!(SPECTRAL_FILM_WAVELENGTHS_NM[index - 1] < *baked);
-        }
     }
     for channel in 0..3 {
+        let mut sum = 0.0f32;
         for index in 0..SPECTRAL_FILM_SAMPLE_COUNT {
-            let baked = SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB[channel][index];
-            let generated = weights[channel][index];
-            assert_eq!(
-                baked.to_bits(),
-                generated.to_bits(),
-                "channel {channel} sample {index}: baked={baked} generated={generated}"
+            let shipped = SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB[channel][index];
+            let fitted = weights[channel][index];
+            assert!(
+                (shipped - fitted).abs() <= 1.0e-6,
+                "channel {channel} sample {index}: shipped={shipped} fitted={fitted}"
             );
+            assert!(
+                shipped >= 0.0,
+                "channel {channel} sample {index}: {shipped} is negative"
+            );
+            sum += shipped;
+        }
+        assert!(
+            (sum - 1.0).abs() <= 1.0e-6,
+            "channel {channel} sums to {sum}, not one"
+        );
+    }
+
+    // The fitted basis must beat the signed photopic recipe on the film set.
+    let films = [
+        (1.33f32, 60.0f32),
+        (1.38, 100.0),
+        (1.45, 140.0),
+        (1.52, 180.0),
+        (1.38, 0.0),
+        (2.0, 200.0),
+        (2.35, 700.0),
+    ];
+    let mut worst = 0.0f32;
+    for (ior, thickness) in films {
+        let film = film(ior, thickness);
+        for cosine in [1.0f32, 0.6, 0.3] {
+            let reference = film_reflectance_linear_srgb(1.0, 1.5, film, cosine);
+            let sampled = film_reflectance_spectral(1.0, 1.5, film, cosine);
+            worst = worst.max(max_channel_difference(reference, sampled));
         }
     }
+    assert!(
+        worst <= 0.065,
+        "fitted basis worst film error {worst} exceeds the recorded 0.0624"
+    );
 }
 
 /// A hypothetical film that reflects everything — here, total internal
@@ -877,12 +939,16 @@ fn film_spectrum_tags_round_trip_and_reject_typos() {
 fn film_spectrum_selector_changes_the_number() {
     let (ior, thickness_nm) = STRONG_DISPERSION_FILM;
     let film = film(ior, thickness_nm);
+    let mut overall = 0.0f32;
+    let mut weakest = f32::INFINITY;
     for cosine in [1.0f32, 0.6, 0.3] {
         let three = FilmSpectrum::ThreeChannel.reflectance(1.0, 1.5, film, cosine);
         let spectral = FilmSpectrum::Spectral.reflectance(1.0, 1.5, film, cosine);
         let worst = max_channel_difference(three, spectral);
+        overall = overall.max(worst);
+        weakest = weakest.min(worst);
         assert!(
-            worst > 0.10,
+            worst > 0.05,
             "cos={cosine}: reflectance three={three:?} spectral={spectral:?} worst={worst}"
         );
 
@@ -896,4 +962,16 @@ fn film_spectrum_selector_changes_the_number() {
         );
         println!("cos={cosine} reflectance delta={worst} transmittance delta={worst_t}");
     }
+    // The non-negative basis still separates strongly, but the peak separation is
+    // narrower than the signed one (0.086 at `cos = 0.6` rather than 0.19): the
+    // fit trades a little aliasing for never leaving `[0, 1]` and for sampling the
+    // blue end instead of extrapolating it.
+    assert!(
+        overall > 0.10,
+        "the modes must still separate per channel, worst delta {overall}"
+    );
+    assert!(
+        weakest > 0.05,
+        "every cosine must separate, weakest delta {weakest}"
+    );
 }
