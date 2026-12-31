@@ -23,7 +23,7 @@ use prism_render_material_authoring::{
     LayerStackValidationOptions, LayerStackValidationReport, LayerStackValidationStatus,
     LayerStackWorkbench, LayerStackWorkbenchLayer, LayerStackWorkbenchView, MaterialPreset,
     StateBinding, StateBindingPrecedence, StateBindingSet, SurfaceIdentity,
-    MAX_IDENTITY_BYTES,
+    MAX_IDENTITY_BYTES, PRESET_MANIFEST_VERSION,
 };
 use prism_render_shading::layered::LayeredSurfaceProvider;
 use std::collections::BTreeMap;
@@ -42,6 +42,9 @@ const VALIDATE_KEY: &str = "material:validate";
 const PUBLISH_KEY: &str = "material:publish";
 /// Action key that writes a one-line asset report into the panel status.
 const REPORT_KEY: &str = "material:report";
+/// Action key that prints the shipped preset catalogue, read from the same
+/// manifest external pipelines consume.
+const PRESETS_KEY: &str = "material:presets";
 /// Action keys selecting the panel's body projection. The views are
 /// presentation state only: switching never edits the document.
 const VIEW_LAYERS_KEY: &str = "material:view:layers";
@@ -744,6 +747,93 @@ impl MaterialLayerStackPanel {
     /// the author is splitting an existing stack. Its id comes from
     /// [`unique_layer_id`], so repeated inserts never collide, and the insert
     /// goes through the workbench edit path (revision, dirty fence, undo).
+    /// Prints the preset catalogue from the shipped manifest.
+    ///
+    /// The panel deliberately does not enumerate `MaterialPreset::ALL` itself:
+    /// the manifest is the external contract (`preset_manifest`), so the UI and
+    /// any asset pipeline read exactly the same text, and a stale manifest fails
+    /// the catalogue gate instead of drifting.
+    fn list_presets(&mut self) -> Result<(), String> {
+        let text = prism_render_material_authoring::preset_manifest()
+            .map_err(|error| error.to_string())?;
+        let entries = prism_render_material_authoring::check_preset_manifest(&text)
+            .map_err(|error| error.to_string())?;
+        let listing = entries
+            .iter()
+            .map(|entry| format!("{} layers={}", entry.tag, entry.layers))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.status = format!(
+            "presets: {listing} (manifest version {PRESET_MANIFEST_VERSION})"
+        );
+        Ok(())
+    }
+
+    /// Duplicates a layer, parameters included, directly above its source.
+    ///
+    /// Copy is a *copy*, not an insert: every authored parameter is read from the
+    /// source layer through [`LayerStack::parameter`] and written to the new one,
+    /// so no field can silently fall back to its default. The new layer gets a
+    /// fresh identity from the stack allocator and the whole thing is one edit, so
+    /// a single undo removes it.
+    fn copy_layer(&mut self, id: &str) -> Result<(), String> {
+        let stack = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?;
+        let index = stack
+            .layer_index(id)
+            .ok_or_else(|| format!("unknown layer {id}"))?;
+        let source = stack.layer(id).map_err(|error| error.to_string())?;
+        let surface = source.surface();
+        let (eta_a, eta_b) = source.interface();
+        let (absorption, thickness) = source.medium();
+        let new_id = unique_layer_id(&stack, "layer");
+        let spec = LayerSpec::new(&new_id, surface, eta_a, eta_b, absorption, thickness)
+            .map_err(|error| error.to_string())?;
+        // Read every parameter from the untouched stack before editing a draft:
+        // a copy must be the source's authored values, not whatever the draft
+        // happens to hold after the insert.
+        let mut source_values = Vec::with_capacity(LayerParameter::ALL.len());
+        for parameter in LayerParameter::ALL {
+            if matches!(
+                parameter,
+                LayerParameter::SurfaceSchema | LayerParameter::SurfaceContentHash
+            ) {
+                continue;
+            }
+            let value = stack
+                .parameter(id, parameter)
+                .map_err(|error| error.to_string())?;
+            source_values.push((parameter, value));
+        }
+        let mut draft = stack;
+        draft
+            .insert_layer(index, spec)
+            .map_err(|error| error.to_string())?;
+        for (parameter, value) in source_values {
+            draft
+                .set_parameter(&new_id, parameter, value)
+                .map_err(|error| error.to_string())?;
+        }
+        let configured = draft
+            .layer(&new_id)
+            .map_err(|error| error.to_string())?
+            .clone();
+        let revision = self
+            .workbench
+            .insert_layer(index, configured)
+            .map_err(|error| error.to_string())?;
+        let selection = self.workbench.select_layer(&new_id);
+        self.status = match selection {
+            Ok(()) => format!("copied layer {id} to {new_id} (revision {revision})"),
+            Err(error) => format!(
+                "copied layer {id} to {new_id} at revision {revision}, but selection failed: {error}"
+            ),
+        };
+        Ok(())
+    }
+
     fn insert_relative(&mut self, id: &str, below: bool) -> Result<(), String> {
         let stack = self
             .workbench
@@ -1841,6 +1931,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             (VALIDATE_KEY, "Validate", 88.0),
             (PUBLISH_KEY, "Publish", 80.0),
             (REPORT_KEY, "Report", 80.0),
+            (PRESETS_KEY, "Presets", 80.0),
         ] {
             toolbar = toolbar.child(button(key, label, width));
             bindings.push((key.to_owned(), UiTrigger::Activate));
@@ -2023,7 +2114,11 @@ impl DesktopPanel for MaterialLayerStackPanel {
                 buttons = buttons.child(button(&key, "Move down", 84.0));
                 bindings.push((key, UiTrigger::Activate));
             }
-            for (suffix, label) in [("insert-above", "Add ^"), ("insert-below", "Add v")] {
+            for (suffix, label) in [
+                ("insert-above", "Add ^"),
+                ("insert-below", "Add v"),
+                ("copy", "Copy"),
+            ] {
                 let key = action_key(&layer.id, suffix);
                 buttons = buttons.child(button(&key, label, 60.0));
                 bindings.push((key, UiTrigger::Activate));
@@ -2332,6 +2427,8 @@ impl DesktopPanel for MaterialLayerStackPanel {
                 id: String,
                 below: bool,
             },
+            Copy(String),
+            ListPresets,
             Select(String),
             MoveUp(String),
             MoveDown(String),
@@ -2384,6 +2481,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             VALIDATE_KEY => Action::Validate,
             PUBLISH_KEY => Action::Publish(None),
             REPORT_KEY => Action::Report,
+            PRESETS_KEY => Action::ListPresets,
             VIEW_LAYERS_KEY => Action::View(MaterialPanelView::Layers),
             VIEW_GRAPH_KEY => Action::View(MaterialPanelView::Graph),
             VIEW_MEDIUM_KEY => Action::View(MaterialPanelView::Medium),
@@ -2483,6 +2581,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
                                 id: id.to_owned(),
                                 below: true,
                             },
+                            "copy" => Action::Copy(id.to_owned()),
                             _ => {
                                 if let Some(name) = suffix.strip_prefix("param:") {
                                     if name.is_empty() || parameter_by_name(name).is_none() {
@@ -2602,6 +2701,8 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Action::RoughnessUp(id) => self.adjust_roughness(&id, ROUGHNESS_STEP),
             Action::Report => self.report(),
             Action::InsertRelative { id, below } => self.insert_relative(&id, below),
+            Action::Copy(id) => self.copy_layer(&id),
+            Action::ListPresets => self.list_presets(),
             Action::Remove(id) => self.remove(&id),
             Action::ExteriorDeclare => self.declare_exterior(),
             Action::ExteriorClear => self.clear_exterior(),

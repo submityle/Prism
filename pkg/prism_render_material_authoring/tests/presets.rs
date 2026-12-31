@@ -8,9 +8,11 @@
 use prism_render_material::spectral::FilmSpectrum;
 use prism_render_material::{film_reflectance, ClosureSchemaId, ThinFilm};
 use prism_render_material_authoring::{
-    check_layer_stack, preset_profile, LayerParameter, LayerParameterValue, LayerSpec, LayerStack,
+    check_layer_stack, check_preset_manifest, parse_preset_manifest, preset_from_tag,
+    preset_manifest, preset_profile, LayerParameter, LayerParameterValue, LayerSpec, LayerStack,
     LayerStackError, LayerStackWorkbench, MaterialPreset, PresetError, PresetInvariant,
-    PresetOverrides, SurfaceIdentity,
+    PresetManifestError, PresetOverrides, SurfaceIdentity, PRESET_MANIFEST_MAGIC,
+    PRESET_MANIFEST_VERSION,
 };
 
 /// Boundary of the fixed bound-response body budget (`MAX_RESPONSE_BODY_BYTES`).
@@ -575,4 +577,145 @@ fn preset_errors_are_readable() {
     let rendered = error.to_string();
     assert!(rendered.contains("layer_count"));
     assert!(rendered.contains("found 1"));
+}
+
+#[test]
+fn manifest_matches_the_catalogue_and_round_trips() {
+    let text = preset_manifest().expect("catalogue builds");
+    let header = text.lines().next().expect("header");
+    assert_eq!(
+        header,
+        format!(
+            "{PRESET_MANIFEST_MAGIC} version={PRESET_MANIFEST_VERSION} count={}",
+            MaterialPreset::ALL.len()
+        )
+    );
+    let entries = check_preset_manifest(&text).expect("manifest describes this build");
+    assert_eq!(entries.len(), MaterialPreset::ALL.len());
+    for (entry, preset) in entries.iter().zip(MaterialPreset::ALL) {
+        assert_eq!(entry.tag, preset.name());
+        assert_eq!(
+            Some(preset),
+            preset_from_tag(&entry.tag),
+            "tag '{}' must resolve back to its preset",
+            entry.tag
+        );
+        let built = preset.build().expect("preset builds").layer_count();
+        assert_eq!(entry.layers, built, "declared layers for {}", preset.name());
+    }
+    // Rebuilding the manifest from a parsed copy must be byte-stable: the format
+    // has no unordered fields, so a diff means a formatter regression.
+    let entry_lines: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(entry_lines.len(), entries.len());
+    for (line, entry) in entry_lines.iter().zip(&entries) {
+        assert_eq!(*line, format!("preset {} layers={}", entry.tag, entry.layers));
+    }
+    // The syntax step alone must accept the same text.
+    let parsed = parse_preset_manifest(&text).expect("manifest syntax");
+    assert_eq!(parsed, entries);
+    for tag in ["automotive_paint", "brushed_metal", "frosted_glass", "car_paint_flakes", "skin_like", "snow"] {
+        assert!(preset_from_tag(tag).is_some(), "missing catalogue tag {tag}");
+    }
+    assert!(preset_from_tag("automotive-paint").is_none(), "tags are exact");
+    assert!(preset_from_tag("").is_none());
+    assert!(preset_from_tag(" Snow ").is_none());
+}
+
+#[test]
+fn manifest_rejects_divergence_from_the_catalogue() {
+    let text = preset_manifest().expect("catalogue builds");
+    let lines: Vec<&str> = text.lines().collect();
+
+    // A version bump must be refused rather than migrated on the fly.
+    let bumped = format!(
+        "{PRESET_MANIFEST_MAGIC} version={} count={}",
+        PRESET_MANIFEST_VERSION + 1,
+        MaterialPreset::ALL.len() - 1
+    );
+    let mut lines_bumped: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    lines_bumped[0] = bumped.clone();
+    match parse_preset_manifest(&lines_bumped.join("\n")) {
+        Err(PresetManifestError::UnsupportedVersion { found, supported }) => {
+            assert_eq!(found, PRESET_MANIFEST_VERSION + 1);
+            assert_eq!(supported, PRESET_MANIFEST_VERSION);
+        }
+        other => panic!("expected UnsupportedVersion, got {other:?}"),
+    }
+
+    // A declared count that disagrees with the body is a syntax error.
+    let mut lines_count: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    lines_count[0] =
+        format!("{PRESET_MANIFEST_MAGIC} version={PRESET_MANIFEST_VERSION} count=99");
+    assert!(matches!(
+        parse_preset_manifest(&lines_count.join("\n")),
+        Err(PresetManifestError::CountMismatch { declared: 99, .. })
+    ));
+
+    // Unknown tag: syntactically fine, but the catalogue gate must reject it.
+    let unknown = text.replace("preset snow layers=", "preset teflon layers=");
+    assert!(parse_preset_manifest(&unknown).is_ok());
+    assert!(matches!(
+        check_preset_manifest(&unknown),
+        Err(PresetManifestError::UnknownPreset { .. }) | Err(PresetManifestError::OrderMismatch { .. })
+    ));
+
+    // A layer count that no longer matches the built stack.
+    let drifted = text.replacen(
+        "preset automotive_paint layers=4",
+        "preset automotive_paint layers=3",
+        1,
+    );
+    assert!(matches!(
+        check_preset_manifest(&drifted),
+        Err(PresetManifestError::LayerCountMismatch {
+            declared: 3,
+            ..
+        })
+    ));
+
+    // Duplicated entry, malformed entry and malformed header.
+    let mut duplicated: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    duplicated.push("preset snow layers=3".to_owned());
+    assert!(matches!(
+        parse_preset_manifest(&duplicated.join("\n")),
+        Err(PresetManifestError::DuplicatePreset { .. }) | Err(PresetManifestError::CountMismatch { .. })
+    ));
+    let mut malformed_entry: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    malformed_entry[1] = "preset automotive_paint layers=-1".to_owned();
+    assert!(matches!(
+        parse_preset_manifest(&malformed_entry.join("\n")),
+        Err(PresetManifestError::MalformedLine { line: 2 })
+    ));
+    assert!(matches!(
+        parse_preset_manifest("not_prism_presets version=1 count=0"),
+        Err(PresetManifestError::MalformedHeader)
+    ));
+    assert!(matches!(
+        parse_preset_manifest(""),
+        Err(PresetManifestError::MalformedHeader)
+    ));
+    assert!(matches!(
+        parse_preset_manifest(&format!(
+            "{PRESET_MANIFEST_MAGIC} version={PRESET_MANIFEST_VERSION} count=0 extra=1"
+        )),
+        Err(PresetManifestError::MalformedHeader)
+    ));
+
+    // Dropping a preset from the list must fail the count gate, not silently
+    // shrink the catalogue.
+    let mut shortened: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    shortened.pop();
+    shortened[0] = format!("{PRESET_MANIFEST_MAGIC} version={PRESET_MANIFEST_VERSION} count=5");
+    assert!(matches!(
+        check_preset_manifest(&shortened.join("\n")),
+        Err(PresetManifestError::CountMismatch { .. })
+    ));
+
+    // Swapping two entries is an ordering failure, not an unknown preset.
+    let mut swapped: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    swapped.swap(1, 2);
+    assert!(matches!(
+        check_preset_manifest(&swapped.join("\n")),
+        Err(PresetManifestError::OrderMismatch { position: 1, .. })
+    ));
 }

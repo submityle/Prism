@@ -91,8 +91,10 @@ pub use optical_reference::{
 };
 pub use parse::parse_materialx;
 pub use presets::{
-    check_layer_stack, preset_profile, MaterialPreset, PresetError, PresetInvariant,
-    PresetOverrides, PresetReport,
+    check_layer_stack, check_preset_manifest, parse_preset_manifest, preset_from_tag,
+    preset_manifest, preset_profile, MaterialPreset, PresetError, PresetInvariant,
+    PresetManifestEntry, PresetManifestError, PresetOverrides, PresetReport,
+    PRESET_MANIFEST_MAGIC, PRESET_MANIFEST_VERSION,
 };
 pub use procedural::{bake_procedural_graph, lower_procedural_graph, ProceduralGraphError};
 pub use reduction::MaterialOpenPbrReduction;

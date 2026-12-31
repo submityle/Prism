@@ -665,6 +665,291 @@ pub fn check_layer_stack(
     })
 }
 
+/// Version of [`preset_manifest`]'s textual catalogue.
+///
+/// The manifest is an *external* contract: tools and asset pipelines read it to
+/// enumerate the catalogue and to migrate documents that reference preset tags.
+/// Any change to the line grammar, the header keys or the meaning of `layers`
+/// must bump this number, because [`parse_preset_manifest`] refuses a version it
+/// was not written for rather than guessing at a migration.
+pub const PRESET_MANIFEST_VERSION: u32 = 1;
+
+/// First token of the manifest header line.
+pub const PRESET_MANIFEST_MAGIC: &str = "prism_presets";
+
+/// One catalogue entry as written by [`preset_manifest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetManifestEntry {
+    /// Stable preset tag, comparable with [`MaterialPreset::name`].
+    pub tag: String,
+    /// Number of authored layers in the built stack.
+    pub layers: usize,
+}
+
+/// Why a manifest text could not be read or did not match the live catalogue.
+#[derive(Clone, Debug)]
+pub enum PresetManifestError {
+    /// The first line is missing or is not `prism_presets version=N count=M`.
+    MalformedHeader,
+    /// The header carries a version this binary does not implement.
+    UnsupportedVersion {
+        /// Version found in the header.
+        found: u32,
+        /// Version this binary implements.
+        supported: u32,
+    },
+    /// The header's `count` disagrees with the number of entry lines.
+    CountMismatch {
+        /// Count declared by the header.
+        declared: usize,
+        /// Entries actually present.
+        actual: usize,
+    },
+    /// A line is not `preset <tag> layers=<n>` with a non-negative count.
+    MalformedLine {
+        /// One-based line number.
+        line: usize,
+    },
+    /// The same tag appears twice.
+    DuplicatePreset {
+        /// Duplicated tag.
+        tag: String,
+    },
+    /// The tag is not in this binary's catalogue.
+    UnknownPreset {
+        /// Unknown tag.
+        tag: String,
+    },
+    /// The declared layer count disagrees with the built stack.
+    LayerCountMismatch {
+        /// Preset tag.
+        tag: String,
+        /// Count declared by the manifest.
+        declared: usize,
+        /// Count produced by [`MaterialPreset::build`].
+        actual: usize,
+    },
+    /// The manifest lists the catalogue in a different order.
+    OrderMismatch {
+        /// One-based position that first disagreed.
+        position: usize,
+        /// Tag found at that position.
+        found: String,
+        /// Tag the catalogue has at that position.
+        expected: String,
+    },
+    /// Building a preset failed while checking the manifest against the catalogue.
+    Preset(PresetError),
+}
+
+impl core::fmt::Display for PresetManifestError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::MalformedHeader => write!(
+                formatter,
+                "preset manifest header must be '{PRESET_MANIFEST_MAGIC} version=N count=M'"
+            ),
+            Self::UnsupportedVersion { found, supported } => write!(
+                formatter,
+                "preset manifest version {found} is not supported (this build implements                  {supported})"
+            ),
+            Self::CountMismatch { declared, actual } => write!(
+                formatter,
+                "preset manifest declares {declared} presets but lists {actual}"
+            ),
+            Self::MalformedLine { line } => {
+                write!(formatter, "preset manifest line {line} is malformed")
+            }
+            Self::DuplicatePreset { tag } => {
+                write!(formatter, "preset '{tag}' appears more than once")
+            }
+            Self::UnknownPreset { tag } => {
+                write!(formatter, "preset '{tag}' is not in this build's catalogue")
+            }
+            Self::LayerCountMismatch {
+                tag,
+                declared,
+                actual,
+            } => write!(
+                formatter,
+                "preset '{tag}' declares {declared} layers but builds {actual}"
+            ),
+            Self::OrderMismatch {
+                position,
+                found,
+                expected,
+            } => write!(
+                formatter,
+                "preset manifest entry {position} is '{found}' but the catalogue has '{expected}'"
+            ),
+            Self::Preset(error) => write!(formatter, "preset manifest check failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PresetManifestError {}
+
+impl From<PresetError> for PresetManifestError {
+    fn from(error: PresetError) -> Self {
+        Self::Preset(error)
+    }
+}
+
+/// Resolves a preset from its stable tag.
+///
+/// Tags are the external identity (editor action keys, manifest lines, saved
+/// documents), so a lookup by tag must be total and exact: an unknown tag is
+/// `None`, never a nearest match.
+#[must_use]
+pub fn preset_from_tag(tag: &str) -> Option<MaterialPreset> {
+    MaterialPreset::ALL
+        .iter()
+        .copied()
+        .find(|preset| preset.name() == tag)
+}
+
+/// Writes the catalogue as a deterministic, external-tool readable manifest.
+///
+/// # Errors
+///
+/// Returns [`PresetError`] when a built-in preset fails to build, which means the
+/// preset table itself is broken.
+pub fn preset_manifest() -> Result<String, PresetError> {
+    let mut text = format!(
+        "{PRESET_MANIFEST_MAGIC} version={PRESET_MANIFEST_VERSION} count={}\n",
+        MaterialPreset::ALL.len()
+    );
+    for preset in MaterialPreset::ALL {
+        let stack = preset.build()?;
+        text.push_str(&format!(
+            "preset {} layers={}\n",
+            preset.name(),
+            stack.layer_count()
+        ));
+    }
+    Ok(text)
+}
+
+/// Reads a manifest without consulting the catalogue.
+///
+/// This is the pure syntax step: it rejects a wrong version, a wrong count, a
+/// malformed line or a duplicate tag, and returns the entries in file order. Use
+/// [`check_preset_manifest`] to prove the text still describes *this* build.
+///
+/// # Errors
+///
+/// Returns [`PresetManifestError`] for any syntax or version problem.
+pub fn parse_preset_manifest(text: &str) -> Result<Vec<PresetManifestEntry>, PresetManifestError> {
+    let mut lines = text.lines();
+    let header = lines.next().ok_or(PresetManifestError::MalformedHeader)?;
+    let mut fields = header.split_whitespace();
+    if fields.next() != Some(PRESET_MANIFEST_MAGIC) {
+        return Err(PresetManifestError::MalformedHeader);
+    }
+    let version = parse_manifest_field(fields.next(), "version")
+        .ok_or(PresetManifestError::MalformedHeader)?;
+    let declared = parse_manifest_field(fields.next(), "count")
+        .ok_or(PresetManifestError::MalformedHeader)?;
+    if fields.next().is_some() {
+        return Err(PresetManifestError::MalformedHeader);
+    }
+    if version != PRESET_MANIFEST_VERSION {
+        return Err(PresetManifestError::UnsupportedVersion {
+            found: version,
+            supported: PRESET_MANIFEST_VERSION,
+        });
+    }
+    let mut entries: Vec<PresetManifestEntry> = Vec::new();
+    for (index, line) in lines.enumerate() {
+        let number = index + 2;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("preset") {
+            return Err(PresetManifestError::MalformedLine { line: number });
+        }
+        let tag = fields
+            .next()
+            .ok_or(PresetManifestError::MalformedLine { line: number })?;
+        let layers = parse_manifest_field(fields.next(), "layers")
+            .ok_or(PresetManifestError::MalformedLine { line: number })?;
+        if fields.next().is_some() {
+            return Err(PresetManifestError::MalformedLine { line: number });
+        }
+        if entries.iter().any(|entry| entry.tag == tag) {
+            return Err(PresetManifestError::DuplicatePreset {
+                tag: tag.to_owned(),
+            });
+        }
+        entries.push(PresetManifestEntry {
+            tag: tag.to_owned(),
+            layers,
+        });
+    }
+    if declared != entries.len() {
+        return Err(PresetManifestError::CountMismatch {
+            declared,
+            actual: entries.len(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Proves a manifest still describes this build: same tags, same order, same
+/// layer counts as freshly built presets.
+///
+/// A manifest is a snapshot of a catalogue that keeps growing, so the check is
+/// deliberately strict. Adding a preset requires regenerating the manifest
+/// (the layer counts and the `count` field both change), and that is the point:
+/// silent divergence between shipped presets and the external list is exactly the
+/// failure this gate exists to prevent.
+///
+/// # Errors
+///
+/// Returns [`PresetManifestError`] for a syntax problem, an unknown tag, a
+/// different order, or a layer count that no longer matches.
+pub fn check_preset_manifest(text: &str) -> Result<Vec<PresetManifestEntry>, PresetManifestError> {
+    let entries = parse_preset_manifest(text)?;
+    for (position, (entry, preset)) in entries
+        .iter()
+        .zip(MaterialPreset::ALL.iter().copied())
+        .enumerate()
+    {
+        if entry.tag != preset.name() {
+            return Err(PresetManifestError::OrderMismatch {
+                position: position + 1,
+                found: entry.tag.clone(),
+                expected: preset.name().to_owned(),
+            });
+        }
+        let actual = preset.build().map_err(PresetError::Stack)?.layer_count();
+        if entry.layers != actual {
+            return Err(PresetManifestError::LayerCountMismatch {
+                tag: entry.tag.clone(),
+                declared: entry.layers,
+                actual,
+            });
+        }
+    }
+    if entries.len() != MaterialPreset::ALL.len() {
+        return Err(PresetManifestError::CountMismatch {
+            declared: entries.len(),
+            actual: MaterialPreset::ALL.len(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Reads `<key>=<value>` as a `u32`/`usize`, rejecting every other shape.
+///
+/// The caller supplies the error because the same grammar appears in the header
+/// and in the entry lines, which report different line-shaped failures.
+fn parse_manifest_field<T: std::str::FromStr>(field: Option<&str>, key: &str) -> Option<T> {
+    let prefix = format!("{key}=");
+    field.and_then(|field| field.strip_prefix(&prefix))?.parse().ok()
+}
+
 /// Runs every invariant, returning the first violation instead of a partial pass.
 fn run_invariants(stack: &LayerStack) -> Result<InvariantOutcome, PresetError> {
     let mut checked = Vec::with_capacity(PresetInvariant::ALL.len());

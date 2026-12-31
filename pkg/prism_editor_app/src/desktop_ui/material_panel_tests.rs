@@ -8,8 +8,8 @@ use prism_render_material::state_graph::MaterialStateKind;
 use prism_render_material::{ClosureSchemaId, OpticalBudget, OpticalOp};
 use prism_render_material_authoring::compile_report::{CompileCapability, CompileReportProfile};
 use prism_render_material_authoring::{
-    LayerParameter, LayerParameterValue, LayerSpec, LayerStack, LayerStackWorkbench,
-    StateBindingPrecedence, SurfaceIdentity, sample_and_apply,
+    sample_and_apply, LayerParameter, LayerParameterValue, LayerSpec, LayerStack,
+    LayerStackWorkbench, StateBindingPrecedence, SurfaceIdentity, PRESET_MANIFEST_VERSION,
 };
 use prism_ui::{Element, Key};
 use std::collections::BTreeSet;
@@ -2988,4 +2988,130 @@ fn material_panel_report_summarizes_the_revision_without_editing_it() {
         .native_panel::<MaterialLayerStackPanel>("material")
         .unwrap();
     assert_eq!(panel.workbench().revision(), 2);
+}
+
+#[test]
+fn material_panel_copies_a_layer_with_every_authored_parameter() {
+    // Start from a stack whose top layer carries every advanced interface feature
+    // the panel exposes, so a copy that falls back to any default is visible.
+    let mut stack = two_layer_stack();
+    for (parameter, value) in [
+        (LayerParameter::InterfaceRoughness, LayerParameterValue::Scalar(0.42)),
+        (LayerParameter::NormalVariance, LayerParameterValue::Scalar(0.17)),
+        (LayerParameter::InterfaceAnisotropy, LayerParameterValue::Scalar(0.63)),
+        (LayerParameter::InterfaceRotation, LayerParameterValue::Scalar(-0.85)),
+        (LayerParameter::FilmIor, LayerParameterValue::Scalar(1.38)),
+        (LayerParameter::FilmThickness, LayerParameterValue::Scalar(275.5)),
+        (LayerParameter::GlintDensity, LayerParameterValue::Scalar(0.72)),
+        (LayerParameter::GlintScale, LayerParameterValue::Scalar(0.31)),
+        (LayerParameter::SheenWeight, LayerParameterValue::Scalar(0.55)),
+        (LayerParameter::SheenRoughness, LayerParameterValue::Scalar(0.28)),
+    ] {
+        stack
+            .set_parameter("coat", parameter, value)
+            .expect("set coat parameter");
+    }
+    let mut ui = ui();
+    ui.mount_native_panel(
+        "material",
+        "Material",
+        Box::new(
+            MaterialLayerStackPanel::from_layer_stack(stack, capable_profile(), template())
+                .expect("panel from stack"),
+        ),
+    )
+    .unwrap();
+
+    click(&mut ui, "material:layer:coat:copy");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        let stack = panel.layer_stack().unwrap();
+        let ids: Vec<_> = stack.layers().iter().map(LayerSpec::id).collect();
+        assert_eq!(ids, ["layer", "coat", "base"]);
+        assert_eq!(panel.workbench().selected_layer(), Some("layer"));
+        assert_eq!(panel.workbench().revision(), 1);
+        assert!(panel.workbench().is_dirty());
+        assert_eq!(panel.status(), "copied layer coat to layer (revision 1)");
+
+        // Every parameter, identity-bearing fields excluded, must match the source.
+        for parameter in LayerParameter::ALL {
+            if matches!(
+                parameter,
+                LayerParameter::SurfaceSchema | LayerParameter::SurfaceContentHash
+            ) {
+                continue;
+            }
+            assert_eq!(
+                stack.parameter("layer", parameter).unwrap(),
+                stack.parameter("coat", parameter).unwrap(),
+                "copy differs at {parameter:?}"
+            );
+        }
+        let source = stack.layer("coat").unwrap();
+        let copy = stack.layer("layer").unwrap();
+        assert_eq!(copy.surface(), source.surface());
+        assert_eq!(copy.interface(), source.interface());
+        assert_eq!(copy.medium(), source.medium());
+        // The copy is a new layer with its own identity, so bindings and the
+        // medium bridge keep pointing at the source.
+        assert_ne!(
+            copy.identity(),
+            source.identity(),
+            "a copy must not share the source identity"
+        );
+    }
+
+    // One undo removes the whole copy.
+    ui.key(DesktopKey::Undo).unwrap();
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        let stack = panel.layer_stack().unwrap();
+        let ids: Vec<_> = stack.layers().iter().map(LayerSpec::id).collect();
+        assert_eq!(ids, ["coat", "base"]);
+        assert_eq!(panel.workbench().revision(), 2);
+    }
+}
+
+#[test]
+fn material_panel_lists_the_shipped_preset_manifest() {
+    let mut ui = ui();
+    ui.mount_native_panel("material", "Material", Box::new(panel()))
+        .unwrap();
+    let revision = {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        panel.workbench().revision()
+    };
+
+    click(&mut ui, "material:presets");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        let status = panel.status();
+        assert!(status.starts_with("presets: "), "status was '{status}'");
+        for tag in [
+            "automotive_paint",
+            "brushed_metal",
+            "frosted_glass",
+            "car_paint_flakes",
+            "skin_like",
+            "snow",
+        ] {
+            assert!(status.contains(tag), "missing preset {tag} in '{status}'");
+        }
+        assert!(status.contains("layers="), "status was '{status}'");
+        assert!(
+            status.contains(&format!("manifest version {PRESET_MANIFEST_VERSION}")),
+            "status was '{status}'"
+        );
+        // Listing is read-only: no revision, no dirty flag, no undo entry.
+        assert_eq!(panel.workbench().revision(), revision);
+        assert!(!panel.workbench().is_dirty());
+    }
 }
