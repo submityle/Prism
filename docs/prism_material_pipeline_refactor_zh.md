@@ -4622,13 +4622,17 @@ revision、会把预览标脏，而不是只改一个 UI 标志。
 
 ① 预设只是程序内目录，没有外部清单/文件格式，也没有“用户自定义预设”的持久化；
 ② 预设的物理性靠门禁（IOR 链、能量界、介质栈重建）保证，没有与参考 PT 逐条对拍的整图证据；
-③ `frosted_glass` 的玻璃体厚度是 5 mm 量级的吸收片，不是体积散射介质（各向同性散射仍未接入分层传输）；
+③ `frosted_glass` 的玻璃体厚度是 5 mm 量级的吸收片，不是体积散射介质（~~各向同性散射仍未接入分层传输~~ 已由 L25 以单次散射近似接入，§17.7.64；预设本身未改）；
 ④ 预设没有版本/迁移机制：一旦参数或层级结构变化，旧清单里的 tag 仍能装载但语义会漂移。
 
 #### 17.7.63 截至 L23 的能力与缺口总览（2026-12-31）
 
 本节把 §17.7.1–§17.7.62 的切片、各切片自带的“仍未完成/限制”以及 §18 的历史裁决收敛成一页，逐条
 标注**已关闭**或**仍开放**。凡与本节冲突的旧表述以本节为准；§18 的裁决由 §18.27 取代。
+
+> **时点**：本节是 **L23 时点的快照**。之后的两项增量——分层介质单次散射（L25，§17.7.64）与编辑器
+> 三视图（L25，§17.7.65）——已把下表“绝对介质栈”“发布门禁与编辑器”两行的开口收窄，最新裁决见
+> §18.28。
 
 ##### 17.7.63.1 能力状态
 
@@ -4637,7 +4641,7 @@ revision、会把预览标脏，而不是只改一个 UI 标志。
 | 通用 DAG 循环式分层传输 | 完成（L14） | `transport.rs` 单一 `for` 循环 + 记忆化发射；2/3/4/5 层 transport 19861/27046/34146/41373 B；naga 30 深度×粗糙度×eta 矩阵 | 整段体仍随层数增长（5 层 62293 B）；CPU 计划仍按 8^N scope 展开 |
 | 薄膜干涉（三通道） | 完成（L14/L15） | `ThinFilm`、WGSL Airy helper、作者 `film_ior`/`film_thickness`、编辑器行；GPU 对拍 12 次 `max_abs 3.877e-3` | 强色散膜的多次散射增益仍是标量；厚度为 0 时按“无膜”解析 |
 | 光谱薄膜模式 | 完成（L17/L21） | 4 采样 baked（513.6–609.3 nm）；`FilmSpectrum` 进 `LayerStack`/XML/`MaterialArtifact`/编辑器；bound 4 层 54781 B | 蓝端有符号外推；未做运行期性能测量；无光谱 glint 用例 |
-| 绝对介质栈 | 部分（L15） | `MediumStack` ↔ `LayerStack` 双向、N+1 记账、吸收解析极限 | `sigma_s > 0` 拒绝；折射阴影、内部多次反射、与透明队列/GI 的边界语义 |
+| 绝对介质栈 | 部分（L15；散射 L25） | `MediumStack` ↔ `LayerStack` 双向、N+1 记账、吸收解析极限；散射已接入单次散射近似（§17.7.64） | 角分布不守恒、多次散射高估；折射阴影、内部多次反射、与透明队列/GI 的边界语义 |
 | 法线方差（specular AA） | 完成（L14） | 接口第 4 字 `normal_variance`，旧载荷恒等、ABI 不升 | 逐分支 glint 子瓣不带方差；介观划痕/织物尺度未接 |
 | 各向异性接口瓣 | 完成（L14） | 第 5/6 字、`D_aniso`/Smith、CPU `InterfaceAnisotropyGgx` | 静态（无运行时覆盖）；能量积分仍各向同性；5 层全各向异性超 64 KiB（按设计不降质） |
 | 双尺度 glint | 完成（L20） | 凸组合 `D*G`、逐分支子瓣、GPU 对拍 `max_abs 1.330e-3` | 静态；无方差；分层 fiber/绒面瓣未做 |
@@ -4645,7 +4649,7 @@ revision、会把预览标脏，而不是只改一个 UI 标志。
 | AAA 预设库 | 完成（L23） | 6 个预设 + IOR 链/能量界/介质栈重建门禁；最宽 bound 63414 B | 无外部清单与版本迁移；无预设级整图 PT 对拍 |
 | 结构成本与预算 | 完成（L12） | 报告 v4、5 项分层成本、三态观测、`Rejected/Incomplete` 决策 | 成本是**结构计数**，不是实测算力 |
 | 不可信输入硬化 | 完成（L12） | 1 MiB / 128 层 / 深度 32 + 2500 例 fuzz | 上限本身的可用性未做产品化配置 |
-| 发布门禁与编辑器 | 完成（L13/L16） | `preview_for_publish` 五态拒绝、`material:publish`、`<stem>.publish.json` | 非目录级原子；`MaterialPublishOutcome` 仍 crate 内；无三视图 |
+| 发布门禁与编辑器 | 完成（L13/L16；三视图 L25） | `preview_for_publish` 五态拒绝、`material:publish`、`<stem>.publish.json`、`material:view:*` 三视图（§17.7.65） | 非目录级原子；`MaterialPublishOutcome` 仍 crate 内；三视图只读 |
 | 性能与跨后端门禁 | **未完成** | 仅 Apple M2/Metal 单适配器分位数 artifact | 预算 owner/阈值、D3D12/Vulkan、多适配器、主帧全链 readback golden、realtime↔PT 图像 parity、GI 硬件 parity |
 | 时空采样与重建 | **未开始** | — | blue-noise/Sobol 按层预算、response history、reactive mask、闪烁/鬼影门禁 |
 | GPU 驱动材质编译与调度 | **未开始** | — | archetype 聚类、变体预热/异步编译、PSO/显存/每帧上限、DDC |
@@ -4667,6 +4671,147 @@ revision、会把预览标脏，而不是只改一个 UI 标志。
    §18.27 里显式记账。
 3. §18 的裁决停在 2026-11-24，仍在把 L14–L23 已交付的能力（光谱/薄膜进资产与编辑器、状态绑定进
    编辑器、各向异性/glint/预设）列为缺口，因此 §18.27 以本节为准重写裁决。
+
+#### 17.7.64 L25（一）：分层介质的单次散射近似（2026-12-31）
+
+##### 17.7.64.1 IR 与能力档
+
+介质节点原本只是纯吸收体：按 `exp(-sigma_a * d / cos)` 衰减、从不重发射。L25 引入**标量散射**
+`MediumScattering { sigma_s, g }`（`pkg/prism_render_material/src/optical.rs:636`，含 `NONE`、
+`new`、`isotropic`、`is_none`），并在宿主侧给出能力档 `MediumModel { AbsorptionOnly, SingleScatter }`
+（`:700`，`of(Option<MediumScattering>)`），`OpticalGraph`/`OpticalProgram` 提供
+`medium_scattering`/`medium_model`/`has_scattering`，builder 新增 `medium_with_scattering`（`medium`
+转发 `None`）。
+
+校验是编译期拒绝而不是静默近似：非有限 → `NonFinite`，负值 → `Negative`，`g != 0` →
+`UnsupportedScatteringAnisotropy`。本版只有各向同性散射；`g` 仍写入哈希，使未来的各向异性模型
+不可能静默复用今天的程序 hash。
+
+散射是**程序元数据**，不是运行时覆盖（每介质的参数字已经用满）。它只在 `sigma_s > 0` 时以标记
+`0xF6 + sigma_s + g` 参与 `hash_program`，因此纯吸收程序保持逐字节、逐 hash 不变。
+
+##### 17.7.64.2 能量模型与适用边界
+
+逐通道吸收 + 标量散射，代码里只有一份实现（CPU `medium_collapse` 与 WGSL
+`prism_layer_medium_beam(_twice)` 镜像同一式子）：
+
+```text
+sigma_t[c] = sigma_a[c] + sigma_s
+tau[c]     = sigma_t[c] * thickness
+T[c]       = exp(-tau[c] / cos)            # twice 时换 exp(-2 * tau / cos)
+a[c]       = sigma_s / sigma_t[c]          # sigma_t <= 0 时取 0
+out[c]     = T[c] + a[c] * (1 - T[c])  ==  1 - (sigma_a[c] / sigma_t[c]) * (1 - T[c])
+```
+
+- **它是什么**：单次散射 + **方向塌缩**。物理上的内散射会把 `a(1-T)` 送进 4π，这里按各向同性
+  （Lambertian）等效因子把它并回直穿瓣。因此**能量守恒、角分布不守恒**，发射源码注释里显式写着
+  `APPROXIMATION, not a random walk`。
+- **精确退化的边界**：任一通道 `sigma_s == 0` → `a = 0` → 逐位等于旧的 `exp(-sigma_a d / cos)`；
+  纯散射 `a = 1` → 恒等 1。
+- **不适用的边界**：光学厚度大且反照率高（多次散射主导）时不成立——模型把每个内散射光子都记成
+  “透射”，参考实现会让它继续散射或逃逸。实测 `tau = 5, a = 0.8`：模型 0.80135，参考透射 0.0365、
+  总出射 0.32074，即**约 2.5 倍高估**。这是文档化的能力边界，不是精度承诺。
+
+##### 17.7.64.3 实时发射与 WGSL
+
+- codegen 为每个散射介质额外发射编译期常量 `let layer_sct{i} = <sigma_s>;`（静态与 bound 两条
+  路径都发；散射是常量，不占参数 word、不占绑定）。
+- `LayerInfo.scattering` 让 `map_helper`/`weight_helper` 按 `(film, spectral, scattering)` 分发到
+  对应孪生函数；光学期块在有散射时用 `prism_layer_medium_beam(_twice)` 替换 Beer 项。
+- `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl` 新增 11 个孪生函数：
+  `prism_layer_medium_beam`(:419)、`_twice`(:430)、`prism_layer_interface_beam_scatter`(:443)、
+  `prism_layer_map_interface_scatter`(:455)，以及 film/spectral 各自的 `_scatter` 变体与
+  `branch_weight*_scatter`。几何、折射与闭合 guard 全部委托旧函数，**只替换 Beer 项**，所以
+  `sigma_s == 0` 时新路径逐位等于旧实现。
+- 不新增寄存器、不新增绑定、不改变 64 KiB 源码预算；散射不进入覆盖率通道。
+
+##### 17.7.64.4 作者侧与介质栈桥接
+
+- `LayerSpec.medium_scattering` + `set_medium_scattering`/`medium_model`；
+  `LayerStack::set_medium_scattering`/`medium_model`；`LayerStackPreview.medium_model`；
+  `lower()` 改走 `medium_with_scattering`。
+- `pkg/prism_render_material_authoring/src/medium_stack.rs` 删除了 `sigma_s > 0` 的硬拒绝：下行现在
+  携带标量散射，错误类型收敛为 `AnisotropicScatteringUnsupported`/`InvalidScattering`，
+  `LoweredMediumStack.medium_model` 暴露能力档，反向转换重建 `[sigma_s; 3]`。
+- 彩色 `sigma_s` 在下行时折叠为通道均值（`(s0+s1+s2)/3`）：灰介质精确，非灰是记录在案的近似
+  （IR 里的 `sigma_s` 本来就是标量）。
+- `LayerParameter` 未新增变体（仍是 14 个），因此散射目前只能经编程 API 设置，不能经参数覆盖表
+  或编辑器行驱动。
+
+##### 17.7.64.5 证据
+
+- **逐位不变**：`medium()`、`medium_with_scattering(Some(NONE))`、`Some(isotropic(0.0))` 三者的
+  program hash 与源码全等——2/3/4 层 hash 为 `15020391633356239842` / `9603015295641688387` /
+  `12329716152669460912`，transport 源码 19799 / 26953 / 34022 B；源码里不含 `layer_sct` /
+  `prism_layer_medium_beam` / `*_scatter`。仓库既有的薄膜/无膜字节 pin 全部保持绿。
+- **白炉**：`sigma_s ∈ {0.05, 0.5, 2, 32}` × `thickness ∈ {0.01, 0.3, 5}` × `cos ∈ {1, 0.5, 0.1}` ×
+  `twice`，每通道 `|R + T - 1| < 1e-3`（实测 0），`tau` 最大 160。
+- **参考对拍**（`SlabMedium`，20 000 walks，8 行网格）：低反照率 worst `|model - reference| =
+  8.42e-3`；`a == 1` 时参考 `|total - 1| < 2e-2` 而模型精确 1.0；`a > 0.35` 用单边带
+  `-2e-2 < model - ref <= reflected + 2e-2`（理论包络：偷走的能量不超过反射瓣）。
+- **GPU 对拍**：`physical_gpu_scattering_media_match_cpu_single_scatter_collapse`，2/3 层 × 静态/绑定
+  共 6 次 dispatch，`max_rel = 5.995e-4`（阈值 3e-3），散射使 CPU 响应位移 1.71e-3 ~ 1.08e-2。
+- **CPU pin**：`medium_collapse` 在 `scattering == 0` 时与 `prism_math::ops::exp` 逐 bit 相同；
+  用 `f32::exp` 会差 1 ULP（这是该 pin 抓住的第一个真实 bug）。
+- 测试计数：material `--lib` **1135/0**（+6）、shading `layered` **68/0**（+3）、authoring
+  `--lib --tests` **276/0**；`prism_render_app` 的 GPU 用例 **1/0**，既有 `layered` 26 例回归 **26/0**。
+
+##### 17.7.64.6 仍未完成
+
+1. 角分布不守恒：散射能量全部并回直穿瓣，反射/透射的方向分布不变。
+2. 多次散射主导情形高估（见 17.7.64.2 的 2.5 倍实测），未做多瓣展开或实时随机游走通道。
+3. 彩色 `sigma_s` 折叠为通道均值，非灰介质是近似。
+4. 绝对介质栈 IR（`pkg/prism_render_material/src/medium_stack.rs` 的 `MediumLayer`）没有 `g` 字段，
+   各向异性只在 `MediumScattering::new` 拒绝，桥接层错误目前不可达（作为契约保留点）。
+5. 无 `LayerParameter` 覆盖、编辑器无散射行，状态绑定也无法驱动散射。
+6. 折射阴影、内部多次反射与 GI/透明队列的边界语义仍未做（属 §17.8.3 的独立能力档）。
+
+#### 17.7.65 L25（二）：编辑器材质三视图（2026-12-31）
+
+##### 17.7.65.1 视图与动作
+
+`pkg/prism_editor_app/src/desktop_ui/material_panel.rs` 新增
+`MaterialPanelView { Layers（默认）, Graph, Medium }`，附 `ALL`/`label()`/`action_key()`，键为
+`material:view:layers` / `material:view:graph` / `material:view:medium`（`VIEW_BUTTON_WIDTH = 104.0`）。
+
+三个切换按钮追加在**既有工具栏行**上（激活项显示 `[layers]`），因此工具栏以下每一行的历史坐标
+不变——层行、成本行、状态行的点击测试不需要改。视图是纯呈现状态：`Action::View(_)` 只写字段，
+不进 undo 历史、不改 revision/`dirty`、不动 `status`。
+
+##### 17.7.65.2 内容
+
+- 状态行前缀改为 `view: <label> | status: <status>`。
+- **Graph** 视图：`graph: program hash={:016x} root={} nodes={}`、`graph: terminals=… interfaces=…
+  media=… layers=… layer-nodes=…`、`graph: decision=… blocked=… layered response=composed|absent
+  strategy=…`、`graph: bound response=… bound coverage=…`，再接与作者体相同的 5 条
+  `layered cost …`；拿不到被准入程序时显示 `graph: unavailable (<reason>)`（例如
+  `no admitted optical program for this profile`）。
+- **Medium** 视图：外部介质（已声明值，或 `undeclared (implicit vacuum; bridge uses ior=…)`）、
+  每层 `medium layer {i} {id}: ior=… absorption=[…] thickness=…`，以及绝对介质栈摘要
+  `medium stack: name=… layers=… interfaces=… thickness=… scattering=none|present`；桥接失败显示
+  `medium: unavailable (<LayerStackMediumError>)`，即桥接自己的拒绝原因，绝不修补数字。
+- **Layers** 视图逐字节保持原样。
+
+##### 17.7.65.3 布局约束与测试
+
+摘要视图以“替换整段作者体”实现，行数少，因此落进与层行相同的 900 px 裁剪区，不会把按钮挤出可视区
+（历史上成本行/状态行曾因挤压让 `coat:up` 不可点击）。视图按钮与 `material:undo` 同行。
+
+新增 8 项测试：`starts_in_the_layers_view`、`view_switch_is_presentation_only`（revision/dirty/
+`layer_stack` 调试串/status 全部相等，返回 Layers 后文本逐字节一致，`undo` 报 nothing to undo）、
+`graph_view_summarizes_the_admitted_program`（计数/hash/root 与真实 `program.nodes()` 对齐）、
+`medium_view_reports_the_bridged_stack`（`layers=1 interfaces=1 thickness=0.2500 scattering=none`）、
+`medium_view_reports_a_rejected_bridge`、`unknown_view_target_still_fails`、
+`view_buttons_are_reachable_at_900px`（三个命中框宽高 > 0 且与 `material:undo` 同行，再真实点击切换）、
+`every_view_binds_only_rendered_keys`（绑定 ⊆ 渲染键）。
+
+计数：`prism_editor_app --lib` **136/0**（基线 128 + 8）。
+
+##### 17.7.65.4 仍未完成
+
+1. 三视图都是只读摘要：没有图编辑、没有介质栈编辑（介质仍只能在 XML/代码里改）。
+2. Graph 视图只有计数与 hash，没有逐层/逐界面的连接关系图（没有拓扑边清单与层的出入射配对）。
+3. 成本/预算仍是文本行，没有可视化，也没有“超预算行高亮”以外的交互。
 
 ### 17.8 核心分层之后的次时代升级路线
 
@@ -5275,6 +5420,7 @@ realtime ↔ path-traced 图像级 parity、跨 backend/adapter 或性能预算 
 该增量只关闭默认空场景首帧的 fallback publication/admission 缺口，不关闭非空完整材质矩阵、GI
 evaluator 硬件 parity、realtime ↔ path-traced 图像 parity、跨 backend/adapter 或性能预算 gate。
 
+
 ## 18.27 2026-12-31 裁决更新（截至 L23）
 
 §18.1–§18.26 的裁决停在 2026-11-24，此后 L0–L23 交付了分层光学拓扑、DAG 循环生成、薄膜干涉、
@@ -5313,3 +5459,22 @@ AAA 预设库、结构成本报告、不可信输入硬化与发布门禁。旧�
 **结论**：材质重构在“分层光学拓扑、薄膜/光谱、状态绑定、预设、成本与不可信输入、发布门禁”这些
 局部已达到可交付质量；"整体完成"的判断仍取决于上面 1–3 条证据缺口（主帧全链、GI 与跨后端、
 realtime↔reference 图像与性能预算）。
+
+## 18.28 2026-12-31 裁决更新（截至 L25）
+
+§18.27 的结论仍成立，L24/L25 只关闭其中两条并把一条从“硬拒绝”改成“有边界的近似”：
+
+| §18.27 条目 | L24/L25 后的状态 |
+| --- | --- |
+| 介质散射与折射阴影 | **部分关闭**：分层传输已有单次散射近似（能量守恒、角分布塌缩，§17.7.64），作者/桥接侧不再硬拒 `sigma_s > 0`；折射阴影、内部多次反射、GI 边界语义仍开放 |
+| 三视图 / 预设外部清单 / 发布原子性 | **三视图已关闭**（`material:view:graph|layers|medium`，只读摘要，§17.7.65）；预设外部清单与目录级原子发布仍开放 |
+| 其余 8 条（主帧全链 readback golden、完整 registered/MaskBlend/channel/domain/VT + GI 硬件 parity、realtime↔PT 图像 parity、跨 backend/多适配器、P50/P95/P99 预算 gate、完整 MaterialX、状态损伤联动与进运行时资产、时空重建、GPU 编译调度/DDC、光谱蓝端与光谱 glint） | 不变，仍开放 |
+
+两条新的能力边界必须写清楚，避免被当成完成：
+
+1. 散射是**单次散射 + 方向塌缩**，不是随机游走。`tau` 大、反照率高时高估（`tau=5, a=0.8` 约 2.5×，
+   §17.7.64.2），因此不能用于厚玻璃、蜡、皮肤这类多次散射主导的介质；它们仍属 §17.8.3 的独立能力档。
+2. 三视图是**只读摘要**，不提供图编辑与介质栈编辑，也没有拓扑边清单与成本可视化。
+
+结论不变：材质重构仍是“局部完成、整体未完成”；与之前相比，`prism_render_app` 已**没有已知的实测
+失败用例**（glint 6% 由 `7d4394e7bb` 修掉，§8.82），剩余全部是证据缺口与能力档缺口。

@@ -4534,3 +4534,30 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
    emitted body 插桩读回 8/8 守卫与 lambda 值（`1e6` 出现在常规分支）。
 3. 本节不改变“材质重构整体未完成”的结论，但把它从“一条已知实测失败”变为“无已知实测失败、只余
    证据缺口”（主帧全链 readback、GI 硬件 parity、跨后端与性能预算；见主文档 §18.27）。
+
+## 8.83 2026-12-31 L25 分层介质单次散射近似与编辑器三视图
+
+| 项 | 结果 |
+| --- | --- |
+| IR | `MediumScattering{sigma_s,g}`（`optical.rs:636`，`NONE`/`new`/`isotropic`/`is_none`）与 `MediumModel{AbsorptionOnly,SingleScatter}`（`:700`）；`OpticalGraph`/`OpticalProgram` 暴露 `medium_scattering`/`medium_model`/`has_scattering`；builder 新增 `medium_with_scattering` |
+| 校验 | 非有限 → `NonFinite`、负 → `Negative`、`g != 0` → `UnsupportedScatteringAnisotropy`（本版只支持各向同性；`g` 仍进 hash） |
+| 能量模型 | `T = exp(-sigma_t d / cos)`、`a = sigma_s / sigma_t`、`out = T + a(1-T)`；单次散射 + 方向塌缩，能量守恒、角分布不守恒（源码注释 `APPROXIMATION, not a random walk`） |
+| 逐位不变 | `medium()`、`medium_with_scattering(Some(NONE))`、`Some(isotropic(0.0))` 的 hash 与源码全等：2/3/4 层 hash `15020391633356239842`/`9603015295641688387`/`12329716152669460912`，transport 19799/26953/34022 B |
+| 实时发射 | 每散射介质发 `let layer_sct{i} = <sigma_s>;`（静态与 bound 均发）；`LayerInfo.scattering` 分发 `*_scatter` 孪生；WGSL 新增 `prism_layer_medium_beam`(:419)/`_twice`(:430)/`interface_beam_scatter`(:443)/`map_interface_scatter`(:455) 及 film/spectral 变体 |
+| 作者侧 | `LayerSpec.medium_scattering`(+`set_`/`medium_model`)、`LayerStack::set_medium_scattering`/`medium_model`、`LayerStackPreview.medium_model`；`medium_stack.rs` 删除 `sigma_s>0` 硬拒绝，误差收敛为 `AnisotropicScatteringUnsupported`/`InvalidScattering`，反向转换重建 `[sigma_s;3]` |
+| 白炉 | `sigma_s∈{0.05,0.5,2,32}` × `thickness∈{0.01,0.3,5}` × `cos∈{1,0.5,0.1}` × `twice`，每通道 `|R+T-1| < 1e-3`（实测 0），`tau` 最大 160 |
+| 参考对拍 | `SlabMedium` 20 000 walks、8 行网格：低反照率 worst `8.42e-3`；`a==1` 参考 `|total-1|<2e-2` 而模型精确 1.0；`a>0.35` 用单边带 `-2e-2 < model-ref <= reflected+2e-2`；包络外探针 `tau=5,a=0.8` 打印 0.80135 / 0.32074（约 2.5× 高估，文档化边界） |
+| CPU pin | `medium_collapse` 在 `scattering==0` 时与 `prism_math::ops::exp` 逐 bit 相同（用 `f32::exp` 差 1 ULP） |
+| GPU 对拍 | `physical_gpu_scattering_media_match_cpu_single_scatter_collapse`：2/3 层 × 静态/绑定 6 次 dispatch，`max_rel = 5.995048e-4`、`max_abs = 9.41658e-3`，`1 passed`（306.56 s）；`moved` 2.59e-3 / 1.08e-2 / 1.71e-3，散射确实改变响应 |
+| 测试计数 | material `--lib` **1135/0**（+6）、shading `layered` **68/0**（+3）、authoring `--lib --tests` **276/0**、`prism_render_app` GPU 用例 **1/0**、既有 `layered` **26/0** |
+| 编辑器三视图 | `MaterialPanelView{Layers(默认),Graph,Medium}` + `material:view:*`；切换只改呈现状态（不进 undo、不改 revision/dirty/status）；状态行前缀 `view: <label> | status: …`；Graph 视图给 hash/root/nodes/terminals/interfaces/media/layers/decision/layered response/bound response + 5 条成本行；Medium 视图给外部介质、逐层介质与 `medium stack:` 摘要（含 `scattering=none|present`），桥接失败显示 `medium: unavailable (<LayerStackMediumError>)` |
+| 布局 | 三个视图按钮追加在既有工具栏行（激活项 `[layers]`），工具栏以下行坐标不变；摘要视图替换整段作者体，落在同一 900 px 裁剪区，`view_buttons_are_reachable_at_900px` 断言命中框宽高 > 0 且与 `material:undo` 同行 |
+| 编辑器测试 | 新增 8 项（`starts_in_the_layers_view`、`view_switch_is_presentation_only`、`graph_view_summarizes_the_admitted_program`、`medium_view_reports_the_bridged_stack`、`medium_view_reports_a_rejected_bridge`、`unknown_view_target_still_fails`、`view_buttons_are_reachable_at_900px`、`every_view_binds_only_rendered_keys`），`prism_editor_app --lib` **136/0**（基线 128） |
+
+1. 散射只替换 Beer 项：几何、折射与闭合 guard 全部委托旧 helper，因此 `sigma_s == 0` 时新路径与旧
+   实现逐位相同；这条性质由既有 3 层薄膜/无膜字节 pin 与本轮新增的 `to_bits()` pin 共同钉住。
+2. 彩色 `sigma_s` 在作者侧下行时折叠为通道均值 `(s0+s1+s2)/3`：灰介质精确，非灰是记录在案的近似
+   （IR 里的 `sigma_s` 本来就是标量）。
+3. 仍开放：角分布不守恒、多次散射主导高估、`MediumStack` IR 无 `g` 字段（桥接错误不可达）、
+   无 `LayerParameter` 覆盖与编辑器散射行、折射阴影/内部多次反射/GI 边界语义；三视图只读且 Graph
+   视图无拓扑边清单。详见主文档 §17.7.64.6 与 §17.7.65.4。
