@@ -290,14 +290,19 @@
 //! This crate delivers the table and its handle; it does not deliver the binding.
 //! To complete the zero-copy path, a renderer must:
 //!
-//! * **Bind this buffer where its instance table lives.** That is, construct its
-//!   instance bind group from
-//!   [`GpuResidentRigidWorld::instance_buffer`]`().buffer` instead of its own upload
-//!   buffer, and stop uploading per-instance transforms for the mapped bodies. The
-//!   buffer is created for `STORAGE | COPY_SRC`. Binding it as read-only storage
-//!   from the vertex stage needs the adapter's storage-buffer-in-vertex-stage
-//!   support; where that is missing, the renderer can copy it into its vertex buffer
-//!   on the device — one copy command, still zero host traffic.
+//! * **Bind this buffer where its instance table lives.** Its transform table is
+//!   already read as a read-only storage buffer — `@group(2) @binding(1)
+//!   var<storage, read> scene_current_transforms: array<GpuSceneTransform>` in
+//!   `pkg/prism_render_scene/src/shaders/opaque.wesl`, and the same binding under
+//!   other group numbers in `visibility.wesl`, `shadow_depth.wesl`,
+//!   `shading_resolve.wesl` and `ssr_prepass.wesl`. Pointing that binding at
+//!   [`GpuResidentRigidWorld::instance_buffer`]`().buffer` needs nothing beyond the
+//!   `STORAGE | COPY_SRC` it is created with: no vertex-stage storage support, no
+//!   copy, no upload. The renderer then stops uploading per-instance transforms for
+//!   the mapped rows and binds this buffer instead, and the shader's
+//!   `affine3_to_square` (`shadow_depth.wesl`) reads the row exactly as
+//!   [`ResidentInstanceRow`] wrote it: chunk `k` is linear row `k` with translation
+//!   component `k` in its fourth lane.
 //! * **Keep its instance order equal to the rows it authored.** `scene_row` is the
 //!   renderer's own index; if the scene graph reorders its instances, it must
 //!   re-author. Sort the renderer's instances by row and the two orders cannot
