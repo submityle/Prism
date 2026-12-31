@@ -59,6 +59,7 @@ pub mod graph;
 pub mod inertialize;
 pub mod phase;
 pub mod plan;
+pub mod root_motion;
 
 pub use blend::{apply_additive, apply_mask, blend_space_weights, blend_two, blend_weighted};
 pub use clip::{Channel, ClipTrack, PoseClip};
@@ -69,6 +70,7 @@ pub use inertialize::{
     basis_second_derivative, decay, decay_derivative, velocity_basis, velocity_basis_derivative,
 };
 pub use phase::{PhaseSync, RationalPhase, SlotPhases};
+pub use root_motion::{RootMotionDelta, extract, extract_into};
 pub use plan::{
     ClipRef, InertializeSlot, IndexSlot, Instr, MaskRef, OperandRange, PatchSlot, PlanBuilder,
     PlanPatch, PlanTemplate, PoseSlot, ScalarRange, SectionRange,
