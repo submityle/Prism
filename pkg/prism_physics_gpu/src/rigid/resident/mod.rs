@@ -23,6 +23,7 @@
 //!
 //! ```text
 //! build_motion_args        gate: zero workgroups when nothing moved last frame
+//! build_joint_args         the same gate for the joint stage (only when joints exist)
 //! reset_scratch            zero histograms, wake flags, counters
 //! capture_frame_pose       store each body's frame-start pose
 //! broadphase_count         per-leaf candidate pair counts
@@ -35,26 +36,20 @@
 //! scan (body)              exclusive scan -> per-body slab offsets
 //! incidence_fill           packed (pair, point, side) per body (indirect)
 //! incidence_sort           deterministic ascending order per body
+//! articulation_wake        wake a whole joint island (only when joints exist)
 //! wake_apply               consume this frame's wake requests
 //! joint_clear              zero the joint scratch rows (only when joints exist)
 //! joint_row_count          joint rows per body
-//! scan (joint rows)        exclusive scan -> per-body joint row offsets
+//! scan (joint rows)        exclusive scan -> per-body row slab offsets
 //! joint_row_fill           packed (joint, row, side) per body
 //! joint_row_sort           deterministic ascending order per body
-//!   for each substep:
-//!     integrate_velocities   gravity + damping
-//!     warm_start_impulse     re-apply accumulators (indirect), then gather_apply
-//!     joint_warm_start       re-apply joint accumulators, then joint_apply
-//!     relinearise            live separation from current poses (indirect)
-//!     x velocity_iterations: solve_impulse, gather_apply, joint_solve, joint_apply
-//!     integrate_positions    advance pose
-//!     joint_project          pose-level joint correction, then joint_apply_position
-//!     x relax_iterations:    relax_impulse, gather_apply, joint_relax, joint_apply
-//! restitution_impulse      pre-step approach speed, then gather_apply
-//! update_aabb              primitive boxes in original order
-//! sleep_update             quiet timers, wake requests, sleep promotion
-//! clear_bounds/build_bounds  incremental hierarchy refit
+//! per substep              integrate, warm start, solve and relax contacts, then joints
 //! motion_probe             record whether any body left its frame-start pose
+//! update_aabb              refresh each body's box in the hierarchy
+//! articulation_tick        quiet timers, joint-aware criterion (only when joints exist)
+//! articulation_promote     sleep a whole quiet island (only when joints exist)
+//! sleep_update             the same two steps for a world with no joints
+//! clear_bounds/build_bounds  incremental hierarchy refit
 //! counters -> staging       metrics, asynchronous and non-blocking
 //! ```
 //!
@@ -83,6 +78,12 @@
 //!   fraction of an ULP — re-opens it, so a contact is never missed. The quiet
 //!   timer lane (`pos.w`) is deliberately excluded from the comparison, because a
 //!   sleeping body ticks its timer while its pose stays fixed.
+//! * **A sleeping island is promoted and woken whole.** Sleeping is decided per
+//!   joint-connected island, not per body, and waking crosses joints in the frame
+//!   it happens: a joint row never connects an awake dynamic body to an asleep
+//!   dynamic body, so the solver never pulls an immovable body against a movable
+//!   one and the gated frame never freezes half of a moving articulation. See
+//!   [Sleeping](#sleeping) for the criterion and its one known gap.
 //! * **Fail closed.** Construction rejects unsupported shape *pairs* instead of
 //!   inventing contacts; the two runtime capacity failures are latched on device
 //!   and poison the world, so a truncated frame is never silently continued.
@@ -114,6 +115,14 @@
 //! The extra settled cost is therefore dispatch overhead, not joint work — each of
 //! the stage's passes is still recorded as a compute pass with a bind group, and
 //! the gate builder is one more dispatch per frame.
+//!
+//! The articulation stage is the exception to that gating story, and deliberately
+//! so: a settled articulated frame still records its three small dispatches (timer,
+//! promotion, and — on frames whose gate is open — the island wake), because a
+//! sleeping island has to keep noticing a poke and the promotion of an island that
+//! has just become quiet is what closes the gate in the first place. They are sized
+//! by body and island count, not by pairs or joints, so they cost the same on a
+//! settled frame as on a busy one.
 //!
 //! # Parity with the CPU reference
 //!
@@ -220,6 +229,63 @@
 //! 60 Hz a 1:1000 mass-ratio chain does not hold — the Jacobi accumulation needs
 //! roughly 16 substeps for that. The parity tests state the configuration they use
 //! and their distributions.
+//!
+//! # Sleeping
+//!
+//! An unjointed body decides on its own: `sleep_update` ticks its quiet timer
+//! while `|v|` and `|omega|` are both under [`ResidentWorldConfig::sleep_linear_velocity`]
+//! and [`ResidentWorldConfig::sleep_angular_velocity`], and puts it to sleep after
+//! [`ResidentWorldConfig::sleep_time`]. That criterion cannot be satisfied by an
+//! articulation, and the reason is structural rather than a threshold that is set
+//! too tight: the quantity a jointed body would have to compare against the
+//! threshold is its *own* velocity, while the solver's job is to hold its anchor
+//! equal to its neighbour's — so the two bodies keep handing each other a small
+//! relative swing (measured on the sixteen-body ragdoll: joint-anchor residuals of
+//! 0.03–0.17 m/s in every frame after the fall, forever, with the pose visibly
+//! fixed). A world built with joints therefore runs the articulation stage instead
+//! (`resident_rigid_articulation.wgsl`), and `sleep_update` is not recorded for it.
+//!
+//! The contract:
+//!
+//! * **The criterion for a jointed body is the joint's own residual.** For each
+//!   incident joint, the velocity of the body's anchor point — `v + omega x r`,
+//!   not just `v` — is compared with the velocity of the neighbouring body's anchor
+//!   point; the body is quiet when every incident joint's anchor pair is within
+//!   `sleep_linear_velocity` of each other. A body with no incident joint keeps the
+//!   absolute test, so an unjointed body's trajectory is bit-identical to before.
+//! * **Promotion is island-atomic.** An island sleeps only when every one of its
+//!   dynamic bodies has been quiet for `sleep_time` (the minimum of the island's
+//!   timers) *and* the island's mean velocity is under `sleep_linear_velocity`, so
+//!   an island that is falling, sliding or being carried as a whole cannot sleep on
+//!   a zero relative velocity alone. Every one of the island's bodies is promoted
+//!   in the same pass, which is what keeps the invariant below true.
+//! * **Waking is island-wide, in one frame.** `articulation_wake` runs before
+//!   `wake_apply`: if any dynamic body of an island is awake — or has a wake
+//!   request from this frame's narrow phase — every sleeping body of that island is
+//!   woken in the same frame. Wake propagation therefore has no hop limit: a chain
+//!   of three, or a sixteen-body ragdoll, wakes whole in the frame it is poked.
+//! * **The invariant both rules enforce: a joint row never connects an awake
+//!   dynamic body to an asleep dynamic body.** This is what makes the gated frame
+//!   sound. A gated frame reuses the previous frame's pair set and launches no
+//!   joint row work, so it is only correct if no live constraint spans the
+//!   awake/asleep boundary; promotion and waking are both island-wide, so after
+//!   `wake_apply` every island is uniformly awake or uniformly asleep.
+//!
+//! A sleeping island's frame is gated like any other: `skipped == 1` and
+//! `joint_workgroups == [0, 0, 0]`. Measured on the sixteen-body humanoid: the drop
+//! test's 600-frame window ends with the island still moving (mean |v| 0.04 m/s,
+//! worst body 0.15 m/s), and with the criterion above it first sleeps at **frame
+//! 1894** of the same scene (31.6 s of simulated time, residual 0 m/s, all sixteen
+//! bodies asleep in one frame, no frame in between with a partially asleep island).
+//! That is the honest reading of "the ragdoll never sleeps": the residual the
+//! per-body criterion was chasing does decay, but three times slower than the test
+//! window, and no per-body threshold would have found it.
+//!
+//! Deliberately not attempted: an island whose relative velocities are quiet and
+//! whose mean linear velocity is zero but which is spinning rigidly about its own
+//! centre of mass in free space can sleep — the guard on travel is linear only.
+//! Catching that needs support bookkeeping (a "touched something static this frame"
+//! bit) which this stage does not keep, and on a gravity scene it cannot happen.
 //!
 //! # Not supported (by design, not by omission)
 //!

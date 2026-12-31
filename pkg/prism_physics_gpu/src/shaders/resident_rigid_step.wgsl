@@ -30,8 +30,24 @@
 //
 // A sleeping body is solved as immovable: its inverse mass and inverse inertia
 // are treated as zero by every solver pass. A body woken by a contact with an
-// awake dynamic body is flagged in the narrow phase, applied before the
-// substeps, and takes part fully in the same frame.
+// awake dynamic body is flagged in the narrow phase, applied by `wake_apply`
+// before the substeps, and takes part fully in the same frame.
+//
+// `sleep_update` is the criterion for a body that no joint touches: it compares
+// the body's own linear and angular velocity against the thresholds. A world built
+// with joints does not record this pass; it runs the articulation stage
+// (`resident_rigid_articulation.wgsl`) instead, because a jointed body's own
+// velocity cannot settle while its neighbour is handing it the joint's residual.
+// That stage compares the *anchor-point* velocities across each incident joint,
+// promotes and wakes a whole joint-connected island at once, and guarantees the
+// invariant the gated frame depends on: a joint row never connects an awake
+// dynamic body to an asleep dynamic body.
+//
+// Waking is never partial. `wake_apply` consumes the wake flags, and the
+// articulation stage is what sets them for a jointed island: one awake or
+// contact-woken member wakes every sleeping member of its island in the same
+// frame, so a poke reaches the far end of a chain in one frame regardless of how
+// many joint hops away it is.
 //
 // Provenance: TGS contact stepping follows Macklin et al., "Small Steps in
 // Physics Simulation" (2020) and the soft-constraint formulation of Macklin et
