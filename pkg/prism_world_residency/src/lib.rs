@@ -19,6 +19,7 @@ mod clipmap;
 mod hlod;
 mod hlod_bake;
 mod hlod_cluster;
+mod hlod_proxy;
 mod hlod_streaming;
 mod pcg;
 mod qos;
@@ -47,6 +48,12 @@ pub use hlod_cluster::{
     build_hlod_clusters, HlodClusterBounds, HlodClusterBudget, HlodClusterBudgetKind,
     HlodClusterConfig, HlodClusterDiff, HlodClusterError, HlodClusterErrorPolicy, HlodClusterLeaf,
     HlodClusterNode, HlodClusterPartition, HlodClusterWork,
+};
+pub use hlod_proxy::{
+    build_hlod_proxy, HlodProxyBudget, HlodProxyBudgetKind, HlodProxyConfig, HlodProxyError,
+    HlodProxyMesh, HlodProxyMeshVertex, HlodProxyWork, PROXY_HASH_BYTES, PROXY_HEADER_BYTES,
+    PROXY_INDEX_BYTES, PROXY_INDEX_COUNT, PROXY_TRIANGLE_COUNT, PROXY_VERTEX_BYTES,
+    PROXY_VERTEX_COUNT, WORK_PER_BOX, WORK_PER_INDEX, WORK_PER_LEAF, WORK_PER_VERTEX,
 };
 pub use hlod_streaming::{
     hlod_distance_units, HlodAdmission, HlodAssetState, HlodClusterDecision, HlodClusterResidency,
@@ -102,6 +109,10 @@ mod hlod_streaming_tests;
 #[cfg(test)]
 #[path = "../text/unit/hlod_cluster.rs"]
 mod hlod_cluster_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/hlod_proxy.rs"]
+mod hlod_proxy_tests;
 
 #[cfg(test)]
 #[path = "../text/unit/scatter_wind.rs"]
