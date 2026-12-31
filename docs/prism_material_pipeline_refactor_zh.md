@@ -5031,6 +5031,65 @@ L27 的编辑器部分补两个作者动作，都只走既有 workbench 编辑�
 `LayerSpec` 增加重命名入口或 `LayerStack::duplicate_layer`）；报告只有一行摘要，没有逐资源明细与
 资产提交单导出。
 
+#### 17.7.70 L28：预设外部清单、复制层与目录列表动作（2026-12-31）
+
+L28 收的是“作者与流水线的接口”，不是新的渲染能力：预设库此前只有 Rust 侧目录
+（`MaterialPreset::ALL`），外部资产流水线无法枚举、也无法判断自己引用的 tag 是否还有效；编辑器能插入
+邻居层，却不能“复制这一层”；面板也没有任何地方能打印随包发布的预设清单。
+
+##### 17.7.70.1 版本化文本清单
+
+| 项 | 位置 | 语义 |
+| --- | --- | --- |
+| `PRESET_MANIFEST_VERSION = 1` | `layer_stack_authoring/src/presets.rs` | 行文法/表头键/`layers` 含义任一变化都必须升版本 |
+| `PRESET_MANIFEST_MAGIC = "prism_presets"` | 同上 | 表头首 token |
+| `preset_manifest() -> Result<String, PresetError>` | 同上 | 逐行 `preset <tag> layers=<n>`，表头 `prism_presets version=1 count=6`；顺序即目录顺序，输出确定 |
+| `PresetManifestEntry { tag, layers }` | 同上 | 与 `MaterialPreset::name()` 可直接比较 |
+| `parse_preset_manifest(&str)` | 同上 | **纯语法**：版本、`count`、重复 tag、非法行；不看目录 |
+| `check_preset_manifest(&str)` | 同上 | 与实时目录对账：顺序、tag 存在性、层数、条目总数 |
+| `preset_from_tag(&str) -> Option<MaterialPreset>` | 同上 | 精确反解，未知 tag 为 `None`（不做最近匹配） |
+| `PresetManifestError` | 同上 | `MalformedHeader`/`UnsupportedVersion{found,supported}`/`CountMismatch`/`MalformedLine{line}`/`DuplicatePreset`/`UnknownPreset`/`LayerCountMismatch`/`OrderMismatch`/`Preset` |
+
+设计要点是**两段式**：`parse` 只判语法，`check` 才建栈比对。这样外部工具可以在没有引擎构建能力的环境里
+先做语法校验，而引擎侧用 `check` 拒绝“清单与目录不一致”的发布；版本不匹配直接拒绝（`UnsupportedVersion`）
+而不是猜测迁移，因为迁移语义只能由升版本的人定义。
+
+实测：`preset_manifest()` 的表头为 `prism_presets version=1 count=6`，六行分别为
+`automotive_paint/brushed_metal/frosted_glass/car_paint_flakes/skin_like/snow`；用编辑过的文本（换 tag、
+改层数、改版本、删条目、交换顺序、重复行、非法数字、多余字段）逐条验证了上述八类错误。
+
+##### 17.7.70.2 面板：复制层与目录列表
+
+| 动作键 | 行为 |
+| --- | --- |
+| `material:layer:{id}:copy` | 在该层**上方**复制一个新层，全参数一致（表面身份除外），新层拿到新身份 |
+| `material:presets` | 打印清单：`presets: automotive_paint layers=4, …, snow layers=3 (manifest version 1)`，只读 |
+
+`copy_layer` 的实现刻意与“插入邻居层”不同：它先把源层的**每一个** `LayerParameter`（除 `SurfaceSchema`/
+`SurfaceContentHash`，这两个由 `LayerSpec::new` 携带）读进 `source_values`，再改草稿。顺序很关键——
+先读后改，复制值就不会被插入动作本身污染；同时因为 `LayerIdentity` 由栈分配器给出，复制层与源层身份不同，
+状态绑定与介质桥接仍指回源层，而不是意外指到副本上。
+
+`material:presets` 也刻意不自己遍历 `MaterialPreset::ALL`：它调 `preset_manifest()` 再 `check_preset_manifest()`，
+所以面板、外部流水线、测试读的是同一份文本，清单漂移会在面板里变成一条错误状态，而不是静默不一致。
+
+##### 17.7.70.3 证据
+
+| 维度 | 数字 |
+| --- | --- |
+| `prism_render_material_authoring --lib --tests` | **284 passed / 0 failed**（19 个目标，基线 282 + 2 个清单测试） |
+| `prism_editor_app --lib` | **150 passed / 0 failed**（基线 148 + 2） |
+| 清单往返 | `preset_manifest` → `parse` → `check` 全等；逐行重建与原文逐字节相同 |
+| 清单拒绝 | 版本 +1、`count=99`、未知 tag、层数 4→3、重复行、`layers=-1`、空文本、表头多字段、少一条目、交换两条目，共 10 类全部报出对应错误 |
+| 复制层 | 十个高级参数（粗糙度/法向方差/各向异性/旋转/膜 IOR/膜厚/glint 密度/glint 尺度/绒面权重/绒面粗糙度）逐项与源层相等；身份不同；一次 undo 整体撤销 |
+| 目录列表 | 状态以 `presets: ` 开头，含六个 tag 与 `manifest version 1`；不改进 revision、不置 dirty |
+
+##### 17.7.70.4 仍未完成
+
+1. 清单是**内置目录的快照**，没有“从磁盘加载外部清单并覆盖目录”的入口，也没有版本迁移链（只有拒绝）。
+2. `copy` 只复制参数，不复制层上的状态绑定或验证结论；复制后仍要重新验证才能发布。
+3. 发布产物仍是两个平级文件而不是一个目录，`publish` 的“目录级原子”缺口未关闭。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
@@ -5685,7 +5744,7 @@ realtime↔reference 图像与性能预算）。
 | §18.27 条目 | L24/L25 后的状态 |
 | --- | --- |
 | 介质散射与折射阴影 | **部分关闭**：分层传输已有单次散射近似（能量守恒、角分布塌缩，§17.7.64），作者/桥接侧不再硬拒 `sigma_s > 0`；折射阴影、内部多次反射、GI 边界语义仍开放 |
-| 三视图 / 预设外部清单 / 发布原子性 | **三视图已关闭**（`material:view:graph|layers|medium`，只读摘要，§17.7.65）；预设外部清单与目录级原子发布仍开放 |
+| 三视图 / 预设外部清单 / 发布原子性 | **三视图与外部清单已关闭**（三视图 §17.7.65，版本化清单 `preset_manifest`/`check_preset_manifest` §17.7.70）；目录级原子发布仍开放 |
 | 其余 8 条（主帧全链 readback golden、完整 registered/MaskBlend/channel/domain/VT + GI 硬件 parity、realtime↔PT 图像 parity、跨 backend/多适配器、P50/P95/P99 预算 gate、完整 MaterialX、状态损伤联动与进运行时资产、时空重建、GPU 编译调度/DDC、光谱蓝端与光谱 glint） | 不变，仍开放 |
 
 两条新的能力边界必须写清楚，避免被当成完成：
@@ -5706,7 +5765,7 @@ L26 关闭了两条“工程化”条目的一部分，其余不变：
 | §18.27/§18.28 条目 | L26 后的状态 |
 | --- | --- |
 | 8. GPU 编译调度与变体预热/DDC | **决策层已交付**：`schedule.rs` 给出变体键、优先级派发、每帧/in-flight 上限、合并与 LRU 缓存、12 项统计与两条固定种子随机测试（§17.7.66）；仍未接入 `execution`/`render_state` 消费方，也没有真实异步编译与 PSO/显存报告 |
-| 9. 编辑器三视图与资产自动报告 | **视图编辑已关闭一半**：介质视图可步进散射/吸收/厚度、图视图可选层与重排（`LayerIdentity` 跟随），散射进入文档并可无损往返（§17.7.67）；仍无插入/删除层、无资产提交自动报告、无预设外部清单、发布仍非目录级原子 |
+| 9. 编辑器三视图与资产自动报告 | **视图编辑已关闭一半**：介质视图可步进散射/吸收/厚度、图视图可选层与重排（`LayerIdentity` 跟随），散射进入文档并可无损往返（§17.7.67）；插入/删除层由 L27/L28 补齐（邻层插入、复制层），资产提交报告见 §17.7.69；预设外部清单见 §17.7.70；发布仍非目录级原子 |
 | 5. 介质散射与折射阴影 | 散射的**持久化缺口**已关闭（L25 只进了 IR/生成器，文档往返会丢，现由 `medium_scattering` input 修复）；折射阴影/内部多次反射/GI 边界仍开放，单次散射近似的能力边界不变（§17.7.64.2） |
 | 其余（主帧全链 readback golden、完整 registered/MaskBlend/VT + GI 硬件 parity、realtime↔PT 图像 parity、跨 backend/多适配器、P50/P95/P99 预算 gate、完整 MaterialX、状态损伤联动、时空重建、光谱蓝端与光谱 glint、纤维/绒面） | 不变，仍开放 |
 
@@ -5721,9 +5780,21 @@ L27 关闭了“纤维/绒面”这一物理能力档的第一条：
 | §18.29 条目 | L27 后的状态 |
 | --- | --- |
 | 纤维/绒面（分层传输内） | **接口级绒面已交付**：`InterfaceSheen` 进 IR（单点准入、非恒等才进 hash）、CPU 复用引擎 Charlie 瓣、WGSL 四个纯函数 + 每接口一次 `layer_fibre` 加法、作者两个静态参数与编辑器行、40 组 naga 校验、绒面-free 逐位不变（§17.7.68）；仍无经/纬向纤维方向、无多次散射补偿、无 GPU 对拍、预设未使用 |
-| 编辑器层编辑 | **邻层插入与资产报告已交付**：`insert-above`/`insert-below` 复制邻居光学参数并走编辑流，`material:report` 输出一行可复制的提交摘要且只读（§17.7.69）；仍无图视图增删、无复制层 |
+| 编辑器层编辑 | **邻层插入、复制层与资产报告已交付**：`insert-above`/`insert-below`、`copy`（全参数复制、新身份、一次 undo）、`material:report` 一行摘要、`material:presets` 列目录（§17.7.69/§17.7.70）；仍无“图视图删除层”与“跨文档复用层” |
 | 反复出现的其余条目（主帧全链 readback golden、完整 registered/MaskBlend/VT + GI 硬件 parity、realtime↔PT 图像 parity、跨 backend/多适配器、P50/P95/P99 预算 gate、完整 MaterialX、状态损伤联动、时空重建、多次散射体积、折射阴影） | 不变，仍开放 |
 
 **结论**：材质侧的“单点能力”已基本铺满（几何/薄膜/光谱/介质/状态/glint/各向异性/绒面/预设/调度/
 发布门禁/三视图），剩下的开放项集中在**跨帧与跨设备的证据**和**体积多次散射**两类重型工作上；L27 之后
 再往“加一个瓣”方向走，收益已经低于把证据链补齐。
+
+## 18.31 2026-12-31 裁决更新（截至 L28）
+
+| §18.30 条目 | L28 后的状态 |
+| --- | --- |
+| 预设外部清单与版本迁移 | **清单已关闭**：`preset_manifest`/`parse_preset_manifest`/`check_preset_manifest`/`preset_from_tag` + 版本化表头 + 十类拒绝用例，面板 `material:presets` 读同一份文本（§17.7.70）；迁移链与“外部清单覆盖内置目录”仍未做 |
+| 图上/编辑器层编辑 | 复制层已交付（全参数、新身份、一次 undo）；图层删除与跨文档复用仍缺 |
+| 其余（主帧全链 readback golden、跨后端/多适配器 P50-P95-P99、realtime↔PT 图像 parity、完整 MaterialX、状态损伤联动、时空重建、多次散射体积、折射阴影、目录级原子发布） | 不变，仍开放 |
+
+**结论**：作者与流水线之间的接口已经闭合（清单可枚举、可对账、面板可见，层可插可复制可删除、提交有
+一行报告），材质侧剩下的开放项全部落在**证据**与**物理能力档**上；L28 之后不应再加“编辑器动作”，
+下一步应回到体积多次散射或主帧/跨后端证据。

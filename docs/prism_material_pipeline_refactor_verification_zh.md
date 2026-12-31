@@ -4639,3 +4639,27 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 
 说明：报告是只读投影，重求一次 preview 与 XML 导出，因此它测的是“当前修订的可提交状态”，不是发布
 门禁；真正的写盘仍由 `material:publish` 及其 `ValidationMissing/Stale/Failed/Incomplete` 拒绝路径负责。
+
+## 8.87 2026-12-31 L28 预设外部清单、复制层与目录列表
+
+### 8.87.1 结果表
+
+| 维度 | 证据 |
+| --- | --- |
+| 清单生成 | `prism_presets version=1 count=6` + 六行 `preset <tag> layers=<n>`；顺序即 `MaterialPreset::ALL` |
+| 清单往返 | `preset_manifest` → `parse_preset_manifest` → `check_preset_manifest` 全等；逐行重建与原文逐字节相同 |
+| 标签反解 | 六个 tag 全部命中；`automotive-paint`、空串、`" Snow "` 全部返回 `None`（精确匹配，无最近匹配） |
+| 清单拒绝（10 类） | 版本 +1 → `UnsupportedVersion{found:2,supported:1}`；`count=99` → `CountMismatch`；未知 tag → `UnknownPreset`/`OrderMismatch`；层数 4→3 → `LayerCountMismatch{declared:3}`；重复行 → `DuplicatePreset`；`layers=-1` → `MalformedLine{line:2}`；空文本/错 magic/表头多字段 → `MalformedHeader`；少一条目 → `CountMismatch`；交换两条目 → `OrderMismatch{position:1}` |
+| 复制层 | 十个高级参数逐项与源层相等；`surface`/`interface`/`medium` 相同；`identity` 不同；`revision 0→1`、dirty、一次 undo 回到复制前 |
+| 目录列表 | `presets: ` 开头、含六个 tag 与 `manifest version 1`；不改进 revision、不置 dirty、不产生 undo |
+| 全量测试 | authoring `--lib --tests` **284/0**（19 目标，基线 282 + 2）、editor `--lib` **150/0**（基线 148 + 2） |
+
+### 8.87.2 说明
+
+1. 清单是**两段式**校验：`parse_preset_manifest` 纯语法（可在没有引擎构建能力的环境里跑），
+   `check_preset_manifest` 才与实时目录对账（会真的 `build()` 六次）。面板 `material:presets` 走的是
+   对账版，因此清单漂移会变成一条错误状态而不是静默不一致。
+2. `copy_layer` 先读源层全部参数再改草稿，避免“插入动作污染复制值”；复制层由栈分配新 `LayerIdentity`，
+   所以状态绑定与介质桥接不会误指到副本。
+3. 仍开放：外部清单**覆盖**内置目录与版本迁移链；复制层不复制状态绑定与验证结论；发布产物仍是两个平级
+   文件（目录级原子未做）。详见主文档 §17.7.70.4 与 §18.31。
