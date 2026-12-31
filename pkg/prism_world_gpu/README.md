@@ -125,6 +125,29 @@ Production `encode` does not submit, wait, or read back. See
 `docs/prism_world_gpu_sdf_zh.md` for the ABI, budgets, lifecycle, and boundaries;
 renderer/physics/GI runtime consumers remain separate contracts.
 
+## Water surfaces
+
+`water_surface` turns hydrology state into drawable water geometry without
+reading the simulation crates: one `WaterCellSample` per cell (elevation, water,
+ice, capacity, accumulation) plus the ordered cells of each river reach. The
+conversion is integer only -- `level_mm = elevation*elevation_mm +
+total_water*max_depth_mm/capacity`, half width from the flow accumulation -- and
+the geometry is a per-cell height field whose quad corners are lattice corners,
+so two cells that share an edge emit the same corner and the weld is a
+coordinate identity: the seam difference is 0 mm, not an epsilon. `plan` counts
+reaches, vertices (`4*cells`), bytes and work without allocating, and
+`WaterSurfaceBudget` refuses at one under the plan before any mesh is built;
+`WaterSurfaceBuilder::rebuild` only swaps in a mesh it finished building.
+`GpuWaterSurface` expands the 64-byte cell records into 16-byte vertices with
+`water_surface_main` (`@workgroup_size(64,1,1)`, one cell per invocation, four
+vertices each) and checks the byte budget, the storage binding limit, the
+capacity and the readback length before the first buffer write. Parameter blocks
+are `[cell_mm, count, abi, workgroup]`; the ABI word sits last in the cell record
+so an old reader fails on it rather than misreading a new field. See
+`docs/water_surface_geometry_zh.md` for the conversion domain, the crack-free
+argument, the record layouts and the boundaries; the flow-derived width reaches
+the device but a widening pass is not implemented yet.
+
 ## Verification
 
 CPU-only contract and packing tests:
@@ -146,6 +169,7 @@ cargo test --manifest-path pkg/prism_world_gpu/Cargo.toml --features gpu --test 
 cargo test --manifest-path pkg/prism_world_gpu/Cargo.toml --features terrain_scatter --test scatter_heightfield -- --nocapture
 cargo test --manifest-path pkg/prism_world_gpu/Cargo.toml --features terrain_scatter --test scatter_deletion --test scatter_deletion_composed -- --nocapture
 cargo test --manifest-path pkg/prism_world_gpu/Cargo.toml --features gpu --test sdf_gpu -- --nocapture
+cargo test --manifest-path pkg/prism_world_gpu/Cargo.toml --features gpu --test water_surface_gpu -- --nocapture
 ```
 
 The parity test is a strict real-device gate: missing adapter/device acquisition

@@ -229,6 +229,11 @@ path = "text/integration/terrain_draw.rs"
 required-features = ["gpu"]
 
 [[test]]
+name = "water_surface_gpu"
+path = "text/integration/water_surface_gpu.rs"
+required-features = ["gpu"]
+
+[[test]]
 name = "wgsl_compile"
 path = "text/integration/wgsl_compile.rs"
 
