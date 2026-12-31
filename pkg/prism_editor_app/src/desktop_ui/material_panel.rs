@@ -2888,6 +2888,7 @@ fn short_parameter_name(name: &str) -> &str {
         "glint_scale" => "glint_s",
         "sheen_weight" => "sheen_w",
         "sheen_roughness" => "sheen_r",
+        "medium_anisotropy" => "medium_g",
         other => other,
     }
 }
@@ -3011,7 +3012,8 @@ fn parse_parameter_value(
         | LayerParameter::GlintDensity
         | LayerParameter::GlintScale
         | LayerParameter::SheenWeight
-        | LayerParameter::SheenRoughness => {
+        | LayerParameter::SheenRoughness
+        | LayerParameter::MediumAnisotropy => {
             LayerParameterValue::Scalar(parse_f32(value)?)
         }
         LayerParameter::MediumAbsorption => LayerParameterValue::Color(parse_color(value)?),

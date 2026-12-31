@@ -909,6 +909,10 @@ fn dynamic_parameters_are_rejected() {
             // therefore be bound to a material state.
             LayerParameter::SheenWeight,
             LayerParameter::SheenRoughness,
+            // Anisotropy is a static scalar too, and it is deliberately last
+            // because it lives inside the optional scattering record rather
+            // than in its own field.
+            LayerParameter::MediumAnisotropy,
         ]
     );
 }

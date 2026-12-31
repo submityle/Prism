@@ -3358,6 +3358,126 @@ fn medium_escape_books_the_slab_series_on_both_outlets() {
 }
 
 #[test]
+fn medium_anisotropy_delta_scaling_tracks_the_walk() {
+    // Forward anisotropy keeps a fraction `g` of the collisions from redirecting
+    // the flux, so only `sigma_s * (1 - g)` behaves like diffusion. The walk is
+    // the arbiter: at `a = 0.8, tau = 3` it transmits ~0.299 with `g = 0.6`,
+    // the unscaled two-flux answers ~0.125 and the delta-scaled one ~0.260.
+    let thickness = 1.0f32;
+    for &(g, albedo, tau) in &[(0.6f32, 0.8f32, 3.0f32), (0.9, 0.8, 3.0), (0.6, 0.5, 1.0)] {
+        let sigma_s = albedo * tau;
+        let sigma_a = tau - sigma_s;
+        let slab = SlabMedium::new(SlabMediumConfig {
+            sigma_a: Vec3::new(sigma_a, sigma_a, sigma_a),
+            sigma_s: Vec3::new(sigma_s, sigma_s, sigma_s),
+            anisotropy: g,
+            thickness,
+            ior: 1.0,
+            exterior_ior: 1.0,
+            interfaces: SlabInterfaces::NonReflecting,
+            exit: SlabExit::Transmissive,
+        })
+        .expect("valid slab");
+        let budget = MediumWalkBudget {
+            evaluation_walks: 20_000,
+            max_draws: 32 * 1_048_576,
+            ..MediumWalkBudget::DEFAULT
+        };
+        let mut reference = f32::NAN;
+        for sequence in [7u64, 11, 13, 17] {
+            let mut rng = Rng::with_stream(0x5eed_1234, sequence);
+            if let Ok(transport) = slab.evaluate(Vec3::new(0.0, 0.0, 1.0), budget, &mut rng) {
+                reference = transport.transmitted.x;
+                break;
+            }
+        }
+        if !reference.is_finite() {
+            continue;
+        }
+        let scaled = super::medium_two_flux([sigma_a; 3], sigma_s * (1.0 - g), thickness, 1.0, false)
+            .0[0];
+        let unscaled = super::medium_two_flux([sigma_a; 3], sigma_s, thickness, 1.0, false).0[0];
+        assert!(
+            (scaled - reference).abs() / reference <= 0.35,
+            "g={g} a={albedo} tau={tau} ref={reference} scaled={scaled}"
+        );
+        assert!(
+            (scaled - reference).abs() < (unscaled - reference).abs(),
+            "g={g} a={albedo} tau={tau} ref={reference} scaled={scaled} unscaled={unscaled}"
+        );
+    }
+
+    // The layer table applies the scaling itself: a forward-scattering layer
+    // must escape more than the isotropic one with the same coefficients.
+    let isotropic = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.6; 3], 2.4, 1.0);
+    let forward_scatter = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.6; 3], 2.4 * 0.4, 1.0);
+    assert!(
+        forward_scatter.escape[0] > isotropic.escape[0],
+        "forward scattering should transmit more: {} against {}",
+        forward_scatter.escape[0],
+        isotropic.escape[0]
+    );
+}
+
+/// Instrument, not a gate: measures the candidate anisotropy scalings for the
+/// two-flux model against the Henyey-Greenstein walk. Run with
+/// `cargo test -p prism_render_shading --lib probe_anisotropy -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn probe_anisotropy_scalings_against_the_walk() {
+    let thickness = 1.0f32;
+    for &g in &[0.6f32, -0.6, 0.9, -0.9] {
+        for &albedo in &[0.5f32, 0.8, 0.95] {
+            for &tau in &[1.0f32, 3.0] {
+                let sigma_s = albedo * tau;
+                let sigma_a = tau - sigma_s;
+                let slab = SlabMedium::new(SlabMediumConfig {
+                    sigma_a: Vec3::new(sigma_a, sigma_a, sigma_a),
+                    sigma_s: Vec3::new(sigma_s, sigma_s, sigma_s),
+                    anisotropy: g,
+                    thickness,
+                    ior: 1.0,
+                    exterior_ior: 1.0,
+                    interfaces: SlabInterfaces::NonReflecting,
+                    exit: SlabExit::Transmissive,
+                })
+                .expect("valid slab");
+                let budget = MediumWalkBudget {
+                    evaluation_walks: 20_000,
+                    max_draws: 32 * 1_048_576,
+                    ..MediumWalkBudget::DEFAULT
+                };
+                let mut reference = f32::NAN;
+                for sequence in [7u64, 11, 13, 17] {
+                    let mut rng = Rng::with_stream(0x5eed_1234, sequence);
+                    if let Ok(transport) = slab.evaluate(Vec3::new(0.0, 0.0, 1.0), budget, &mut rng) {
+                        reference = transport.transmitted.x;
+                        break;
+                    }
+                }
+                if !reference.is_finite() {
+                    continue;
+                }
+                let identity = super::medium_two_flux([sigma_a; 3], sigma_s, thickness, 1.0, false).0[0];
+                let scale = if g > 0.0 { 1.0 - g } else { 1.0 };
+                let f = super::medium_two_flux([sigma_a; 3], sigma_s * scale, thickness, 1.0, false).0[0];
+                let both = super::medium_two_flux([sigma_a * scale; 3], sigma_s * scale, thickness, 1.0, false).0[0];
+                let half = super::medium_two_flux([sigma_a; 3], sigma_s * (1.0 - g).max(0.0).sqrt(), thickness, 1.0, false).0[0];
+                let damp = super::medium_two_flux([sigma_a; 3], sigma_s * (1.0 - g.max(0.0)) / (1.0 - g.min(0.0) * 0.5), thickness, 1.0, false).0[0];
+                println!(
+                    "[aniso] g={g} a={albedo} tau={tau} ref={reference:.5} identity={identity:.5} ({:.1}%) f={f:.5} ({:.1}%) both={both:.5} ({:.1}%) half={half:.5} ({:.1}%) damp={damp:.5} ({:.1}%)",
+                    100.0 * (identity - reference) / reference,
+                    100.0 * (f - reference) / reference,
+                    100.0 * (both - reference) / reference,
+                    100.0 * (half - reference) / reference,
+                    100.0 * (damp - reference) / reference,
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn medium_two_flux_tracks_the_reference_walk_better_than_the_collapse() {
     // The random-walk reference is the arbiter: the collapse dumps every
     // non-elastic photon into the forward beam, so its transmitted share is

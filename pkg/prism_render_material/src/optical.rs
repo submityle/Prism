@@ -704,7 +704,13 @@ impl Default for InterfaceSheen {
     }
 }
 
-/// Isotropic single-scattering metadata of a homogeneous medium.
+/// Largest Henyey-Greenstein anisotropy the material IR accepts.
+///
+/// A phase function sharper than this cannot be represented by the two-flux
+/// delta scaling at all, so the IR rejects it instead of approximating.
+pub const MAX_MEDIUM_ANISOTROPY: f32 = 0.99;
+
+/// Single-scattering metadata of a homogeneous medium.
 ///
 /// A medium node is otherwise a pure absorber: it attenuates the transported
 /// radiance by `exp(-sigma_a * d / cos)` and never re-emits. Scattering adds a
@@ -714,12 +720,14 @@ impl Default for InterfaceSheen {
 /// [`MediumModel`] and the layered transport for the exact energy model and its
 /// validity bounds.
 ///
-/// Only isotropic scattering is representable in this revision. `g` is stored
-/// (and hashed) so a future anisotropic model cannot silently reuse a program
-/// hash, but [`Self::new`] rejects anything but `g == 0` with
-/// [`InvalidValueReason::UnsupportedScatteringAnisotropy`]: the emitted
-/// transport has no phase function to steer, so accepting `g != 0` would be a
-/// silent approximation of a different model.
+/// Scattering carries a Henyey-Greenstein anisotropy `g` in
+/// `[-MAX_MEDIUM_ANISOTROPY, MAX_MEDIUM_ANISOTROPY]`, but the emitted transport
+/// is a two-flux model with no phase function: `g` is honoured through a
+/// *delta scaling* of the forward share only, `sigma_s * (1 - max(g, 0))`,
+/// because a fraction `g` of the collisions does not redirect the flux and must
+/// not count as diffusion. Backward anisotropy (`g < 0`) is therefore carried,
+/// hashed and reported, but not represented beyond what the two-flux already
+/// does; the measured error of that choice is recorded in the design report.
 ///
 /// Scattering is compile-time program metadata, not a runtime override: every
 /// medium parameter word is already in use. It only participates in the
@@ -735,10 +743,12 @@ impl MediumScattering {
     /// No scattering: the historical absorption-only medium.
     pub const NONE: Self = Self { sigma_s: 0.0, g: 0.0 };
 
-    /// Creates validated isotropic scattering.
+    /// Creates validated scattering with Henyey-Greenstein anisotropy.
     ///
-    /// `sigma_s` must be finite and non-negative. `g` must be finite and zero;
-    /// anisotropic scattering is rejected rather than approximated.
+    /// `sigma_s` must be finite and non-negative. `g` must be finite and within
+    /// `+-`[`MAX_MEDIUM_ANISOTROPY`]; anything outside is
+    /// [`InvalidValueReason::UnsupportedScatteringAnisotropy`] because a phase
+    /// function that sharp is beyond what a two-flux model can express at all.
     pub fn new(sigma_s: f32, g: f32) -> Result<Self, InvalidValueReason> {
         if !sigma_s.is_finite() || !g.is_finite() {
             return Err(InvalidValueReason::NonFinite);
@@ -746,10 +756,20 @@ impl MediumScattering {
         if sigma_s < 0.0 {
             return Err(InvalidValueReason::Negative);
         }
-        if g != 0.0 {
+        if g.abs() > MAX_MEDIUM_ANISOTROPY {
             return Err(InvalidValueReason::UnsupportedScatteringAnisotropy);
         }
         Ok(Self { sigma_s, g })
+    }
+
+    /// Returns the scattering coefficient that survives forward delta scaling.
+    ///
+    /// A fraction `g` of the collisions in a forward-scattering medium leaves
+    /// the direction unchanged, so only `sigma_s * (1 - g)` behaves like the
+    /// diffusion a two-flux model describes. Backward anisotropy keeps the full
+    /// coefficient: the two-flux `R` term already answers for it.
+    pub fn forward_scattering(self) -> f32 {
+        self.sigma_s * (1.0 - self.g.max(0.0))
     }
 
     /// Creates validated isotropic scattering from a scalar coefficient.
@@ -762,7 +782,8 @@ impl MediumScattering {
         self.sigma_s
     }
 
-    /// Returns the Henyey-Greenstein anisotropy, always `0` in this revision.
+    /// Returns the Henyey-Greenstein anisotropy: `0` isotropic, positive
+    /// forward, negative backward.
     pub const fn g(self) -> f32 {
         self.g
     }
@@ -4178,6 +4199,11 @@ mod tests {
         // `0xF6` is the only new hash command, so any change to sigma_s changes
         // the hash even when the medium's absorption is untouched.
         assert_ne!(legacy.hash().get(), scattering.hash().get());
+        // Two programs that differ only in `g` must not share a hash: the
+        // emitted `layer_sct` register is a different number.
+        let isotropic = scattering_program(Some(MediumScattering::isotropic(0.4).unwrap()));
+        let forward = scattering_program(Some(MediumScattering::new(0.4, 0.6).unwrap()));
+        assert_ne!(isotropic.hash().get(), forward.hash().get());
         assert!(!MediumModel::AbsorptionOnly.is_single_scatter());
         assert!(MediumModel::SingleScatter.is_single_scatter());
         assert_eq!(
@@ -4204,14 +4230,21 @@ mod tests {
             MediumScattering::new(-1.0e-6, 0.0),
             Err(InvalidValueReason::Negative)
         ));
-        // Only isotropic scattering is in contract this round; a forward-peaked
-        // phase function is refused instead of being silently collapsed.
-        for g in [0.1, -0.1, 0.9] {
+        // Phase anisotropy is carried up to the two-flux delta limit; anything
+        // sharper is refused instead of being silently collapsed.
+        for g in [0.5, -0.5, MAX_MEDIUM_ANISOTROPY, -MAX_MEDIUM_ANISOTROPY] {
+            let scattering = MediumScattering::new(1.0, g).expect("accepted anisotropy");
+            assert_eq!(scattering.g(), g);
+            let expected = 1.0 - g.max(0.0);
+            assert!((scattering.forward_scattering() - expected).abs() < 1.0e-6);
+        }
+        for g in [0.995, -0.995, 1.0, -1.0] {
             assert!(matches!(
                 MediumScattering::new(1.0, g),
                 Err(InvalidValueReason::UnsupportedScatteringAnisotropy)
             ));
         }
+        assert_eq!(MediumScattering::isotropic(2.0).unwrap().forward_scattering(), 2.0);
         assert!(matches!(
             MediumScattering::isotropic(f32::NAN),
             Err(InvalidValueReason::NonFinite)

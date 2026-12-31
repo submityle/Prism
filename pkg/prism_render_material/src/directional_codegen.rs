@@ -292,10 +292,15 @@ fn compile_directional(
                 // the register, so absorption-only bound bodies keep their
                 // bytes and every consumer that never reads it is unaffected.
                 if let Some(scattering) = program.medium_scattering(node.id) {
+                    // Forward delta scaling: the `g` fraction of the collisions
+                    // does not redirect the flux, so only the remainder behaves
+                    // like the diffusion a two-flux model describes. Baking the
+                    // effective coefficient keeps `g` out of the per-pixel
+                    // arithmetic and leaves `g == 0` bit-identical.
                     source.push_str(&format!(
                         "let layer_sct{i} = {:?};
 ",
-                        scattering.sigma_s()
+                        scattering.forward_scattering()
                     ));
                 }
                 continue;
@@ -401,7 +406,7 @@ fn compile_directional(
                 if let Some(scattering) = program.medium_scattering(node.id) {
                     source.push_str(&format!(
                         "let layer_sct{i} = {:?};\n",
-                        scattering.sigma_s()
+                        scattering.forward_scattering()
                     ));
                 }
             }

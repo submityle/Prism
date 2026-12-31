@@ -1167,11 +1167,13 @@ fn build_scattering_stack(
     absorption: &[[f32; 3]],
     scattering: &[f32],
     thickness: &[f32],
+    anisotropy: &[f32],
     tilted: Option<[f32; 3]>,
 ) -> RoughStack {
     let layers = roughness.len();
     assert_eq!(eta.len(), layers);
     assert_eq!(scattering.len(), layers);
+    assert_eq!(anisotropy.len(), layers);
     assert_eq!(surfaces.len(), layers + 1);
     assert_eq!(beams.len(), layers + 1);
     let mut b = OpticalGraphBuilder::new();
@@ -1193,8 +1195,9 @@ fn build_scattering_stack(
         };
         interfaces[k] = Some(interface.node_id());
         let medium = if scattering[k] > 0.0 {
-            let payload = prism_render_material::optical::MediumScattering::isotropic(scattering[k])
-                .unwrap();
+            let payload =
+                prism_render_material::optical::MediumScattering::new(scattering[k], anisotropy[k])
+                    .unwrap();
             b.medium_with_scattering(absorption[k], thickness[k], Some(payload))
                 .unwrap()
         } else {
@@ -2038,17 +2041,28 @@ fn physical_gpu_scattering_media_match_cpu_two_flux_media() {
     // response away from the absorption-only stack.
     let mut max_abs = 0.0f32;
     let mut max_rel = 0.0f32;
-    let cases: [(&str, &[f32], &[(f32, f32)], &[f32]); 3] = [
-        ("2l_mixed", &[0.2, 0.5], &[(1.0, 1.4), (1.5, 1.2)], &[0.0, 0.5]),
-        ("2l_both", &[0.1, 0.3], &[(1.0, 1.5), (1.5, 1.2)], &[0.4, 0.4]),
+    let cases: [(&str, &[f32], &[(f32, f32)], &[f32], &[f32]); 4] = [
+        ("2l_mixed", &[0.2, 0.5], &[(1.0, 1.4), (1.5, 1.2)], &[0.0, 0.5], &[0.0, 0.0]),
+        ("2l_both", &[0.1, 0.3], &[(1.0, 1.5), (1.5, 1.2)], &[0.4, 0.4], &[0.0, 0.0]),
         (
             "3l_middle",
             &[0.3, 0.2, 0.4],
             &[(1.0, 1.4), (1.4, 1.2), (1.2, 1.6)],
             &[0.0, 0.6, 0.0],
+            &[0.0, 0.0, 0.0],
+        ),
+        // Forward anisotropy only delta-scales the baked coefficient
+        // (`0.5 * (1 - 0.6) = 0.2`), so both dispatches must stay on the CPU
+        // pair while the emitted register differs from the isotropic stack.
+        (
+            "2l_forward",
+            &[0.2, 0.5],
+            &[(1.0, 1.4), (1.5, 1.2)],
+            &[0.0, 0.5],
+            &[0.0, 0.6],
         ),
     ];
-    for (label, roughness, eta, scattering) in cases {
+    for (label, roughness, eta, scattering, anisotropy) in cases {
         let layers = roughness.len();
         let (top_surface, bottom_surface) = rough_surface_pair(false);
         let mut surfaces = vec![top_surface, bottom_surface];
@@ -2074,6 +2088,7 @@ fn physical_gpu_scattering_media_match_cpu_two_flux_media() {
             &absorption,
             scattering,
             &thickness,
+            anisotropy,
             None,
         );
         let plain = build_rough_stack(
@@ -2087,6 +2102,38 @@ fn physical_gpu_scattering_media_match_cpu_two_flux_media() {
             None,
         );
         let expected = rough_cpu_response(&stack.program, &stack.terminals);
+        if label == "2l_forward" {
+            // Forward anisotropy only delta-scales the baked coefficient, so the
+            // whole response must equal an isotropic stack authored at the scaled
+            // value (`0.5 * (1 - 0.6) = 0.2`) while the program hash still moves
+            // because `g` itself is hashed.
+            let scaled = build_scattering_stack(
+                roughness,
+                eta,
+                false,
+                &surfaces,
+                &beams,
+                &absorption,
+                &[0.0, 0.2],
+                &thickness,
+                &[0.0, 0.0],
+                None,
+            );
+            let scaled_expected = rough_cpu_response(&scaled.program, &scaled.terminals);
+            for channel in 0..3 {
+                assert!(
+                    (scaled_expected.direct[channel] - expected.direct[channel]).abs() < 1.0e-6,
+                    "delta-scaled twin differs on channel {channel}: {} against {}",
+                    scaled_expected.direct[channel],
+                    expected.direct[channel]
+                );
+            }
+            assert_ne!(
+                scaled.program.hash().get(),
+                stack.program.hash().get(),
+                "the anisotropy itself must stay in the hash"
+            );
+        }
         let plain_expected = rough_cpu_response(&plain.program, &plain.terminals);
         let mut moved = 0.0f32;
         for channel in 0..3 {

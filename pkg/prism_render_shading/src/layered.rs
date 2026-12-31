@@ -601,9 +601,13 @@ impl CompiledLayeredResponse {
                         sheen: program.interface_sheen(interface),
                         absorption: *absorption,
                         thickness: *thickness,
+                        // Forward delta scaling, mirroring the generated
+                        // `layer_sct` register: only the share of the
+                        // collisions that redirects the flux behaves like the
+                        // diffusion a two-flux model describes.
                         scattering: program
                             .medium_scattering(medium)
-                            .map_or(0.0, |scattering| scattering.sigma_s()),
+                            .map_or(0.0, |scattering| scattering.forward_scattering()),
                         interface_slot: input_slot(interface)?,
                         medium_slot: input_slot(medium)?,
                         exterior_ior: interface_exterior,

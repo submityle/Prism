@@ -214,7 +214,7 @@ fn parameter_descriptors_expose_units_color_space_ranges_and_dynamic_flags() {
     }
 
     // Descriptor metadata, kind predicates and names are self-consistent.
-    assert_eq!(LayerParameter::ALL.len(), 16);
+    assert_eq!(LayerParameter::ALL.len(), 17);
     let names: BTreeSet<_> = LayerParameter::ALL.iter().map(|p| p.name()).collect();
     assert_eq!(names.len(), LayerParameter::ALL.len());
     for parameter in LayerParameter::ALL {
@@ -280,6 +280,17 @@ fn parameter_descriptors_expose_units_color_space_ranges_and_dynamic_flags() {
             .count(),
         6
     );
+    assert_eq!(
+        LayerParameter::MediumAnisotropy.name(),
+        "medium_anisotropy"
+    );
+    // Phase anisotropy is baked into the emitted `layer_sct` register through
+    // forward delta scaling, so it is static like the glint and fibre pairs.
+    let anisotropy = LayerParameter::MediumAnisotropy.descriptor();
+    assert_eq!(anisotropy.materialx_type, "float");
+    assert!(!anisotropy.dynamic);
+    assert!(anisotropy.affects_permutation);
+    assert_eq!(anisotropy.range, Some(InstanceValueRange { min: -0.99, max: 0.99 }));
 }
 
 #[test]
@@ -3586,6 +3597,97 @@ fn medium_scattering_round_trips_and_keeps_the_lowered_program() {
     // Serialization stays canonical and deterministic.
     assert_eq!(restored, stack);
     assert_eq!(restored.to_xml().unwrap(), xml);
+}
+
+#[test]
+fn medium_anisotropy_round_trips_only_on_scattering_layers() {
+    let mut stack = two_layer_stack();
+    let profile = capable_profile(&[4]);
+    let isotropic_hash = stack.preview(&profile).report.topology_hash.unwrap();
+
+    // No scattering medium, no anisotropy: the authored value is refused
+    // instead of silently going nowhere.
+    let error = stack
+        .set_parameter(
+            "coat",
+            LayerParameter::MediumAnisotropy,
+            LayerParameterValue::Scalar(0.5),
+        )
+        .expect_err("anisotropy needs a scattering medium");
+    assert_eq!(
+        error,
+        LayerStackError::InvalidValue {
+            parameter: LayerParameter::MediumAnisotropy,
+            reason: "medium anisotropy needs a scattering medium on the layer".to_owned(),
+        }
+    );
+    assert_eq!(stack, two_layer_stack());
+
+    stack
+        .set_medium_scattering("coat", Some(MediumScattering::isotropic(0.4).unwrap()))
+        .unwrap();
+    // An isotropic medium still writes no anisotropy input.
+    let isotropic_xml = stack.to_xml().unwrap();
+    assert!(!isotropic_xml.contains("medium_anisotropy"));
+
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::MediumAnisotropy,
+            LayerParameterValue::Scalar(0.6),
+        )
+        .unwrap();
+    let forward = stack
+        .layer("coat")
+        .unwrap()
+        .medium_scattering()
+        .expect("scattering survives the anisotropy edit");
+    assert_eq!(forward.sigma_s(), 0.4);
+    assert_eq!(forward.g(), 0.6);
+    // `1 - 0.6` is not exactly `0.4` in `f32`, so the delta-scaled coefficient
+    // is compared at the tolerance the register itself would differ by.
+    assert!(
+        (forward.forward_scattering() - 0.16).abs() < 1.0e-6,
+        "{}",
+        forward.forward_scattering()
+    );
+    // The emitted register carries the delta-scaled coefficient, so the
+    // program hash moves even though `sigma_s` did not.
+    let forward_hash = stack.preview(&profile).report.topology_hash.unwrap();
+    assert_ne!(forward_hash, isotropic_hash);
+
+    // XML carries `g` and only `g`, and the round trip is canonical.
+    let xml = stack.to_xml().unwrap();
+    assert!(
+        xml.contains("<input name=\"medium_anisotropy\" type=\"float\" value=\"0.6\" />"),
+        "{xml}"
+    );
+    let restored = LayerStack::from_xml(&xml).unwrap();
+    assert_eq!(restored, stack);
+    assert_eq!(restored.to_xml().unwrap(), xml);
+    assert_eq!(
+        restored.preview(&profile).report.topology_hash.unwrap(),
+        forward_hash
+    );
+
+    // A document that carries `g` without the scattering record is malformed.
+    let stripped: String = xml
+        .lines()
+        .filter(|line| !line.contains("name=\"medium_scattering\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(matches!(
+        LayerStack::from_xml(&stripped),
+        Err(LayerStackError::MalformedDocument { .. })
+    ));
+
+    // Clearing the scattering record clears `g` with it.
+    stack.set_medium_scattering("coat", None).unwrap();
+    assert_eq!(
+        stack.preview(&profile).report.topology_hash.unwrap(),
+        isotropic_hash
+    );
+    assert!(!stack.to_xml().unwrap().contains("medium_anisotropy"));
 }
 
 #[test]
