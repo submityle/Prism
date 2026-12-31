@@ -20,6 +20,7 @@ mod bandwidth;
 mod crypto_transport;
 mod delta_common;
 mod firewall;
+mod move_auth;
 #[cfg(feature = "crypto")]
 mod psk_handshake;
 mod rate_limit;
@@ -60,6 +61,12 @@ pub use crypto_transport::{
     Aes256GcmTransport, CryptoTransportError, CryptoTransportErrorSource, ReplayWindow,
 };
 pub use firewall::{FirewallError, FirewallStats, FirewallVerdict, ReplicationFirewall};
+pub use move_auth::{
+    BudgetUsage, FrameOutcome, MoveAuthBudget, MoveAuthError, MoveAuthPolicy, MoveAuthStats,
+    MoveAuthority, MoveBudgetKind, MoveInput, MoveIntent, MoveState, MoveTickReport, MoveVec,
+    MoveVerdict, MoveWorld, ResyncSignal, SubmitVerdict, Surface, Violation, ViolationMask,
+    ViolationPolicy, FIX_ONE, MOVE_INPUT_BYTES, WORK_FILL, WORK_INTEGRATE, WORK_SEQUENCE, YAW_TURN,
+};
 pub use prism_world_persist::{
     ActorId, CrdtError, FieldId, LogicalClock, LwwRegister, OverrideDelta, OverrideValue,
     PersistentId, Transaction, TransactionId,

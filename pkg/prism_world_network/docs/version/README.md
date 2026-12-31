@@ -1,0 +1,7 @@
+# prism_world_network 版本变更索引
+
+按时间倒序列出 `docs/version/` 的版本变更文档，最新在上（CODE_RULES §5.2）。
+
+| 版本 | 摘要 | 文档 |
+|---|---|---|
+| v0.1.0 | 客户端移动的服务器权威校验（`src/move_auth.rs`）：65 字节定长输入帧（tick + 方向/加速/跳跃意图 + 声明位置 + 声明朝向）、`MoveWorld` 宿主几何回调、五道入口闸门（朝向范围 → tick 超前 `max_lead_ticks=8` → 重复/回退 → 缺帧补帧窗口 `max_fill_ticks=2` → 四项预算）、九步整数运动学权威积分（切比雪夫箱归一、加速度 `clamp(target-v,±2*FIX_ONE)`、跳跃 4096 优先于重力 1024、摩擦 `3/4`、速度钳 6144、台阶 `1024` 与坡度 `4500` 万分比交叉相乘、`Blocked/Land/Open` 三分支）、11 类违规（`Overspeed→Correct`、`WallPass`/`UnclimbableSlope`/`DuplicateTick`/`MalformedInput→Reject`、`SaturationAbuse→Flag`、`Teleport`/`Frequency`/`GapTooLarge`/`TickRollback`/`Divergence→Resync`）与五档策略 `Accept<Flag<Correct<Reject<Resync`、`ResyncSignal{client_tick,server_tick,authoritative}` + `last_declared` 基线重置（不重置会由「从谎报位置返回」再判一次传送，实测 24 帧两次注入产生 4 次伪重同步 vs 修复后 2 次）、收敛界 1 tick 且以「偏差落回 tolerance」而非「零标记」判定（顶着速度上限的客户端每帧被标记但位置一致）；四层 fail-closed 预算（Frames 4 / InflightTicks 8 含补帧 / Bytes 512=每帧 65 / Work 64=序列 2+积分 8、补帧 2，默认由 work 先撞墙即 6 帧/tick），拒绝时账本零改动且与违规计数分账；全 `i64` 定点 + `i128` 中间量截断向零、`BTreeMap` 队列使出队与到达顺序无关；真实数字：干净 6 帧全速 `x=30720`/`v=6144`/`peak_saturation_streak=3`、超速 +3000 被纠正且权威停 18432、墙在 3072 时第 2 帧停在 2048、`1000×10000 > 4500×2048` 判不可攀爬、传送 +20000>12288、跳跃顶点 10240 与第 9 帧落地、摩擦 6144→4608→3456→2592→1944→1458→1093、24 帧 2 次注入后 `convergence_ticks()=1` 且末位 141312 等于干净预测；187 lib 测试（基线 164，+23）+ 1 doctest 全绿，`--features crypto` 208、`--features std` 191，fmt 退出 0，新增文件 clippy 零告警 | [v0.1.0.md](v0.1.0.md) |
