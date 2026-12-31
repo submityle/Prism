@@ -5313,6 +5313,64 @@ GPU 对拍首轮失败（`2l_mixed_boundfalse`：GPU 3.0112033 / CPU 3.0143452�
 2. 各向异性散射 `g != 0` 仍被 IR 拒绝，级数无法体现前向/背向散射的方向性。
 3. 反射出口瓣（§17.7.75）与求积表的逃逸是两套独立记账，尚未在总能量上做联合归一化。
 
+#### 17.7.77 L32：各向异性散射的 delta 缩放（2026-12-31）
+
+##### 17.7.77.1 从硬拒到 delta 缩放
+
+L25 把 `g != 0` 直接拒绝（`UnsupportedScatteringAnisotropy`），理由是“双通量只有各向同性闭式解”。
+本轮先量后裁：把 `g` 真正接进 `pkg/prism_render_architecture` 的 HG 参考游走（`SlabMediumConfig::anisotropy`），
+在 20 000 walks、法向入射、NonReflecting 界面的条件下比较四种候选缩放（`f = sigma_s (1 - g)`、
+`both = sigma_t (1 - g)`、`half = sigma_s sqrt(1 - g)` 与不缩放）：
+
+| `g` | albedo | `tau` | 参考 `T` | identity | `f` | `both` | `half` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.6 | 0.5 | 1 | 0.53573 | −26.2% | **−6.1%** | +27.1% | −14.9% |
+| 0.6 | 0.5 | 3 | 0.13408 | −48.5% | **−2.4%** | +147.1% | — |
+| 0.6 | 0.8 | 1 | 0.70069 | −36.5% | **−11.9%** | −0.4% | — |
+| 0.6 | 0.8 | 3 | 0.29884 | −58.2% | **−12.9%** | +29.9% | — |
+| 0.6 | 0.95 | 3 | 0.50859 | — | −23.1% | — | — |
+| 0.9 | 0.8 | 3 | 0.47650 | −73.8% | **−7.8%** | — | — |
+| −0.6 | 0.8 | 3 | — | −5.5%…+18.7% | −20.8%…−50.6% | — | — |
+
+裁决：采用**仅前向**的 `sigma_s_eff = sigma_s * (1 - max(g, 0))`。物理依据是 `g` 份额的碰撞不改变方向、
+不该计入扩散；`both` 把吸收也一起缩短，在低反照率下高出参考 289%，`half` 系统性低估。
+`g <= 0` 保持不缩放：后向散射的 identity 误差本身落在 −5.5%…+18.7%，而缩放反而更差。
+
+##### 17.7.77.2 四层落地
+
+| 层 | 改动 |
+| --- | --- |
+| IR | `MAX_MEDIUM_ANISOTROPY = 0.99`；`MediumScattering::new` 接受 `|g| <= 0.99`，`forward_scattering()` 给出烘焙值 |
+| 生成器 | `layer_sct{i}` 字面量与绑定槽都写 `forward_scattering()`，`g = 0` 时逐位不变 |
+| CPU | `Op::Layer.scattering` 构造即用 `forward_scattering()`，求积表、双通量、反射瓣、级数自动同源 |
+| 作者 | `LayerParameter::MediumAnisotropy`（`ALL` 17 项、静态、范围 `[-0.99, 0.99]`），XML 仅在 `g != 0` 时写出 |
+
+`g` 本身仍进 program hash（`0xF6` 标记里同时写 `sigma_s` 与 `g`），所以
+`MediumScattering::new(0.4, 0.6)` 与 `isotropic(0.4)` 不共享 hash、却共享同一份发射源码——
+这正是“只有有效系数进入寄存器”的可见证据。
+
+##### 17.7.77.3 作者侧与不可信输入
+
+`medium_anisotropy` 依附于 `medium_scattering`：无散射介质时设它返回
+`LayerStackError::InvalidValue { reason: "medium anisotropy needs a scattering medium on the layer" }`，
+而不是静默空操作；文档里带 `medium_anisotropy` 却没有 `medium_scattering` 报 `MalformedDocument`。
+`medium_anisotropy` 只在 `g != 0` 时写出，因此所有各向同性文档字节不变。
+
+##### 17.7.77.4 证据
+
+| 项 | 结果 |
+| --- | --- |
+| `medium_anisotropy_delta_scaling_tracks_the_walk` | 三格参考对拍，`f` 相对误差 ≤ 35%，且误差小于 identity；前向层 `escape` 大于同系数各向同性层 |
+| `medium_anisotropy_round_trips_only_on_scattering_layers` | 无散射拒绝、`g = 0` 不写 input、`g = 0.6` 进 XML 且 hash 移动、去散射恢复原 hash |
+| `physical_gpu_scattering_media_match_cpu_two_flux_media` | 新增 `2l_forward`（`sigma_s 0.5, g 0.6`）用例；GPU 与 CPU 同源，且与 `isotropic(0.2)` 的孪生栈逐通道差 < `1e-6`、hash 不同 |
+| 全量 | `prism_render_material` 1157/0、`prism_render_shading --lib layered` 79/0、authoring 285/0、editor 148/0 |
+
+##### 17.7.77.5 仍未完成
+
+1. `g < 0` 仍是不缩放近似（后向散射的误差只做了记录，未建模）。
+2. 反射瓣的 `R` 仍是同一次 delta 缩放的结果，没有对相函数做矩匹配。
+3. delta 缩放对强吸收 + 强前向（`a <= 0.5, g >= 0.9`）没有单独的证据表。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
@@ -5990,6 +6048,7 @@ L26 关闭了两条“工程化”条目的一部分，其余不变：
 | 8. GPU 编译调度与变体预热/DDC | **决策层已交付**：`schedule.rs` 给出变体键、优先级派发、每帧/in-flight 上限、合并与 LRU 缓存、12 项统计与两条固定种子随机测试（§17.7.66）；仍未接入 `execution`/`render_state` 消费方，也没有真实异步编译与 PSO/显存报告 |
 | 9. 编辑器三视图与资产自动报告 | **视图编辑已关闭一半**：介质视图可步进散射/吸收/厚度、图视图可选层与重排（`LayerIdentity` 跟随），散射进入文档并可无损往返（§17.7.67）；插入/删除层由 L27/L28 补齐（邻层插入、复制层），资产提交报告见 §17.7.69；预设外部清单见 §17.7.70；发布仍非目录级原子 |
 | 5. 介质散射与折射阴影 | 散射的**持久化缺口**已关闭（L25 只进了 IR/生成器，文档往返会丢，现由 `medium_scattering` input 修复）；折射阴影/内部多次反射/GI 边界仍开放，单次散射近似的能力边界不变（§17.7.64.2） |
+| 各向异性散射 `g != 0` | **已关闭（delta 缩放近似档）**：`MediumScattering` 接受 `|g| <= 0.99`，只用 `sigma_s (1 - max(g, 0))` 烘焙，作者参数 `medium_anisotropy` 与 XML 持久化到位（§17.7.77）；`g < 0` 仍不缩放 |
 | 其余（主帧全链 readback golden、完整 registered/MaskBlend/VT + GI 硬件 parity、realtime↔PT 图像 parity、跨 backend/多适配器、P50/P95/P99 预算 gate、完整 MaterialX、状态损伤联动、时空重建、光谱蓝端与光谱 glint、纤维/绒面） | 不变，仍开放 |
 
 **结论**：L26 之后材质侧“缺失的机制”进一步收敛到两条硬骨头——**证据**（主帧全链、跨后端、图像级

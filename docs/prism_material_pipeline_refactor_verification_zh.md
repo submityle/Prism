@@ -4769,3 +4769,29 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 
 * 本轮**没有**改任何容差、也没有改测试夹具；唯一行为性改动是求积表里两个出口的除数。
 * 级数只是“逐余弦标量板”近似，方向重分配与 `g != 0` 仍开放。
+
+## 8.94 2026-12-31 L32 各向异性散射的 delta 缩放
+
+8.94.1 结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `prism_render_material --lib` | 1157 passed / 0 failed |
+| `prism_render_shading --lib layered` | 79 passed / 0 failed / 1 ignored |
+| `prism_render_material_authoring --lib --tests` | 19 个二进制合计 285 passed / 0 failed（`layer_stack` 35、`state_binding` 37） |
+| `prism_editor_app --lib` | 148 passed / 0 failed |
+| `physical_gpu_scattering_media_match_cpu_two_flux_media` | GPU 与 CPU 一致；新增 `2l_forward` 用例（见 8.94.2） |
+
+8.94.2 证据
+
+1. 参考游走（20 000 walks）给出 `g = 0.6, a = 0.8, tau = 3` 的透射 0.29884；不缩放双通量 0.12483（−58.2%），
+   `sigma_s (1 - g)` 缩放 0.26041（−12.9%），`sigma_s (1 - g)` 在每个被测量的格里都优于 identity。
+2. `medium_anisotropy_delta_scaling_tracks_the_walk` 把上述三格固化成门禁：相对误差 ≤ 35% 且必须优于 identity。
+3. `2l_forward` 用例断言：`new(0.5, 0.6)` 与 `isotropic(0.2)` 的整栈响应逐通道差 < `1e-6`，而两者 hash 不同——
+   证明只有有效系数进入 `layer_sct`，`g` 只影响 hash。
+4. 当前向层 `g = 0.6` 时 `layer_optics(...).escape` 严格大于同系数各向同性层。
+
+8.94.3 说明
+
+* 本轮没有改任何容差；唯一的物理近似选择是“只缩放前向份额”，依据写进 §17.7.77.1 的实测表。
+* `g < 0` 保持不缩放是有意的：identity 在该区间已经足够近，缩放会显著变差；这条限制已写进文档。
