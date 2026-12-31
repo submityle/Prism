@@ -3618,6 +3618,7 @@ fn probe_layered_cpu_cost() {
 
                 let start = Instant::now();
                 let mut checksum = 0.0f32;
+                let mut per_sample = Vec::with_capacity(SAMPLES);
                 for index in 0..SAMPLES {
                     let phase = index as f32 * 0.01;
                     let light = DirectLightSample {
@@ -3625,16 +3626,30 @@ fn probe_layered_cpu_cost() {
                         illuminance: [1.0; 3],
                         visibility: 1.0,
                     };
+                    let sample_start = Instant::now();
                     let out = program
                         .evaluate_direct(&mut workspace, light, &budget)
                         .unwrap();
+                    per_sample.push(sample_start.elapsed().as_nanos() as u64);
                     checksum += out.direct[0] + out.transmission[1] + out.direct[2];
                 }
                 let elapsed = start.elapsed();
+                per_sample.sort_unstable();
+                let percentile = |p: f64| -> f64 {
+                    let index = ((per_sample.len() - 1) as f64 * p).round() as usize;
+                    per_sample[index] as f64
+                };
                 println!(
                     "[layered-cost] layers={layers} media={label} mode={mode_label}                      prepare_us={:.2} sample_ns={:.1} (checksum {checksum:.3})",
                     prepare.as_secs_f64() * 1.0e6,
                     elapsed.as_secs_f64() * 1.0e9 / SAMPLES as f64,
+                );
+                println!(
+                    "[layered-cost-tail] layers={layers} media={label} mode={mode_label}                      p50_ns={:.0} p95_ns={:.0} p99_ns={:.0} max_ns={}",
+                    percentile(0.50),
+                    percentile(0.95),
+                    percentile(0.99),
+                    per_sample[per_sample.len() - 1],
                 );
             }
         }
