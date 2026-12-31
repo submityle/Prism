@@ -32,8 +32,10 @@ use std::path::{Path, PathBuf};
 use crate::checkpoint::{decode_manifest, ManifestFields, MAX_CHECKPOINT_BYTES};
 use crate::durable::{decode_commit, COMMIT_SEQUENCE};
 use crate::hash::{checksum32, hash64};
+use crate::physics::{PhysicsSegmentBudget, PhysicsSegmentError};
+use crate::physics_codec::{decode_archive, decode_physics_frame_versioned, split_tail_frames};
 use crate::scene::{SceneSegmentBudget, SceneSegmentError};
-use crate::scene_codec::{decode_checkpoint_bundle, decode_scene_frame};
+use crate::scene_codec::decode_scene_frame_versioned;
 use crate::snapshot_delta::{SnapshotDelta, MAX_DELTA_CHAIN};
 use crate::{CheckpointFallback, Snapshot, DELTA_MAGIC};
 
@@ -1325,6 +1327,7 @@ pub struct IntegrityScanner {
     journal_base: PathBuf,
     budget: IntegrityBudget,
     scene_budget: SceneSegmentBudget,
+    physics_budget: PhysicsSegmentBudget,
 }
 
 impl IntegrityScanner {
@@ -1336,6 +1339,7 @@ impl IntegrityScanner {
             checkpoint_base: base,
             budget: IntegrityBudget::default_limits(),
             scene_budget: SceneSegmentBudget::DEFAULT,
+            physics_budget: PhysicsSegmentBudget::DEFAULT,
         }
     }
 
@@ -1354,6 +1358,12 @@ impl IntegrityScanner {
     /// Replaces the scene-segment budget used to validate generation files.
     pub const fn with_scene_budget(mut self, budget: SceneSegmentBudget) -> Self {
         self.scene_budget = budget;
+        self
+    }
+
+    /// Replaces the physics-segment budget used to validate generation files.
+    pub const fn with_physics_budget(mut self, budget: PhysicsSegmentBudget) -> Self {
+        self.physics_budget = budget;
         self
     }
 
@@ -1400,6 +1410,7 @@ impl IntegrityScanner {
             &checkpoint_name,
             &mut meter,
             self.scene_budget,
+            self.physics_budget,
         )?;
 
         let journal_start = journal_start(&journal);
@@ -1601,6 +1612,7 @@ fn scan_checkpoint_artifacts(
     name: &str,
     meter: &mut Meter,
     scene_budget: SceneSegmentBudget,
+    physics_budget: PhysicsSegmentBudget,
 ) -> Result<CheckpointScan, IntegrityError> {
     let mut manifest_entry = None;
     let mut generation_entries = Vec::new();
@@ -1645,7 +1657,7 @@ fn scan_checkpoint_artifacts(
                 }),
             )
         } else {
-            match decode_generation_frame(&bytes, scene_budget) {
+            match decode_generation_frame(&bytes, scene_budget, physics_budget) {
                 Ok(frame) => (Some(frame), None),
                 Err(fallback) => (None, Some(GenerationFault::Bytes(fallback))),
             }
@@ -1730,12 +1742,20 @@ fn scan_journal_artifacts(
 fn decode_generation_frame(
     bytes: &[u8],
     scene_budget: SceneSegmentBudget,
+    physics_budget: PhysicsSegmentBudget,
 ) -> Result<Frame, CheckpointFallback> {
     if bytes.starts_with(&DELTA_MAGIC) {
         let (delta, consumed) =
             SnapshotDelta::decode_prefix(bytes).map_err(|_| CheckpointFallback::DeltaCorrupt)?;
-        if consumed < bytes.len() {
-            decode_scene_frame(&bytes[consumed..], scene_budget).map_err(scene_fallback)?;
+        let frames = split_tail_frames(&bytes[consumed..]).map_err(physics_fallback)?;
+        if let Some(frame) = frames.scene {
+            decode_scene_frame_versioned(frame, scene_budget).map_err(scene_fallback)?;
+        }
+        if let Some(frame) = frames.physics {
+            // The physics frame is validated like the loader validates it, so a
+            // generation that carries a body runtime is neither reported corrupt
+            // for being new nor accepted while its bodies are unbound.
+            decode_physics_frame_versioned(frame, physics_budget).map_err(physics_fallback)?;
         }
         return Ok(Frame::Delta {
             base_generation: delta.base_generation(),
@@ -1743,13 +1763,27 @@ fn decode_generation_frame(
             target_sequence: delta.target_sequence(),
         });
     }
-    let snapshot: Snapshot = decode_checkpoint_bundle(bytes, scene_budget)
-        .map_err(scene_fallback)?
+    let snapshot: Snapshot = decode_archive(bytes, scene_budget, physics_budget)
+        .map_err(physics_fallback)?
         .into_parts()
         .0;
     Ok(Frame::Snapshot {
         sequence: snapshot.sequence(),
     })
+}
+
+/// Maps a physics-segment decode failure onto the checkpoint fallback vocabulary.
+fn physics_fallback(error: PhysicsSegmentError) -> CheckpointFallback {
+    match error {
+        PhysicsSegmentError::UnsupportedVersion(unsupported) => {
+            let _ = unsupported;
+            CheckpointFallback::InvalidEncoding
+        }
+        PhysicsSegmentError::Codec(_) => CheckpointFallback::InvalidEncoding,
+        PhysicsSegmentError::Scene(error) => scene_fallback(error),
+        PhysicsSegmentError::SequenceMismatch { .. } => CheckpointFallback::PhysicsSequenceMismatch,
+        _ => CheckpointFallback::InvalidPhysicsSegment,
+    }
 }
 
 /// Maps a scene-segment decode failure onto the checkpoint fallback vocabulary.

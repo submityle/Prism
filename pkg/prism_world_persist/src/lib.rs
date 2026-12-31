@@ -15,6 +15,13 @@
 //! segment: the resident sectors and scene trees with their entity mappings
 //! and variant values. See [`SceneResidencySnapshot`] and
 //! [`CheckpointedWorld::restore_scene`].
+//!
+//! Both segments live in the same generation file as the snapshot frame. A
+//! third, optional *physics residency* segment carries the runtime state of
+//! every simulated rigid body — pose, linear and angular velocity, the sleep
+//! flag, and the accumulated quiet ticks — so a restarted process resumes the
+//! simulation instead of falling back to the authored initial pose. See
+//! [`PhysicsResidencySnapshot`] and [`CheckpointedWorld::restore_physics`].
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![warn(missing_docs)]
@@ -37,6 +44,8 @@ mod log;
 mod migration;
 #[cfg(feature = "std")]
 mod persistent;
+mod physics;
+mod physics_codec;
 #[cfg(feature = "std")]
 mod repair;
 mod scene;
@@ -92,6 +101,17 @@ pub use migration::{
 pub use persistent::{
     JournalLayout, PersistError, PersistentFault, PersistentReport, PersistentWorld,
 };
+pub use physics::{
+    BodyKey, BodyMotion, BodySleep, PhysicsBody, PhysicsBudgetKind, PhysicsResidencySnapshot,
+    PhysicsSegmentBudget, PhysicsSegmentError, RecoveryContinuity, RestoredPhysicsResidency,
+    VelocityKind, MAX_ANGULAR_SPEED_RAD_S, MAX_LINEAR_SPEED_M_S, MAX_PHYSICS_BODIES,
+    MAX_PHYSICS_CHECK_WORK, MAX_PHYSICS_SEGMENT_BYTES, PHYSICS_WORK_PER_BODY,
+    QUATERNION_NORM_SQUARED_TOLERANCE, SLEEP_ANGULAR_SPEED_RAD_S, SLEEP_LINEAR_SPEED_M_S,
+};
+pub use physics_codec::{
+    decode_archive, decode_physics_frame, decode_physics_frame_versioned, encode_physics_frame,
+    physics_frame_len, ArchiveBundle,
+};
 #[cfg(feature = "std")]
 pub use repair::{plan_repair, RepairAction, RepairError, RepairItem, RepairPlan, RepairReceipt};
 pub use scene::{
@@ -103,7 +123,7 @@ pub use scene::{
 };
 pub use scene_codec::{
     decode_checkpoint_bundle, decode_scene_frame, decode_scene_frame_versioned, encode_scene_frame,
-    CheckpointBundle,
+    scene_frame_len, CheckpointBundle,
 };
 pub use snapshot_delta::{
     state_hash, DeltaBudget, ObjectDelta, SnapshotDelta, SnapshotDeltaError, DELTA_MAGIC,
@@ -135,6 +155,10 @@ mod scene_tests;
 #[cfg(all(test, feature = "std"))]
 #[path = "../text/unit/snapshot_delta_tests.rs"]
 mod snapshot_delta_tests;
+
+#[cfg(all(test, feature = "std"))]
+#[path = "../text/unit/physics_tests.rs"]
+mod physics_tests;
 
 #[cfg(all(test, feature = "std"))]
 #[path = "../text/unit/archive_fixtures.rs"]

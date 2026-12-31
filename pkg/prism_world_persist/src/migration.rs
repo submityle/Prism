@@ -288,6 +288,10 @@ impl ArchiveVersions {
         match tag {
             FormatTag::Snapshot => Some(self.snapshot),
             FormatTag::Scene => self.scene,
+            // Physics is not part of the versioned archive pair: its `v1` is the
+            // first layout that has ever existed, so there is no version to
+            // report and no migration edge to plan.
+            FormatTag::Physics => None,
         }
     }
 
@@ -1077,6 +1081,8 @@ impl MigrationRegistry {
             current = match tag {
                 FormatTag::Snapshot => ArchiveVersions::new(target, current.scene()),
                 FormatTag::Scene => ArchiveVersions::new(current.snapshot(), Some(target)),
+                // Never planned: `plan_to` iterates the archive's own tags only.
+                FormatTag::Physics => current,
             };
         }
         budget.check(usage)?;
@@ -1125,6 +1131,8 @@ impl MigrationRegistry {
             versions = match tag {
                 FormatTag::Snapshot => ArchiveVersions::new(planned.to(), versions.scene()),
                 FormatTag::Scene => ArchiveVersions::new(versions.snapshot(), Some(planned.to())),
+                // Never executed: no physics step is registered.
+                FormatTag::Physics => versions,
             };
             self.validate(&archive, versions)?;
             usage = usage.plus_step(shape);

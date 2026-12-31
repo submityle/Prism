@@ -3,7 +3,7 @@
 //! Every persisted artifact family versions independently and states its
 //! version *inside its own frame*, so a reader never has to infer a layout
 //! from the file length, from a marker byte it happens to recognise, or from
-//! the absence of a field. Two families exist:
+//! the absence of a field. Three families exist:
 //!
 //! * [`FormatTag::Snapshot`] — the materialized snapshot frame at the front of
 //!   a checkpoint generation. Versions 1 and 2 share the `PWP1` frame marker
@@ -12,6 +12,10 @@
 //! * [`FormatTag::Scene`] — the optional scene segment appended to a snapshot
 //!   frame. Version 1 uses `PWS1 | version:u8`, version 2 uses
 //!   `PWS2 | version:u16`; both carry the same payload body.
+//! * [`FormatTag::Physics`] — the optional physics-runtime segment appended
+//!   after the snapshot and scene frames. Its first and current version is
+//!   `PWH1 | version:u16`, so `v1` is the only layout that has ever existed and
+//!   there is no older physics ABI to migrate from.
 //!
 //! Each family splits the version axis into three regions:
 //!
@@ -34,6 +38,23 @@ const FIRST_VERSION: u16 = 1;
 /// The format version this build writes for every artifact family.
 const CURRENT_VERSION: u16 = 2;
 
+/// The first physics-segment version that has ever been written.
+///
+/// The physics segment starts its own version axis at `v1`, exactly like the
+/// other families, but it is *newer* than them: no build ever wrote a physics
+/// segment with another layout. `v1` is therefore both the first and the
+/// current physics version, and `v0` does not exist.
+const PHYSICS_FIRST_VERSION: u16 = 1;
+
+/// The physics-segment version this build writes.
+///
+/// Kept equal to [`PHYSICS_FIRST_VERSION`] on purpose: raising it is what
+/// creates the first physics migration edge, and that edge must be authored
+/// together with a [`crate::migration::MigrationStep`] for
+/// [`FormatTag::Physics`]. Until then this build declares "no old physics ABI
+/// is preserved" instead of pretending to migrate a layout nobody wrote.
+const PHYSICS_VERSION: u16 = 1;
+
 /// One persisted artifact family that versions independently.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FormatTag {
@@ -41,17 +62,25 @@ pub enum FormatTag {
     Snapshot,
     /// The optional scene segment appended to a snapshot frame.
     Scene,
+    /// The optional physics-runtime segment appended after the scene segment.
+    Physics,
 }
 
 impl FormatTag {
     /// Returns the version this build writes for the artifact.
     pub const fn current(self) -> FormatVersion {
-        FormatVersion::new(CURRENT_VERSION)
+        match self {
+            Self::Physics => FormatVersion::new(PHYSICS_VERSION),
+            Self::Snapshot | Self::Scene => FormatVersion::new(CURRENT_VERSION),
+        }
     }
 
     /// Returns the oldest version this build still reads.
     pub const fn min_readable(self) -> FormatVersion {
-        FormatVersion::new(FIRST_VERSION)
+        match self {
+            Self::Physics => FormatVersion::new(PHYSICS_FIRST_VERSION),
+            Self::Snapshot | Self::Scene => FormatVersion::new(FIRST_VERSION),
+        }
     }
 
     /// Returns the read/write policy of the artifact.
@@ -64,6 +93,7 @@ impl FormatTag {
         match self {
             Self::Snapshot => "snapshot",
             Self::Scene => "scene segment",
+            Self::Physics => "physics segment",
         }
     }
 }

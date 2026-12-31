@@ -116,6 +116,20 @@ impl EntityBinding {
     pub const fn new(entity: u64, local: LocalInstanceId) -> Self {
         Self { entity, local }
     }
+
+    /// Returns the ECS entity id of the binding.
+    ///
+    /// The id is also the identity key the physics segment uses for its bodies,
+    /// which is what lets the two segments cross-check their entity sets
+    /// without relying on payload order.
+    pub const fn entity(&self) -> u64 {
+        self.entity
+    }
+
+    /// Returns the local instance id of the binding.
+    pub const fn local(&self) -> LocalInstanceId {
+        self.local
+    }
 }
 
 /// Persisted variant state of one scene tree.

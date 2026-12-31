@@ -39,13 +39,17 @@ use crate::migration::{
     ArchiveShape, ArchiveState, ArchiveVersions, CommittedArchive, MigrationBudget, MigrationError,
     MigrationLimit, MigrationOutcome, MigrationPlan, MigrationRegistry,
 };
+use crate::physics::{
+    PhysicsResidencySnapshot, PhysicsSegmentBudget, PhysicsSegmentError, RestoredPhysicsResidency,
+};
+use crate::physics_codec::{
+    decode_archive, decode_physics_frame_versioned, encode_physics_frame, split_tail_frames,
+};
 use crate::scene::{
     RestoredSceneResidency, SceneGenerationExpectation, SceneResidencySnapshot, SceneSegmentBudget,
     SceneSegmentError, SceneTemplatePresence,
 };
-use crate::scene_codec::{
-    decode_checkpoint_bundle, decode_scene_frame_versioned, encode_scene_frame,
-};
+use crate::scene_codec::{decode_scene_frame_versioned, encode_scene_frame};
 use crate::snapshot_delta::{SnapshotDelta, SnapshotDeltaError, DELTA_MAGIC};
 use crate::{
     encode_snapshot, CodecError, DeltaBudget, FileJournal, JournalError, JournalRecovery, Snapshot,
@@ -102,6 +106,11 @@ pub enum CheckpointFallback {
     SceneSequenceMismatch,
     /// A generation in the delta chain was damaged or inconsistent.
     DeltaCorrupt,
+    /// The physics segment after the snapshot and scene frames failed its own
+    /// validation, or was not bound to the scene's entity mapping.
+    InvalidPhysicsSegment,
+    /// The physics segment covered a sequence the snapshot frame did not claim.
+    PhysicsSequenceMismatch,
 }
 
 /// Details about a checkpoint generation that was skipped during recovery.
@@ -130,6 +139,8 @@ pub struct LoadedCheckpoint {
     snapshot_version: FormatVersion,
     scene: Option<SceneResidencySnapshot>,
     scene_version: Option<FormatVersion>,
+    physics: Option<PhysicsResidencySnapshot>,
+    physics_version: Option<FormatVersion>,
     generation: u64,
     rollback: Option<CheckpointRollback>,
 }
@@ -163,6 +174,20 @@ impl LoadedCheckpoint {
         self.scene_version
     }
 
+    /// Returns the physics segment stored beside the snapshot, when present.
+    ///
+    /// `None` means the generation predates physics segments or was committed
+    /// without one; it is a valid checkpoint whose bodies restart from their
+    /// authored pose, not a failure.
+    pub const fn physics(&self) -> Option<&PhysicsResidencySnapshot> {
+        self.physics.as_ref()
+    }
+
+    /// Returns the format version of the physics segment, when present.
+    pub const fn physics_version(&self) -> Option<FormatVersion> {
+        self.physics_version
+    }
+
     /// Returns the versions of both halves of this generation.
     pub const fn versions(&self) -> ArchiveVersions {
         ArchiveVersions::new(self.snapshot_version, self.scene_version)
@@ -181,6 +206,17 @@ impl LoadedCheckpoint {
     /// Consumes the checkpoint and returns the snapshot and its scene segment.
     pub fn into_parts(self) -> (Snapshot, Option<SceneResidencySnapshot>) {
         (self.snapshot, self.scene)
+    }
+
+    /// Consumes the checkpoint and returns all three parts.
+    pub fn into_all(
+        self,
+    ) -> (
+        Snapshot,
+        Option<SceneResidencySnapshot>,
+        Option<PhysicsResidencySnapshot>,
+    ) {
+        (self.snapshot, self.scene, self.physics)
     }
 }
 
@@ -222,6 +258,8 @@ pub enum CheckpointError {
     Replay(TimelineError),
     /// The scene segment could not be encoded, validated, or restored.
     Scene(SceneSegmentError),
+    /// The physics segment could not be encoded, validated, or bound to the scene.
+    Physics(PhysicsSegmentError),
     /// An incremental generation or its chain was rejected.
     Delta(SnapshotDeltaError),
     /// A generation file declares a format version this build cannot read.
@@ -258,6 +296,7 @@ impl fmt::Display for CheckpointError {
             ),
             Self::Replay(error) => write!(formatter, "checkpoint replay error: {error:?}"),
             Self::Scene(error) => write!(formatter, "checkpoint scene error: {error}"),
+            Self::Physics(error) => write!(formatter, "checkpoint physics error: {error}"),
             Self::Delta(error) => write!(formatter, "checkpoint delta error: {error}"),
             Self::Format(error) => write!(formatter, "checkpoint format error: {error}"),
             Self::Migration(error) => write!(formatter, "checkpoint migration error: {error}"),
@@ -270,6 +309,7 @@ impl std::error::Error for CheckpointError {
         match self {
             Self::Io(error) => Some(error),
             Self::Journal(error) => Some(error),
+            Self::Physics(error) => Some(error),
             _ => None,
         }
     }
@@ -302,6 +342,12 @@ impl From<TimelineError> for CheckpointError {
 impl From<SceneSegmentError> for CheckpointError {
     fn from(error: SceneSegmentError) -> Self {
         Self::Scene(error)
+    }
+}
+
+impl From<PhysicsSegmentError> for CheckpointError {
+    fn from(error: PhysicsSegmentError) -> Self {
+        Self::Physics(error)
     }
 }
 
@@ -358,6 +404,7 @@ pub struct CheckpointStore {
     base: PathBuf,
     max_bytes: u64,
     scene_budget: SceneSegmentBudget,
+    physics_budget: PhysicsSegmentBudget,
     delta_budget: DeltaBudget,
 }
 
@@ -368,6 +415,7 @@ impl CheckpointStore {
             base: base.into(),
             max_bytes: MAX_CHECKPOINT_BYTES,
             scene_budget: SceneSegmentBudget::DEFAULT,
+            physics_budget: PhysicsSegmentBudget::DEFAULT,
             delta_budget: DeltaBudget::default_limits(),
         }
     }
@@ -378,6 +426,7 @@ impl CheckpointStore {
             base: base.into(),
             max_bytes,
             scene_budget: SceneSegmentBudget::DEFAULT,
+            physics_budget: PhysicsSegmentBudget::DEFAULT,
             delta_budget: DeltaBudget::default_limits(),
         }
     }
@@ -403,6 +452,17 @@ impl CheckpointStore {
         self
     }
 
+    /// Returns the physics-segment budget applied to saves and loads.
+    pub const fn physics_budget(&self) -> PhysicsSegmentBudget {
+        self.physics_budget
+    }
+
+    /// Returns a store with a different physics-segment budget.
+    pub const fn with_physics_budget(mut self, budget: PhysicsSegmentBudget) -> Self {
+        self.physics_budget = budget;
+        self
+    }
+
     /// Returns the incremental-encoding budget applied to saves and loads.
     pub const fn delta_budget(&self) -> DeltaBudget {
         self.delta_budget
@@ -423,7 +483,7 @@ impl CheckpointStore {
     /// failure therefore rejects the save while the current checkpoint stays
     /// valid. Returns the committed generation number.
     pub fn save(&self, snapshot: &Snapshot) -> Result<u64, CheckpointError> {
-        self.commit(snapshot, None)
+        self.commit(snapshot, None, None)
     }
 
     /// Writes `snapshot` plus `scene` as one generation and commits it.
@@ -438,7 +498,25 @@ impl CheckpointStore {
         snapshot: &Snapshot,
         scene: &SceneResidencySnapshot,
     ) -> Result<u64, CheckpointError> {
-        self.commit(snapshot, Some(scene))
+        self.commit(snapshot, Some(scene), None)
+    }
+
+    /// Writes `snapshot` plus the residency segments it belongs to.
+    ///
+    /// Passing a physics segment requires a scene segment: a body's identity is
+    /// only provable against the scene's entity mapping, so a generation that
+    /// carries bodies without a mapping is refused before anything is written
+    /// with [`PhysicsSegmentError::SceneRequired`]. Every segment must share the
+    /// snapshot's sequence, and all three budgets plus the physics identity
+    /// cross-check run before the checkpoint directory is created, so a
+    /// rejected save performs no I/O at all.
+    pub fn save_complete(
+        &self,
+        snapshot: &Snapshot,
+        scene: Option<&SceneResidencySnapshot>,
+        physics: Option<&PhysicsResidencySnapshot>,
+    ) -> Result<u64, CheckpointError> {
+        self.commit(snapshot, scene, physics)
     }
 
     /// Encodes, validates, and commits one generation.
@@ -454,6 +532,7 @@ impl CheckpointStore {
         &self,
         snapshot: &Snapshot,
         scene: Option<&SceneResidencySnapshot>,
+        physics: Option<&PhysicsResidencySnapshot>,
     ) -> Result<u64, CheckpointError> {
         // The complete encoding is only built when this generation needs it: an
         // incremental generation never materializes the whole world, which is the
@@ -467,13 +546,14 @@ impl CheckpointStore {
         };
         let generation = self.next_generation()?;
         let previous = committed.map(|manifest| manifest.generation);
-        let (bytes, keep) = match self.incremental_plan(generation, committed, snapshot, scene)? {
-            Some(plan) => plan.into_parts(),
-            None => (
-                self.encode_generation(snapshot, scene)?,
-                self.full_keep(generation, previous),
-            ),
-        };
+        let (bytes, keep) =
+            match self.incremental_plan(generation, committed, snapshot, scene, physics)? {
+                Some(plan) => plan.into_parts(),
+                None => (
+                    self.encode_generation(snapshot, scene, physics)?,
+                    self.full_keep(generation, previous),
+                ),
+            };
         fs::create_dir_all(self.parent_directory())?;
         self.prune_keep(&keep)?;
         let manifest = CheckpointManifest {
@@ -489,13 +569,16 @@ impl CheckpointStore {
 
     /// Encodes one complete generation: the snapshot frame plus its scene part.
     ///
-    /// The scene must share the snapshot sequence and the whole file must fit
-    /// the generation byte budget, so an unacceptable generation is refused
-    /// before anything is written.
+    /// The frame order is snapshot, scene, physics. The scene and physics
+    /// segments must share the snapshot sequence, the physics bodies must be
+    /// bound by the scene's entity mapping, and the whole file must fit the
+    /// generation byte budget, so an unacceptable generation is refused before
+    /// anything is written.
     fn encode_generation(
         &self,
         snapshot: &Snapshot,
         scene: Option<&SceneResidencySnapshot>,
+        physics: Option<&PhysicsResidencySnapshot>,
     ) -> Result<Vec<u8>, CheckpointError> {
         let mut bytes = encode_snapshot(snapshot)?;
         if let Some(scene) = scene {
@@ -508,6 +591,23 @@ impl CheckpointStore {
                 ));
             }
             bytes.extend_from_slice(&encode_scene_frame(scene, self.scene_budget)?);
+        }
+        if let Some(physics) = physics {
+            // A physics segment is only meaningful next to the mapping that gives
+            // its body keys meaning, so the pair is required before a byte is built.
+            let Some(scene) = scene else {
+                return Err(CheckpointError::Physics(PhysicsSegmentError::SceneRequired));
+            };
+            if physics.sequence() != snapshot.sequence() {
+                return Err(CheckpointError::Physics(
+                    PhysicsSegmentError::SequenceMismatch {
+                        physics: physics.sequence(),
+                        checkpoint: snapshot.sequence(),
+                    },
+                ));
+            }
+            physics.validate_against_scene(scene)?;
+            bytes.extend_from_slice(&encode_physics_frame(physics, self.physics_budget)?);
         }
         let length = bytes.len() as u64;
         if length > self.max_bytes {
@@ -531,6 +631,7 @@ impl CheckpointStore {
         committed: Option<CheckpointManifest>,
         snapshot: &Snapshot,
         scene: Option<&SceneResidencySnapshot>,
+        physics: Option<&PhysicsResidencySnapshot>,
     ) -> Result<Option<IncrementalPlan>, CheckpointError> {
         let Some(committed) = committed else {
             return Ok(None);
@@ -570,6 +671,24 @@ impl CheckpointStore {
                 ));
             }
             bytes.extend_from_slice(&encode_scene_frame(scene, self.scene_budget)?);
+        }
+        if let Some(physics) = physics {
+            // The physics runtime is always stored as a complete frame, even
+            // inside an incremental generation: velocities and quiet ticks are
+            // not field-level state, so a delta cannot describe them.
+            let Some(scene) = scene else {
+                return Err(CheckpointError::Physics(PhysicsSegmentError::SceneRequired));
+            };
+            if physics.sequence() != delta.target_sequence() {
+                return Err(CheckpointError::Physics(
+                    PhysicsSegmentError::SequenceMismatch {
+                        physics: physics.sequence(),
+                        checkpoint: delta.target_sequence(),
+                    },
+                ));
+            }
+            physics.validate_against_scene(scene)?;
+            bytes.extend_from_slice(&encode_physics_frame(physics, self.physics_budget)?);
         }
         let length = bytes.len() as u64;
         if length > self.delta_budget.max_bytes() {
@@ -620,7 +739,8 @@ impl CheckpointStore {
         };
         let snapshot = loaded.snapshot().clone();
         let scene = loaded.scene().cloned();
-        let bytes = self.encode_generation(&snapshot, scene.as_ref())?;
+        let physics = loaded.physics().cloned();
+        let bytes = self.encode_generation(&snapshot, scene.as_ref(), physics.as_ref())?;
         let generation = self.next_generation()?;
         fs::create_dir_all(self.parent_directory())?;
         self.prune_keep(&[generation])?;
@@ -648,12 +768,15 @@ impl CheckpointStore {
         match self.reconstruct(generation, None, u64::MAX)? {
             Ok(reconstruction) => {
                 let versions = reconstruction.versions();
-                let (snapshot, scene) = reconstruction.into_parts();
+                let physics_version = reconstruction.physics_version();
+                let (snapshot, scene, physics) = reconstruction.into_all();
                 Ok(Some(LoadedCheckpoint {
                     snapshot,
                     snapshot_version: versions.snapshot(),
                     scene,
                     scene_version: versions.scene(),
+                    physics_version,
+                    physics,
                     generation,
                     rollback: None,
                 }))
@@ -728,12 +851,15 @@ impl CheckpointStore {
                         skipped_generations: skipped,
                     });
                     let versions = reconstruction.versions();
-                    let (snapshot, scene) = reconstruction.into_parts();
+                    let physics_version = reconstruction.physics_version();
+                    let (snapshot, scene, physics) = reconstruction.into_all();
                     return Ok(Some(LoadedCheckpoint {
                         snapshot,
                         snapshot_version: versions.snapshot(),
                         scene,
                         scene_version: versions.scene(),
+                        physics_version,
+                        physics,
                         generation,
                         rollback,
                     }));
@@ -818,7 +944,8 @@ impl CheckpointStore {
         let versions = staged.versions();
         let usage = staged.usage();
         let (snapshot, scene) = staged.into_archive().into_parts();
-        let bytes = self.encode_generation(&snapshot, scene.as_ref())?;
+        let physics = prepared.physics;
+        let bytes = self.encode_generation(&snapshot, scene.as_ref(), physics.as_ref())?;
         let length = bytes.len() as u64;
         if length > budget.max_bytes() {
             return Err(CheckpointError::Migration(MigrationError::BudgetExceeded {
@@ -866,6 +993,9 @@ impl CheckpointStore {
         };
         let source = ArchiveVersions::new(loaded.snapshot_version(), loaded.scene_version());
         let generation = loaded.generation();
+        // The physics segment is re-encoded as-is: it has no versioned migration
+        // edge, and dropping it would silently reset the simulation on upgrade.
+        let physics = loaded.physics().cloned();
         let state = ArchiveState::new(loaded.snapshot().clone(), loaded.scene().cloned());
         let chain = self.committed_chain(generation)?;
         let shape = ArchiveShape::of(&state);
@@ -879,6 +1009,7 @@ impl CheckpointStore {
             chain,
             shape,
             plan,
+            physics,
         })
     }
 
@@ -971,29 +1102,46 @@ impl CheckpointStore {
         if bytes.starts_with(&DELTA_MAGIC) {
             let (delta, consumed) = SnapshotDelta::decode_prefix(bytes)
                 .map_err(|_| CheckpointFallback::DeltaCorrupt)?;
-            let (scene, scene_version) = if consumed < bytes.len() {
-                match decode_scene_frame_versioned(&bytes[consumed..], self.scene_budget) {
+            let frames = split_tail_frames(&bytes[consumed..])?;
+            let (scene, scene_version) = match frames.scene {
+                Some(frame) => match decode_scene_frame_versioned(frame, self.scene_budget) {
                     Ok((scene, version)) => (Some(scene), Some(version)),
                     Err(error) => return Err(classify_scene_failure(error)),
-                }
-            } else {
-                (None, None)
+                },
+                None => (None, None),
             };
+            let (physics, physics_version) = match frames.physics {
+                Some(frame) => match decode_physics_frame_versioned(frame, self.physics_budget) {
+                    Ok((physics, version)) => (Some(physics), Some(version)),
+                    Err(error) => return Err(classify_physics_failure(error)),
+                },
+                None => (None, None),
+            };
+            if physics.is_some() && scene.is_none() {
+                return Err(GenerationParse::Fallback(
+                    CheckpointFallback::InvalidPhysicsSegment,
+                ));
+            }
             return Ok(GenerationFrame::Delta {
                 delta,
                 scene,
                 scene_version,
+                physics,
+                physics_version,
             });
         }
-        let bundle = match decode_checkpoint_bundle(bytes, self.scene_budget) {
+        let bundle = match decode_archive(bytes, self.scene_budget, self.physics_budget) {
             Ok(bundle) => bundle,
-            Err(error) => return Err(classify_scene_failure(error)),
+            Err(error) => return Err(classify_physics_failure(error)),
         };
         let versions = ArchiveVersions::new(bundle.snapshot_version(), bundle.scene_version());
-        let (snapshot, scene) = bundle.into_parts();
+        let physics_version = bundle.physics_version();
+        let (snapshot, scene, physics) = bundle.into_all();
         Ok(GenerationFrame::Full(LoadedGeneration {
             snapshot,
             scene,
+            physics,
+            physics_version,
             versions,
         }))
     }
@@ -1043,6 +1191,8 @@ impl CheckpointStore {
                 Ok(Ok(Reconstruction {
                     snapshot: loaded.snapshot,
                     scene: loaded.scene,
+                    physics: loaded.physics,
+                    physics_version: loaded.physics_version,
                     versions: loaded.versions,
                     chain: vec![generation],
                 }))
@@ -1051,14 +1201,23 @@ impl CheckpointStore {
                 delta,
                 scene,
                 scene_version,
-            } => Ok(self.reconstruct_delta(
-                generation,
-                bytes.len() as u64,
-                delta,
-                scene,
-                scene_version,
-                sequence_limit,
-            )?),
+                physics,
+                physics_version,
+            } => {
+                let tail = SegmentTail {
+                    scene,
+                    scene_version,
+                    physics,
+                    physics_version,
+                };
+                Ok(self.reconstruct_delta(
+                    generation,
+                    bytes.len() as u64,
+                    delta,
+                    tail,
+                    sequence_limit,
+                )?)
+            }
         }
     }
 
@@ -1073,10 +1232,15 @@ impl CheckpointStore {
         generation: u64,
         newest_len: u64,
         newest: SnapshotDelta,
-        scene: Option<SceneResidencySnapshot>,
-        scene_version: Option<FormatVersion>,
+        tail: SegmentTail,
         sequence_limit: u64,
     ) -> Result<Result<Reconstruction, CheckpointFallback>, CheckpointError> {
+        let SegmentTail {
+            scene,
+            scene_version,
+            physics,
+            physics_version,
+        } = tail;
         let budget = self.delta_budget;
         let mut stack: Vec<(u64, SnapshotDelta)> = vec![(generation, newest)];
         let mut bytes_read = newest_len;
@@ -1180,9 +1344,22 @@ impl CheckpointStore {
         {
             return Ok(Err(CheckpointFallback::SceneSequenceMismatch));
         }
+        if let Some(physics) = physics.as_ref() {
+            if physics.sequence() != snapshot.sequence() {
+                return Ok(Err(CheckpointFallback::PhysicsSequenceMismatch));
+            }
+            let Some(scene) = scene.as_ref() else {
+                return Ok(Err(CheckpointFallback::InvalidPhysicsSegment));
+            };
+            if physics.validate_against_scene(scene).is_err() {
+                return Ok(Err(CheckpointFallback::InvalidPhysicsSegment));
+            }
+        }
         Ok(Ok(Reconstruction {
             snapshot,
             scene,
+            physics,
+            physics_version,
             versions: ArchiveVersions::new(base_versions.snapshot(), scene_version),
             chain,
         }))
@@ -1284,6 +1461,7 @@ pub struct CheckpointedWorld {
     journal: FileJournal,
     state: WorldState,
     scene: Option<SceneResidencySnapshot>,
+    physics: Option<PhysicsResidencySnapshot>,
     report: CheckpointReport,
 }
 
@@ -1310,14 +1488,14 @@ impl CheckpointedWorld {
         let journal = FileJournal::open(journal_path)?;
         let journal_end = journal.cursor().next_sequence();
         let loaded = store.load_at_most(journal_end)?;
-        let (snapshot, scene, generation, rollback) = match loaded {
+        let (snapshot, scene, physics, generation, rollback) = match loaded {
             Some(loaded) => {
                 let generation = loaded.generation();
                 let rollback = loaded.rollback();
-                let (snapshot, scene) = loaded.into_parts();
-                (snapshot, scene, Some(generation), rollback)
+                let (snapshot, scene, physics) = loaded.into_all();
+                (snapshot, scene, physics, Some(generation), rollback)
             }
-            None => (Snapshot::new(0, WorldState::new()), None, None, None),
+            None => (Snapshot::new(0, WorldState::new()), None, None, None, None),
         };
         let base_sequence = snapshot.sequence();
         let tail = journal
@@ -1345,6 +1523,7 @@ impl CheckpointedWorld {
             journal,
             state,
             scene,
+            physics,
             report,
         })
     }
@@ -1386,9 +1565,30 @@ impl CheckpointedWorld {
         self.store.save_with_scene(&snapshot, scene)
     }
 
+    /// Commits the current state, `scene`, and the physics runtime as one
+    /// generation.
+    ///
+    /// `physics.sequence()` must equal the journal sequence the checkpoint
+    /// covers, and every body must be bound by `scene`'s entity mapping, so the
+    /// three frames can never be committed while disagreeing about identity.
+    pub fn checkpoint_complete(
+        &self,
+        scene: &SceneResidencySnapshot,
+        physics: &PhysicsResidencySnapshot,
+    ) -> Result<u64, CheckpointError> {
+        let snapshot = Snapshot::new(self.journal.cursor().next_sequence(), self.state.clone());
+        self.store
+            .save_complete(&snapshot, Some(scene), Some(physics))
+    }
+
     /// Returns the scene segment recovered with this world.
     pub const fn scene(&self) -> Option<&SceneResidencySnapshot> {
         self.scene.as_ref()
+    }
+
+    /// Returns the physics runtime recovered with this world.
+    pub const fn physics(&self) -> Option<&PhysicsResidencySnapshot> {
+        self.physics.as_ref()
     }
 
     /// Returns the restored scene structure, without needing a template provider.
@@ -1402,6 +1602,24 @@ impl CheckpointedWorld {
             return Ok(None);
         };
         scene.restore(self.report.base_sequence()).map(Some)
+    }
+
+    /// Returns the restored physics runtime, ready to resume the simulation.
+    ///
+    /// `Ok(None)` means the recovered generation has no physics segment, which
+    /// is a valid older checkpoint: bodies restart from their authored pose. An
+    /// inconsistent segment is an error, never a silently dropped runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhysicsSegmentError::StaleSequence`] when the segment is older
+    /// than the sequence this world replays from, and
+    /// [`PhysicsSegmentError::SequenceMismatch`] when it is newer.
+    pub fn restore_physics(&self) -> Result<Option<RestoredPhysicsResidency>, PhysicsSegmentError> {
+        let Some(physics) = self.physics.as_ref() else {
+            return Ok(None);
+        };
+        physics.restore(self.report.base_sequence()).map(Some)
     }
 
     /// Restores the scene structure and optionally requires templates and generations.
@@ -1537,11 +1755,27 @@ impl CheckpointManifest {
     }
 }
 
+/// The optional segments stored after a delta frame.
+///
+/// The pair travels together because neither has meaning alone: a physics
+/// segment without the scene mapping cannot prove which entity each body is.
+/// The versions are kept beside the payloads so recovery can reject a readable
+/// payload that came from a layout this build no longer runs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SegmentTail {
+    scene: Option<SceneResidencySnapshot>,
+    scene_version: Option<FormatVersion>,
+    physics: Option<PhysicsResidencySnapshot>,
+    physics_version: Option<FormatVersion>,
+}
+
 /// One decoded generation: the snapshot frame and its optional scene segment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LoadedGeneration {
     snapshot: Snapshot,
     scene: Option<SceneResidencySnapshot>,
+    physics: Option<PhysicsResidencySnapshot>,
+    physics_version: Option<FormatVersion>,
     versions: ArchiveVersions,
 }
 
@@ -1623,6 +1857,10 @@ enum GenerationFrame {
         scene: Option<SceneResidencySnapshot>,
         /// The format version of that scene segment, when present.
         scene_version: Option<FormatVersion>,
+        /// The physics segment stored after the scene segment, when present.
+        physics: Option<PhysicsResidencySnapshot>,
+        /// The format version of that physics segment, when present.
+        physics_version: Option<FormatVersion>,
     },
 }
 
@@ -1643,6 +1881,39 @@ enum GenerationParse {
 impl From<CheckpointFallback> for GenerationParse {
     fn from(fallback: CheckpointFallback) -> Self {
         Self::Fallback(fallback)
+    }
+}
+
+impl From<PhysicsSegmentError> for GenerationParse {
+    fn from(error: PhysicsSegmentError) -> Self {
+        classify_physics_failure(error)
+    }
+}
+
+/// Classifies a physics-segment decoding failure.
+///
+/// The rules are the scene rules plus the physics-specific fallbacks: a version
+/// this build cannot read is fatal because the archive is intact and merely
+/// newer, while a mis-sequenced or unbound segment is damage an older complete
+/// generation may repair.
+fn classify_physics_failure(error: PhysicsSegmentError) -> GenerationParse {
+    match error {
+        PhysicsSegmentError::UnsupportedVersion(unsupported) => GenerationParse::Fatal(
+            CheckpointError::Format(FormatError::Unsupported(unsupported)),
+        ),
+        PhysicsSegmentError::Codec(CodecError::UnsupportedVersion(unsupported)) => {
+            GenerationParse::Fatal(CheckpointError::Format(FormatError::Unsupported(
+                unsupported,
+            )))
+        }
+        PhysicsSegmentError::Codec(_) => {
+            GenerationParse::Fallback(CheckpointFallback::InvalidEncoding)
+        }
+        PhysicsSegmentError::Scene(error) => classify_scene_failure(error),
+        PhysicsSegmentError::SequenceMismatch { .. } => {
+            GenerationParse::Fallback(CheckpointFallback::PhysicsSequenceMismatch)
+        }
+        _ => GenerationParse::Fallback(CheckpointFallback::InvalidPhysicsSegment),
     }
 }
 
@@ -1680,6 +1951,8 @@ struct PreparedMigration {
     chain: Vec<u64>,
     shape: ArchiveShape,
     plan: MigrationPlan,
+    /// Physics segment carried forward unchanged by the migration.
+    physics: Option<PhysicsResidencySnapshot>,
 }
 
 /// A generation reconstructed from disk together with the chain it came from.
@@ -1687,6 +1960,8 @@ struct PreparedMigration {
 struct Reconstruction {
     snapshot: Snapshot,
     scene: Option<SceneResidencySnapshot>,
+    physics: Option<PhysicsResidencySnapshot>,
+    physics_version: Option<FormatVersion>,
     versions: ArchiveVersions,
     chain: Vec<u64>,
 }
@@ -1712,9 +1987,20 @@ impl Reconstruction {
         self.versions
     }
 
-    /// Splits the reconstruction into the snapshot and its scene segment.
-    fn into_parts(self) -> (Snapshot, Option<SceneResidencySnapshot>) {
-        (self.snapshot, self.scene)
+    /// Returns the physics segment version the reconstructed archive declared.
+    const fn physics_version(&self) -> Option<FormatVersion> {
+        self.physics_version
+    }
+
+    /// Splits the reconstruction into all three of its parts.
+    fn into_all(
+        self,
+    ) -> (
+        Snapshot,
+        Option<SceneResidencySnapshot>,
+        Option<PhysicsResidencySnapshot>,
+    ) {
+        (self.snapshot, self.scene, self.physics)
     }
 }
 

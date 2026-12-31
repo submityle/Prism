@@ -161,6 +161,45 @@ pub fn decode_scene_frame(
     decode_scene_frame_versioned(bytes, budget).map(|(scene, _version)| scene)
 }
 
+/// Returns the byte length of the scene frame at the front of `bytes`.
+///
+/// The length comes from the frame's own header, so a caller that appends
+/// another frame after a scene segment can find the boundary without decoding
+/// the payload first. Only the header is interpreted: the payload, its checksum,
+/// and its budget are still enforced by [`decode_scene_frame_versioned`], so a
+/// split frame is never trusted on the strength of this function alone.
+///
+/// # Errors
+///
+/// Returns [`SceneSegmentError::InvalidMagic`] when `bytes` does not start with
+/// a scene marker, [`SceneSegmentError::UnexpectedEof`] when the header or the
+/// declared frame is not fully present, and
+/// [`SceneSegmentError::LengthOverflow`] when the declared length cannot be
+/// addressed.
+pub fn scene_frame_len(bytes: &[u8]) -> Result<usize, SceneSegmentError> {
+    let mut reader = Reader::new(bytes);
+    let magic = reader.take(4)?;
+    let version_len = if magic == SCENE_MAGIC_V1 {
+        1
+    } else if magic == SCENE_MAGIC {
+        2
+    } else {
+        return Err(SceneSegmentError::InvalidMagic);
+    };
+    reader.take(version_len)?;
+    let declared = u64::from(reader.u32()?);
+    let length = usize::try_from(declared).map_err(|_| SceneSegmentError::LengthOverflow)?;
+    let total = reader
+        .position()
+        .checked_add(length)
+        .and_then(|partial| partial.checked_add(4))
+        .ok_or(SceneSegmentError::LengthOverflow)?;
+    if total > bytes.len() {
+        return Err(SceneSegmentError::UnexpectedEof);
+    }
+    Ok(total)
+}
+
 /// Decodes one complete scene segment frame and reports its format version.
 ///
 /// # Errors
