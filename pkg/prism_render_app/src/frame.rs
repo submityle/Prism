@@ -2260,6 +2260,98 @@ fn append_target_graph(
                 .iter()
                 .find_map(|(view, handle)| (*view == resources.vt_atlas_view).then_some(*handle))
         });
+    // Shadow casters, recorded before every consumer of the atlas: the GI
+    // passes read it for hit-point shadows and the composite reads it for
+    // primary shadows.
+    //
+    // Ordering reason: bind groups are opaque to the render graph, so it cannot
+    // see that those passes read these layers; the producer must be recorded
+    // before the consumer in graph order. They sit after the colour/GBuffer
+    // passes because a caster reads the CPU-side queue, never a rendered
+    // output: only the *map contents* have to precede the consumers.
+    //
+    // They used to sit immediately before the composite, which meant a GI trace
+    // in the same frame could only ever sample the previous frame's atlas (or,
+    // on the first frame, an empty one). Nothing between here and the composite
+    // reads the atlas, so moving the producer up costs nothing and makes
+    // same-frame sampling well defined.
+    if let (Some(shadow), Some(texture)) = (shadow, lighting.shadow_texture) {
+        let prepared = lighting.shadow_prepared();
+        let resolution = prepared.resolution;
+        for ordinal in 0..shadow_caster_passes {
+            // The plan publishes the layers it fitted, not a dense range: an
+            // area-only frame occupies the reserved area layers and nothing
+            // else, so the pass ordinal and the atlas layer are not the same
+            // number.
+            let Some(layer) = prepared.layer_of(ordinal) else {
+                debug_assert!(
+                    false,
+                    "a plan with {shadow_caster_passes} passes must publish every layer"
+                );
+                continue;
+            };
+            let Some(view) = prepared.layer_view(layer) else {
+                debug_assert!(false, "layer {layer} was published with no view");
+                continue;
+            };
+            let handle = match external_texture_handles.get(&view) {
+                Some(handle) => *handle,
+                None => {
+                    let handle = graph.import_texture(
+                        format!("prism-shadow-cascade-{layer}"),
+                        TextureDesc::depth(crate::shadow::caster::SHADOW_CASTER_DEPTH_FORMAT)
+                            .with_size(prism_render_graph::SizeClass::absolute_2d(
+                                resolution, resolution,
+                            ))
+                            .with_usage(
+                                TextureUsages::RENDER_ATTACHMENT
+                                    .union(TextureUsages::TEXTURE_BINDING),
+                            ),
+                        ImportedTexture {
+                            texture,
+                            default_view: view,
+                            entry_state: TextureState::initial(),
+                            exit_state: TextureState::depth_write(),
+                            mip_levels: 1,
+                            array_layers: 1,
+                        },
+                    );
+                    external_texture_handles.insert(view, handle);
+                    handle
+                }
+            };
+            // Selection and pipeline specialization happen here, while the
+            // device and the registry are still in hand: the graph demands a
+            // `'static` recorder closure, so the closure can only capture the
+            // owned batch, never a `&dyn RenderDevice` or a `&SceneRegistry`.
+            let batch = shadow.resources.batch_layer(
+                shadow.device,
+                queues,
+                RenderPhase::Opaque,
+                shadow.registry,
+                layer,
+            );
+            graph.add_raster_pass(
+                format!("prism-shadow-cascade-{layer}"),
+                PassFlags::SIDE_EFFECT,
+                |builder| {
+                    // The shadow path projects to a standard [0, 1] depth
+                    // (near = 0, far = 1), not the reversed-Z convention the
+                    // graph's implicit first-write clear uses. Clear the layer
+                    // to the far value so a cascade with no caster in it reads
+                    // as unoccluded instead of fully shadowed.
+                    let _depth = builder.depth_attachment_load(
+                        handle,
+                        prism_render_driver::DepthLoadOp::Clear(1.0),
+                    );
+                    move |ctx| {
+                        crate::shadow::record_shadow_caster_batch(ctx, &batch);
+                    }
+                },
+            );
+        }
+    }
+
     if let (Some(trace), Some(hits), Some((trace_triangles, trace_attributes, trace_rays)), true) =
         (trace.as_ref(), trace_hits, trace_inputs, lighting.run_gi)
         && let (Some(candidate_output), Some(candidate_surfaces), Some(candidate_params)) =
@@ -2424,91 +2516,6 @@ fn append_target_graph(
     }
 
     buffers.publish(lighting.gi_output, published);
-
-    // Shadow casters, recorded immediately before the composite that samples
-    // them.
-    //
-    // Ordering reason: bind groups are opaque to the render graph, so it cannot
-    // see that the composite reads these layers; the producer pass must be
-    // recorded before the consumer in graph order. They sit after the
-    // colour/GBuffer passes because a caster reads the CPU-side queue, never a
-    // rendered output: only the *map contents* have to precede the composite.
-    if let (Some(shadow), Some(texture)) = (shadow, lighting.shadow_texture) {
-        let prepared = lighting.shadow_prepared();
-        let resolution = prepared.resolution;
-        for ordinal in 0..shadow_caster_passes {
-            // The plan publishes the layers it fitted, not a dense range: an
-            // area-only frame occupies the reserved area layers and nothing
-            // else, so the pass ordinal and the atlas layer are not the same
-            // number.
-            let Some(layer) = prepared.layer_of(ordinal) else {
-                debug_assert!(
-                    false,
-                    "a plan with {shadow_caster_passes} passes must publish every layer"
-                );
-                continue;
-            };
-            let Some(view) = prepared.layer_view(layer) else {
-                debug_assert!(false, "layer {layer} was published with no view");
-                continue;
-            };
-            let handle = match external_texture_handles.get(&view) {
-                Some(handle) => *handle,
-                None => {
-                    let handle = graph.import_texture(
-                        format!("prism-shadow-cascade-{layer}"),
-                        TextureDesc::depth(crate::shadow::caster::SHADOW_CASTER_DEPTH_FORMAT)
-                            .with_size(prism_render_graph::SizeClass::absolute_2d(
-                                resolution, resolution,
-                            ))
-                            .with_usage(
-                                TextureUsages::RENDER_ATTACHMENT
-                                    .union(TextureUsages::TEXTURE_BINDING),
-                            ),
-                        ImportedTexture {
-                            texture,
-                            default_view: view,
-                            entry_state: TextureState::initial(),
-                            exit_state: TextureState::depth_write(),
-                            mip_levels: 1,
-                            array_layers: 1,
-                        },
-                    );
-                    external_texture_handles.insert(view, handle);
-                    handle
-                }
-            };
-            // Selection and pipeline specialization happen here, while the
-            // device and the registry are still in hand: the graph demands a
-            // `'static` recorder closure, so the closure can only capture the
-            // owned batch, never a `&dyn RenderDevice` or a `&SceneRegistry`.
-            let batch = shadow.resources.batch_layer(
-                shadow.device,
-                queues,
-                RenderPhase::Opaque,
-                shadow.registry,
-                layer,
-            );
-            graph.add_raster_pass(
-                format!("prism-shadow-cascade-{layer}"),
-                PassFlags::SIDE_EFFECT,
-                |builder| {
-                    // The shadow path projects to a standard [0, 1] depth
-                    // (near = 0, far = 1), not the reversed-Z convention the
-                    // graph's implicit first-write clear uses. Clear the layer
-                    // to the far value so a cascade with no caster in it reads
-                    // as unoccluded instead of fully shadowed.
-                    let _depth = builder.depth_attachment_load(
-                        handle,
-                        prism_render_driver::DepthLoadOp::Clear(1.0),
-                    );
-                    move |ctx| {
-                        crate::shadow::record_shadow_caster_batch(ctx, &batch);
-                    }
-                },
-            );
-        }
-    }
 
     // GI screen-cell build. Registered only on a frame that admitted cells, so
     // the graph of every other frame is byte-for-byte the graph it was before

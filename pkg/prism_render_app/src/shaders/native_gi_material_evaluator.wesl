@@ -687,12 +687,18 @@ fn native_incident_lighting_is_valid() -> bool {
     // names that same class, so a producer that publishes area rows behind a
     // class which cannot express them is malformed instead of degraded.
     let abi_mode=evaluator_config.lighting_mode;
+    // Word 5 is a flags word: bit 0 announces a self-describing shadow block
+    // after the area rows, every other bit is still reserved and must be zero.
+    // The block itself is skipped here; parsing it is the shadow sampler's job,
+    // so a publication that carries one is not rejected for having it.
+    let flags=execution_table[base+5u];
+    let block_words=select(0u,932u,(flags&1u)==1u);
     if execution_table[base]!=0x50474931u || dc>1024u || pc>1024u || ac>1024u
         || (mode!=1u && mode!=2u && mode!=3u) || ((mode==3u)!=(ac!=0u))
         || abi_mode!=mode
         || (mode==2u && (dc!=0u || pc!=0u || ac!=0u))
-        || execution_table[base+5u]!=0u || execution_table[base+6u]!=0u || execution_table[base+7u]!=0u
-        || words-base<24u+dc*8u+pc*20u+ac*28u {return false;}
+        || (flags&0xfffffffeu)!=0u || execution_table[base+6u]!=0u || execution_table[base+7u]!=0u
+        || words-base<24u+dc*8u+pc*20u+ac*28u+block_words {return false;}
     if execution_table[base+8u]==0u {return false;}
     for(var i=5u;i<24u+dc*8u+pc*20u+ac*28u;i++) {if !finite(native_incident_f32(base+i)) {return false;}}
     let style=native_incident_stylized();

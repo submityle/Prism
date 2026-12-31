@@ -755,9 +755,20 @@ pub(crate) fn execute_frame<I>(
     let lighting_plan_pass = lighting_gpu.pass(&plan.plan);
     let material_evaluator = material_evaluator.and_then(|evaluator| {
         lighting_plan_pass.filter(|pass| pass.run_gi).map(|pass| {
-            evaluator
+            let evaluator = evaluator
                 .with_scene_lighting(&inputs)
-                .with_lobe_sample_budget(pass.lobe_sample_budget)
+                .with_lobe_sample_budget(pass.lobe_sample_budget);
+            // The atlas is published in the same frame graph before the trace
+            // (see `frame.rs`), so a hit point can be tested against the map the
+            // composite is about to sample. A frame with no live map keeps the
+            // historical suffix: publishing an empty block would claim a shadow
+            // capability the frame does not have.
+            match pass.shadow_texture {
+                Some(_) if pass.shadow_plan.is_active() => {
+                    evaluator.with_frame_shadow(pass.shadow_plan)
+                }
+                _ => evaluator,
+            }
         })
     });
     // Resolve only after this frame's complete desired set was reconciled.

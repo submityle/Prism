@@ -479,6 +479,7 @@ fn incident_light_edits_reuse_the_prepared_execution_allocation_and_binding() {
                 id: buffer,
                 size_bytes: 32,
             }),
+        frame_shadow: None,
         };
         let _recorder = pass
             .prepare_graph_with_material_evaluator(

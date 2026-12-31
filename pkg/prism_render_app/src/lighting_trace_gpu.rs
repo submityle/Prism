@@ -985,6 +985,13 @@ pub struct NativeGiMaterialEvaluatorInput<'a> {
     /// Native shading-quality budget consumed by the linked BRDF evaluator.
     /// The evaluator uses the same uniform block as the composite pass.
     pub lobe_sample_budget: Option<TraceGraphBuffer>,
+    /// This frame's shadow tables, published in the execution suffix so a hit
+    /// point can be tested against the same atlas the composite samples.
+    ///
+    /// `None` keeps the historical suffix word for word; nothing reads the
+    /// block yet, so the flag it sets is an ABI promise rather than a shading
+    /// change.
+    pub frame_shadow: Option<crate::shadow::ShadowFramePlan>,
 }
 
 impl<'a> NativeGiMaterialEvaluatorInput<'a> {
@@ -1051,6 +1058,7 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
             vt,
             direct_textures: None,
             lobe_sample_budget: None,
+            frame_shadow: None,
         }
     }
 
@@ -1093,6 +1101,17 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
             id: buffer,
             size_bytes: 8 * core::mem::size_of::<u32>() as u64,
         });
+        self
+    }
+
+    /// Publishes this frame's shadow tables into the execution suffix.
+    ///
+    /// The plan is copied rather than borrowed: the suffix is packed when the
+    /// trace is prepared, which is after the lighting owner that built the plan
+    /// has been dropped from the borrow chain.
+    #[must_use]
+    pub fn with_frame_shadow(mut self, plan: crate::shadow::ShadowFramePlan) -> Self {
+        self.frame_shadow = Some(plan);
         self
     }
 
@@ -3418,9 +3437,18 @@ impl LightingTraceGpu {
                     &evaluator.execution_plan_rows,
                     &evaluator.execution_program_rows,
                 )?;
-                evaluator
-                    .incident_lighting
-                    .append(&mut self.packed_execution_table)?;
+                match evaluator.frame_shadow.as_ref() {
+                    Some(plan) => {
+                        let publication = shadow_publication(plan);
+                        evaluator.incident_lighting.append_with_shadow(
+                            &mut self.packed_execution_table,
+                            Some(&publication),
+                        )?;
+                    }
+                    None => evaluator
+                        .incident_lighting
+                        .append(&mut self.packed_execution_table)?,
+                }
                 let table_size = byte_size(self.packed_execution_table.len(), 4)?;
                 if table_size > limit {
                     return Err(TraceGpuError::StorageBindingLimit);
@@ -4423,6 +4451,36 @@ fn byte_size(count: usize, stride: usize) -> Result<u64, TraceGpuError> {
         .checked_mul(stride)
         .ok_or(TraceGpuError::BufferSizeOverflow)?;
     u64::try_from(bytes).map_err(|_| TraceGpuError::BufferSizeOverflow)
+}
+
+
+/// This frame's shadow tables, in the shape the execution suffix publishes.
+///
+/// The conversion lives here rather than in `incident_lighting` so the suffix
+/// module owns the byte layout while this module owns the plan's vocabulary.
+/// A slot counts as published only when `enabled` is non-zero, because a slot
+/// the fit refused still carries a layer number that nothing rendered into.
+fn shadow_publication(
+    plan: &crate::shadow::ShadowFramePlan,
+) -> incident_lighting::ShadowPublication<'_> {
+    let uniforms = &plan.uniforms;
+    let spot_count = u32::try_from(uniforms.spots.iter().filter(|s| s.enabled > 0.0).count())
+        .unwrap_or(u32::MAX);
+    let area_count = u32::try_from(uniforms.areas.iter().filter(|s| s.enabled > 0.0).count())
+        .unwrap_or(u32::MAX);
+    let point_cubes = u32::try_from(uniforms.points.iter().filter(|s| s.enabled > 0.0).count())
+        .unwrap_or(u32::MAX);
+    incident_lighting::ShadowPublication {
+        uniforms: plan.uniform_bytes(),
+        matrices: plan.matrix_bytes(),
+        layer_count: plan.layer_count,
+        spot_count,
+        spot_base_layer: crate::shadow::SHADOW_SPOT_LAYER_BASE,
+        area_count,
+        area_base_layer: crate::shadow::SHADOW_AREA_LAYER_BASE,
+        point_cubes,
+        point_base_layer: crate::shadow::SHADOW_POINT_LAYER_BASE,
+    }
 }
 
 fn pack_execution_table(
@@ -5559,6 +5617,7 @@ mod tests {
                 id: lobe_sample_budget,
                 size_bytes: 32,
             }),
+        frame_shadow: None,
         }
         .with_direct_textures(Some(owner));
         assert_eq!(evaluator.config.texture_slot_count, slot_count);
@@ -5680,6 +5739,7 @@ mod tests {
                 id: rhi::BufferId::from_parts(0, 0),
                 size_bytes: 32,
             }),
+        frame_shadow: None,
         };
 
         let mut too_short = evaluator();
@@ -6607,6 +6667,7 @@ mod tests {
             vt: Some(NativeGiMaterialEvaluatorVtInput::from_lease(&lease)),
             direct_textures: None,
             lobe_sample_budget: None,
+        frame_shadow: None,
         }
         .with_direct_textures(direct_texture_owner)
         .with_lobe_sample_budget(lobe_sample_budget);
@@ -7504,6 +7565,7 @@ mod tests {
                 id: lobe_sample_budget,
                 size_bytes: 32,
             }),
+        frame_shadow: None,
         }
         .with_direct_textures(direct_texture_owner);
         let evaluator = if let Some(probe) = scene_probe {
@@ -9207,4 +9269,88 @@ mod light_tree_gpu_parity {
     //! The light-tree candidate traversal on a physical GPU, held against the
     //! CPU mirror in `prism_render_architecture::lighting::light_tree_gpu`.
     include!("../text/unit/light_tree_gpu_parity.rs");
+}
+
+/// The execution suffix carries this frame's shadow tables, so the producer
+/// and the shader have to agree on the flag word and the block's size. These
+/// pin that agreement without a GPU: the shader still skips the block, so the
+/// only thing worth asserting today is that publishing one cannot be rejected.
+#[cfg(test)]
+mod shadow_suffix_tests {
+    use super::*;
+    use crate::lighting::ExtractedLightingInputs;
+    use crate::shadow::{
+        SHADOW_AREA_LAYER_BASE, SHADOW_POINT_LAYER_BASE, SHADOW_SPOT_LAYER_BASE,
+        SHADOW_UNIFORM_BYTES, ShadowDirectional, ShadowFramePolicy,
+    };
+
+    fn active_plan() -> crate::shadow::ShadowFramePlan {
+        ShadowFramePolicy::default().plan(
+            [0.0, 0.0, 0.0].into(),
+            &[ShadowDirectional {
+                direction_to_light: [0.0, 1.0, 0.0].into(),
+                cast_shadows: true,
+            }],
+        )
+    }
+
+    #[test]
+    fn an_active_plan_publishes_the_block_after_the_area_rows() {
+        let plan = active_plan();
+        assert!(plan.is_active(), "fixture must fit one shadowed directional");
+        let publication = shadow_publication(&plan);
+        assert_eq!(publication.uniforms.len(), SHADOW_UNIFORM_BYTES);
+        assert_eq!(publication.matrices.len(), super::incident_lighting::SHADOW_MATRIX_BYTES);
+        assert_eq!(publication.layer_count, plan.layer_count);
+        assert_eq!(publication.spot_base_layer, SHADOW_SPOT_LAYER_BASE);
+        assert_eq!(publication.area_base_layer, SHADOW_AREA_LAYER_BASE);
+        assert_eq!(publication.point_base_layer, SHADOW_POINT_LAYER_BASE);
+
+        let inputs = ExtractedLightingInputs::default();
+        let mut plain = Vec::new();
+        NativeGiIncidentLighting::Analytic(&inputs)
+            .append(&mut plain)
+            .expect("the empty analytic publication is valid");
+        let mut shadowed = Vec::new();
+        NativeGiIncidentLighting::Analytic(&inputs)
+            .append_with_shadow(&mut shadowed, Some(&publication))
+            .expect("an active plan publishes a valid block");
+
+        let rows = super::incident_lighting::suffix_words(0, 0, 0);
+        assert_eq!(plain.len(), rows);
+        assert_eq!(shadowed.len(), rows + super::incident_lighting::SHADOW_BLOCK_WORDS);
+        // Everything before the flag word is shared, the flag is the only word
+        // that differs, and the light rows are untouched.
+        assert!(plain[..5] == shadowed[..5]);
+        assert_eq!(plain[5], 0);
+        assert_eq!(shadowed[5], 1);
+        assert!(plain[6..] == shadowed[6..rows]);
+
+        let block = super::incident_lighting::read_shadow_block(&shadowed)
+            .expect("the published block reads back");
+        assert_eq!(block.layer_count, plan.layer_count);
+        assert_eq!(block.uniform_bytes(), publication.uniforms.to_vec());
+        assert_eq!(block.matrix_bytes(), publication.matrices.to_vec());
+    }
+
+    #[test]
+    fn the_evaluator_accepts_the_flag_and_sizes_the_block_like_the_host() {
+        let source = include_str!("shaders/native_gi_material_evaluator.wesl");
+        let sizing = format!(
+            "select(0u,{}u,(flags&1u)==1u)",
+            super::incident_lighting::SHADOW_BLOCK_WORDS
+        );
+        assert!(
+            source.contains(&sizing),
+            "the shader must size the shadow block with the host's own word count ({sizing})"
+        );
+        assert!(
+            source.contains("(flags&0xfffffffeu)!=0u"),
+            "every flag bit above bit 0 stays reserved and must be rejected"
+        );
+        assert!(
+            source.contains("words-base<24u+dc*8u+pc*20u+ac*28u+block_words"),
+            "a publication that claims a block must actually carry it"
+        );
+    }
 }
