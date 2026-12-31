@@ -230,6 +230,25 @@ fn retire_body(
         return true;
     };
     let handle = binding.handle;
+    if !detach_core_body(physics, handle) {
+        binding.active = false;
+        issue(diagnostics, Some(entity), PhysicsIssue::RemovalRefused);
+        return false;
+    }
+    bindings.bodies.remove(&entity);
+    let key = (handle.index(), handle.generation());
+    bindings.entities.remove(&key);
+    bindings.retired.insert(key, entity);
+    true
+}
+
+/// Removes one core body and every core graph edge that names it.
+///
+/// Returns `false` when the core refuses the removal (a body participating in a
+/// merged assembly proxy), leaving the world untouched so the caller can record
+/// a typed refusal. Shared with [`crate::destruction`], which removes the
+/// original body only after a fracture has been fully validated.
+pub(crate) fn detach_core_body(physics: &mut PhysicsWorld, handle: BodyHandle) -> bool {
     // Capture graph edges before core removal erases them. These include
     // disabled joints created through PhysicsWorld::spawn_joint.
     let mut joints: Vec<_> = physics
@@ -239,8 +258,6 @@ fn retire_body(
         .filter_map(|c| c.joint)
         .collect();
     if physics.bodies.contains(handle) && !physics.remove_body(handle) {
-        binding.active = false;
-        issue(diagnostics, Some(entity), PhysicsIssue::RemovalRefused);
         return false;
     }
     // Also cover enabled joints inserted directly into joint storage. Disabled
@@ -258,10 +275,6 @@ fn retire_body(
         physics.breakable_joints.unregister(joint);
         physics.joints.remove(joint);
     }
-    bindings.bodies.remove(&entity);
-    let key = (handle.index(), handle.generation());
-    bindings.entities.remove(&key);
-    bindings.retired.insert(key, entity);
     true
 }
 
