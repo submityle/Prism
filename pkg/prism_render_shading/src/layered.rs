@@ -2100,6 +2100,18 @@ fn rough_internal_reflectance(
 /// exterior hemisphere reflectance (`R_hem = 1 - eta^2 (1 - E0)`). Both feed
 /// the hemisphere flux-balance albedo proxy, which is exact for a Lambertian
 /// substrate and stays bounded for every roughness, absorption and eta.
+/// Denominator of the interface/slab reflection series `1 - R * reflection`.
+///
+/// A scattering slab that answers backwards by `back` feeds the interface
+/// again, so the flux that keeps travelling towards the same outlet is
+/// `1 / (1 - back * reflection)`: a geometric series in "slab back-scatter times
+/// interface reflectance". `back == 0` yields exactly `1.0`, so an
+/// absorption-only layer keeps the historic bits. The floor keeps a grazing
+/// cell (both factors near one) from exploding.
+fn medium_series(back: f32, reflection: f32) -> f32 {
+    (1.0 - (back * reflection).clamp(0.0, 0.999)).max(1.0e-3)
+}
+
 fn layer_optics(
     macro_normal: [f32; 3],
     eta: f32,
@@ -2171,9 +2183,25 @@ fn layer_optics(
         *e0 += weight * reflection;
         let transmission = 1.0 - reflection;
         for channel in 0..3 {
+            // A slab that scatters also answers backwards, so the flux this
+            // cell carries towards the interface is not simply `T` times the
+            // interface transmission: the back-scattered share `R` folds the
+            // beam into the interface again and returns, which is a geometric
+            // series in `R * reflection`. Without the series the internal
+            // multiple reflection is dropped and a high-albedo slab
+            // under-escapes; with it the two outlets stay a partition of the
+            // same flux. `R == 0` divides by exactly `1.0`, so an
+            // absorption-only layer keeps its historic bits.
+            let back = if scattering > 0.0 {
+                medium_two_flux(absorption, scattering, thickness, cosine, false).1[channel]
+            } else {
+                0.0
+            };
+            let series = medium_series(back, reflection);
             optics.return_factor[channel] +=
-                weight * reflection * attenuation(channel, cosine, true);
-            optics.escape[channel] += weight * transmission * attenuation(channel, cosine, false);
+                weight * reflection * attenuation(channel, cosine, true) / series;
+            optics.escape[channel] +=
+                weight * transmission * attenuation(channel, cosine, false) / series;
         }
         reflection
     };
@@ -2204,7 +2232,13 @@ fn layer_optics(
         let cosine = (index as f32 + 0.5) / PROFILE_NODES as f32;
         let reflection = reflectance(cosine);
         for channel in 0..3 {
-            node[channel] = reflection * attenuation(channel, cosine, true);
+            let back = if scattering > 0.0 {
+                medium_two_flux(absorption, scattering, thickness, cosine, false).1[channel]
+            } else {
+                0.0
+            };
+            let series = medium_series(back, reflection);
+            node[channel] = reflection * attenuation(channel, cosine, true) / series;
         }
     }
     optics

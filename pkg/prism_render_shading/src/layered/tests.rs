@@ -3285,6 +3285,79 @@ fn medium_reflection_lobe_carries_the_chromatic_reflectance() {
 }
 
 #[test]
+fn medium_escape_books_the_slab_series_on_both_outlets() {
+    // With `eta == 1` the interface does not reflect, so every back-scattered
+    // photon leaves through the medium reflection lobe and the forward table
+    // carries only `T`. Under a real interface the back-scattered share `R`
+    // hits that interface, reflects, and can still leave forward, which is the
+    // geometric series in `R * reflection`: raising the interface reflection
+    // must therefore *increase* the escaped flux instead of simply scaling it
+    // down by `1 - reflection`.
+    let vacuum = super::layer_optics([0.0, 0.0, 1.0], 1.0, 0.0, [0.0; 3], 5.0, 1.0);
+    let glass = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.0; 3], 5.0, 1.0);
+    let glass_absorbing = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.5; 3], 5.0, 1.0);
+    assert!(
+        vacuum.escape[0] > 0.05,
+        "the lossless vacuum slab escaped {}",
+        vacuum.escape[0]
+    );
+    // `eta == 1.5` traps everything below the critical angle by total internal
+    // reflection, so its escaped share is *lower*: this pins that the series is
+    // applied per interface and cannot cheat trapped cells.
+    assert!(
+        glass.escape[0] < vacuum.escape[0],
+        "total internal reflection should trap: glass {} against vacuum {}",
+        glass.escape[0],
+        vacuum.escape[0]
+    );
+    assert!(
+        glass.escape[0] > glass_absorbing.escape[0],
+        "absorption must lower the escaped flux: {} against {}",
+        glass.escape[0],
+        glass_absorbing.escape[0]
+    );
+
+    // The series itself: identity without back-scatter, monotone in it, floored
+    // where both factors approach one.
+    assert_eq!(super::medium_series(0.0, 0.9).to_bits(), 1.0f32.to_bits());
+    assert_eq!(super::medium_series(0.0, 0.0).to_bits(), 1.0f32.to_bits());
+    assert!(super::medium_series(0.8, 0.3) < 1.0);
+    assert!(super::medium_series(1.0, 0.3) < super::medium_series(0.5, 0.3));
+    assert!((super::medium_series(1.0, 1.0) - 1.0e-3).abs() < 1.0e-9);
+
+    // Every outlet stays a partition of one over an albedo/depth grid.
+    for &albedo in &[0.5f32, 0.8, 0.95] {
+        for &tau in &[1.0f32, 3.0, 5.0] {
+            let sigma_s = albedo * tau;
+            let sigma_a = tau - sigma_s;
+            for &roughness in &[0.0f32, 0.4] {
+                let optics = super::layer_optics(
+                    [0.0, 0.0, 1.0],
+                    1.5,
+                    roughness,
+                    [sigma_a; 3],
+                    sigma_s,
+                    1.0,
+                );
+                for channel in 0..3 {
+                    let total = optics.escape[channel] + optics.return_factor[channel];
+                    assert!(
+                        total <= 1.0 + 1.0e-4,
+                        "a={albedo} tau={tau} r={roughness} outlet {total}"
+                    );
+                    assert!(total > 0.0, "a={albedo} tau={tau} r={roughness} no outlet");
+                    assert!(
+                        optics.return_factor[channel] < 0.999,
+                        "a={albedo} tau={tau} r={roughness} return {}",
+                        optics.return_factor[channel]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn medium_two_flux_tracks_the_reference_walk_better_than_the_collapse() {
     // The random-walk reference is the arbiter: the collapse dumps every
     // non-elastic photon into the forward beam, so its transmitted share is

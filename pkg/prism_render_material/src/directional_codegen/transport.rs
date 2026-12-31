@@ -212,15 +212,22 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
     }
     out.push_str("var layer_ol_e0=0.0; var layer_ol_rfv=vec3<f32>(0.0); var layer_ol_escv=vec3<f32>(0.0);\nfor(var layer_qi=0u; layer_qi<32u; layer_qi+=1u) {\nlet layer_q2=layer_qi & 15u; let layer_qfirst=layer_q2<8u; let layer_qprof=layer_qi>=16u; let layer_qf=(f32(layer_q2 & 7u)+0.5)*0.125;\nlet layer_qcrit=sqrt(max(0.0,1.0-1.0/(layer_oe*layer_oe))); let layer_qlow=max(0.0,1.0-layer_oe*layer_oe);\nlet layer_qcq=select(sqrt(max(0.0,1.0-(1.0-(layer_qlow+(1.0-layer_qlow)*layer_qf))/(layer_oe*layer_oe))),layer_qcrit*sqrt(layer_qf),layer_qfirst && !layer_qprof);\nlet layer_qc=select(layer_qcq,(f32(layer_q2)+0.5)*0.0625,layer_qprof);\nlet layer_qw=select(select((1.0-layer_qlow)/(8.0*layer_oe*layer_oe),select(0.0,layer_qcrit*layer_qcrit*0.125,layer_oe>1.0),layer_qfirst),0.0,layer_qprof);\n");
     if any_scatter {
-        // Collapsed single scatter: the transmitted share decays with the total
-        // extinction while the scattered share is folded back into the
-        // straight-through lobe by its isotropic (Lambertian) equivalent.
-        out.push_str("let layer_qd=(layer_oa+vec3<f32>(layer_os))*layer_ot;\nlet layer_qat1=prism_layer_medium_beam(layer_oa,layer_os,layer_ot,layer_qc);\nlet layer_qat2=prism_layer_medium_beam_twice(layer_oa,layer_os,layer_ot,layer_qc);\n");
+        // Two-flux slab: `qat1`/`qat2` are the transmitted share over one and
+        // two passes and `qar` is the slab reflectance that folds the beam back
+        // into the interface, so the two outlets below are divided by
+        // `1 - qar * refq` (a geometric series in "slab back-scatter times
+        // interface reflectance"). Skipping that series drops the internal
+        // multiple reflection and makes a high-albedo slab under-escape.
+        out.push_str("let layer_qd=(layer_oa+vec3<f32>(layer_os))*layer_ot;\nlet layer_qat1=prism_layer_medium_beam(layer_oa,layer_os,layer_ot,layer_qc);\nlet layer_qat2=prism_layer_medium_beam_twice(layer_oa,layer_os,layer_ot,layer_qc);\nlet layer_qar=prism_layer_medium_two_flux(layer_oa,layer_os,layer_ot,layer_qc,false).y;\n");
     } else {
         out.push_str("let layer_qd=layer_oa*layer_ot;\nlet layer_qat1=select(vec3<f32>(1.0),exp(-layer_qd/max(layer_qc,1.0e-6)),layer_qd>vec3<f32>(0.0));\nlet layer_qat2=select(vec3<f32>(1.0),exp(-2.0*layer_qd/max(layer_qc,1.0e-6)),layer_qd>vec3<f32>(0.0));\n");
     }
     out.push_str(&reflectance_wgsl("layer_qc", "q", any_rough));
-    out.push_str("if(layer_qprof) { layer_ol_p[layer_oi*16u+layer_q2]=vec3<f32>(layer_refq)*layer_qat2; } else { layer_ol_e0=layer_ol_e0+layer_qw*layer_refq; layer_ol_rfv=layer_ol_rfv+vec3<f32>(layer_qw*layer_refq)*layer_qat2; layer_ol_escv=layer_ol_escv+vec3<f32>(layer_qw*(1.0-layer_refq))*layer_qat1; }\n}\n");
+    if any_scatter {
+        out.push_str("let layer_qser=max(1.0-min(layer_qar*layer_refq,0.999),1.0e-3);\n");
+    }
+    let series = if any_scatter { "/layer_qser" } else { "" };
+    out.push_str(&format!("if(layer_qprof) {{ layer_ol_p[layer_oi*16u+layer_q2]=vec3<f32>(layer_refq)*layer_qat2{series}; }} else {{ layer_ol_e0=layer_ol_e0+layer_qw*layer_refq; layer_ol_rfv=layer_ol_rfv+vec3<f32>(layer_qw*layer_refq)*layer_qat2{series}; layer_ol_escv=layer_ol_escv+vec3<f32>(layer_qw*(1.0-layer_refq))*layer_qat1{series}; }}\n}}\n"));
     out.push_str("layer_ol_rf[layer_oi]=clamp(layer_ol_rfv,vec3<f32>(0.0),vec3<f32>(0.999));\nlayer_ol_esc[layer_oi]=clamp(layer_ol_escv,vec3<f32>(0.0),vec3<f32>(1.0));\nlayer_ol_df[layer_oi]=clamp(1.0-layer_oe*layer_oe*(1.0-layer_ol_e0),0.0,1.0);\n}\n");
 }
 
