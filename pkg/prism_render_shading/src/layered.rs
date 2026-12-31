@@ -78,8 +78,12 @@ use prism_render_material::{
     exterior_facing_interfaces, ClosureSchemaId, FilmSpectrum, InterfaceAnisotropy, OpticalNodeId,
     InterfaceGlint, OpticalOp, OpticalProgram, ThinFilm, EXTERIOR_IOR_TOLERANCE,
 };
+// `InterfaceSheen` is newer than the crate-root re-export list, which this
+// change does not own; the module path keeps the dependency explicit.
+use prism_render_material::optical::InterfaceSheen;
 
 use crate::{
+    gi::env_brdf::sheen_clearcoat::{charlie_ndf, charlie_visibility},
     lighting::evaluate_principled_direct_channels_with_budget,
     principled_pre,
     response_output::ResponseOutput,
@@ -259,6 +263,13 @@ enum Op {
         /// `scale` and the continuous reflection lobe evaluates the mixture at
         /// the sampled half vector.
         glint: Option<InterfaceGlint>,
+        /// Compile-time fibre ("cloth sheen") lobe of this interface, if any.
+        /// `None` is the sheen-free interface and keeps every response
+        /// bit-identical to the pre-sheen evaluator; otherwise the interface
+        /// adds `weight` times the Charlie fibre lobe on top of its GGX lobe,
+        /// which is what makes velvet/suede/felt read as cloth instead of as a
+        /// rough dielectric mirror.
+        sheen: Option<InterfaceSheen>,
         absorption: [f32; 3],
         thickness: f32,
         /// Scalar single-scattering coefficient of this layer's medium. Zero is
@@ -587,6 +598,7 @@ impl CompiledLayeredResponse {
                         normal_variance: program.interface_normal_variance(interface),
                         anisotropy: program.interface_anisotropy_or_isotropic(interface),
                         glint: program.interface_glint(interface),
+                        sheen: program.interface_sheen(interface),
                         absorption: *absorption,
                         thickness: *thickness,
                         scattering: program
@@ -1352,6 +1364,7 @@ impl CompiledLayeredResponse {
                         roughness,
                         anisotropy,
                         glint,
+                        sheen,
                         film,
                         incident_ior,
                         ..
@@ -1445,6 +1458,32 @@ impl CompiledLayeredResponse {
                                             * scale
                                     });
                                     direct = add(direct, reflected);
+                                }
+                            }
+                            // Fibre ("cloth sheen") lobe: a second scatterer on
+                            // the *same* interface, so it is added whether or
+                            // not the GGX lobe is active (a cloth interface may
+                            // well be authored at roughness zero and rely on
+                            // the fibre lobe alone). Both lobes are scaled by
+                            // their own authored strength (`Fresnel` vs
+                            // `sheen.weight`), which is the additive
+                            // combination a stack with glint *and* sheen needs.
+                            if let Some(sheen) = sheen {
+                                if dot(scope.light, workspace.geometry_normal) > 0.0
+                                    && dot(scope.view, workspace.geometry_normal) > 0.0
+                                {
+                                    let response =
+                                        interface_sheen_beam(normal, scope.view, scope.light, sheen);
+                                    if response > 0.0 {
+                                        let beam = mul(top.beam_in, top.beam_out);
+                                        let scale = response * light_sample.visibility;
+                                        let reflected = core::array::from_fn(|channel: usize| {
+                                            beam[channel]
+                                                * light_sample.illuminance[channel]
+                                                * scale
+                                        });
+                                        direct = add(direct, reflected);
+                                    }
                                 }
                             }
                         }
@@ -2544,6 +2583,63 @@ impl InterfaceGlintGgx {
     /// Tangent-space lobe normal of sub-lobe choice `index` of `count`.
     pub fn lobe_normal(self, index: usize, count: usize) -> [f32; 3] {
         ggx_lobe_normal(self.sampled_roughness(index, count), index, count)
+    }
+}
+
+/// Interface-level fibre ("cloth sheen") lobe return, in the same
+/// `BRDF * cos(light, n)` convention as [`interface_reflection_beam`], so a
+/// caller adds it straight onto the mirror response.
+///
+/// The fibre model is the engine's existing cloth sheen, not a second
+/// approximation of one: the Charlie NDF ([`charlie_ndf`]) is the fibre
+/// normal distribution, [`charlie_visibility`] is the Estevez-Kulla Charlie
+/// Smith term (it already carries the `1 / (4 n.v n.l)` geometry factor), and
+/// the fibre weight is the Schlick rim `(1 - n.v)^5` with `F0 = 0` scaled by
+/// the authored `weight`. That is exactly the `D * V * F * cos_l` product of
+/// [`crate::gi::env_brdf::sheen_clearcoat::sheen_brdf`]; the only difference is
+/// that the sheen sits on a layered interface here, so it takes the interface
+/// normal and returns the `cos_l`-weighted response the transport accumulates.
+///
+/// The return is finite and non-negative for every input: a non-positive
+/// cosine or `weight` returns zero, the Smith denominator is guarded like the
+/// emitted WGSL, and the final value falls back to zero when the product
+/// overflows. This is the CPU mirror of `prism_layer_sheen_lobe`.
+fn interface_sheen_beam(
+    normal: [f32; 3],
+    view: [f32; 3],
+    light: [f32; 3],
+    sheen: InterfaceSheen,
+) -> f32 {
+    let cos_v = dot(view, normal);
+    let cos_l = dot(light, normal);
+    if !(cos_v > 0.0) || !(cos_l > 0.0) || !(sheen.weight > 0.0) {
+        return 0.0;
+    }
+    let roughness = sheen.roughness;
+    let weight = sheen.weight;
+    if !roughness.is_finite() || !weight.is_finite() {
+        return 0.0;
+    }
+    // `charlie_visibility` is the engine's existing Estevez-Kulla term: it
+    // clamps both cosines to `[1e-4, 1]`, floors the roughness at
+    // `MIN_SHEEN_ROUGHNESS` and guards the denominator, so grazing
+    // configurations stay finite.
+    let visibility = charlie_visibility(cos_v, cos_l, roughness);
+    let half = normalize_or(add(view, light), normal);
+    let cos_h = dot(half, normal);
+    let ndf = charlie_ndf(cos_h, roughness);
+    // Schlick Fresnel with `F0 = 0` evaluated at the *fibre half vector*: the
+    // fibre term of a cloth sheen. Being a function of the half vector only, it
+    // is symmetric in (view, light) — so the lobe stays reciprocal, unlike a
+    // rim keyed on the view cosine — and it is pointwise `<= 1`, which is what
+    // keeps the hemisphere integral below `weight * E_sheen`.
+    let rim = 1.0 - cos_h.clamp(0.0, 1.0);
+    let fibre = rim * rim * rim * rim * rim;
+    let lobe = weight * fibre * ndf * visibility * cos_l;
+    if lobe.is_finite() {
+        lobe.max(0.0)
+    } else {
+        0.0
     }
 }
 

@@ -270,11 +270,19 @@ pub enum LayerParameter {
     /// glitter facets use `alpha * scale`. `1` is the identity and likewise
     /// keeps the interface glint-free.
     GlintScale,
+    /// Static strength of the interface fibre ("cloth sheen") lobe in `[0, 1]`.
+    /// `0` removes the lobe entirely, so the interface keeps the exact
+    /// sheen-free program hash and generated WGSL; this is the default.
+    SheenWeight,
+    /// Static Charlie roughness of the interface fibre lobe in `(0, 1]`; the
+    /// lobe is only emitted when the weight is non-zero, so this value is
+    /// inert on a sheen-free interface.
+    SheenRoughness,
 }
 
 impl LayerParameter {
     /// All parameters, in declaration order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::SurfaceSchema,
         Self::SurfaceContentHash,
         Self::InterfaceEtaA,
@@ -289,6 +297,8 @@ impl LayerParameter {
         Self::FilmThickness,
         Self::GlintDensity,
         Self::GlintScale,
+        Self::SheenWeight,
+        Self::SheenRoughness,
     ];
 
     /// Stable parameter name matching the MaterialX extension input name.
@@ -309,6 +319,8 @@ impl LayerParameter {
             Self::FilmThickness => "film_thickness",
             Self::GlintDensity => "glint_density",
             Self::GlintScale => "glint_scale",
+            Self::SheenWeight => "sheen_weight",
+            Self::SheenRoughness => "sheen_roughness",
         }
     }
 
@@ -483,6 +495,34 @@ impl LayerParameter {
                 affects_permutation: true,
                 invalidation: STATIC_INVALIDATION,
             },
+            // The fibre lobe is baked into the emitted reflection response, so
+            // both of its parameters are static metadata like the glint pair.
+            Self::SheenWeight => LayerParameterDescriptor {
+                parameter: self,
+                materialx_type: "float",
+                unit: InstanceUnit::Unitless,
+                color_space: InstanceColorSpace::NonColor,
+                range: Some(InstanceValueRange { min: 0.0, max: 1.0 }),
+                dynamic: false,
+                affects_permutation: true,
+                invalidation: STATIC_INVALIDATION,
+            },
+            // `(0, 1]`, matching `InterfaceSheen`: a zero Charlie width has no
+            // finite `1 / alpha` exponent, so it is rejected here instead of
+            // being silently dropped when the lobe is reconstructed.
+            Self::SheenRoughness => LayerParameterDescriptor {
+                parameter: self,
+                materialx_type: "float",
+                unit: InstanceUnit::Unitless,
+                color_space: InstanceColorSpace::NonColor,
+                range: Some(InstanceValueRange {
+                    min: f32::MIN_POSITIVE,
+                    max: 1.0,
+                }),
+                dynamic: false,
+                affects_permutation: true,
+                invalidation: STATIC_INVALIDATION,
+            },
         }
     }
 
@@ -500,7 +540,9 @@ impl LayerParameter {
             | Self::FilmIor
             | Self::FilmThickness
             | Self::GlintDensity
-            | Self::GlintScale => "scalar",
+            | Self::GlintScale
+            | Self::SheenWeight
+            | Self::SheenRoughness => "scalar",
             Self::MediumAbsorption => "color",
         }
     }
@@ -682,6 +724,8 @@ pub struct LayerSpec {
     film_thickness_nm: f32,
     glint_density: f32,
     glint_scale: f32,
+    sheen_weight: f32,
+    sheen_roughness: f32,
     medium_absorption: [f32; 3],
     medium_thickness: f32,
     medium_scattering: Option<MediumScattering>,
@@ -717,6 +761,8 @@ impl LayerSpec {
             film_thickness_nm: 0.0,
             glint_density: 0.0,
             glint_scale: 1.0,
+            sheen_weight: 0.0,
+            sheen_roughness: 0.5,
             medium_absorption,
             medium_thickness,
             medium_scattering: None,
@@ -830,6 +876,39 @@ impl LayerSpec {
             .filter(|glint| !glint.is_identity())
     }
 
+    /// Fibre ("cloth sheen") lobe strength in `[0, 1]`; `0` keeps the
+    /// interface sheen-free.
+    #[must_use]
+    pub const fn sheen_weight(&self) -> f32 {
+        self.sheen_weight
+    }
+
+    /// Charlie roughness of the fibre lobe in `(0, 1]`.
+    #[must_use]
+    pub const fn sheen_roughness(&self) -> f32 {
+        self.sheen_roughness
+    }
+
+    /// Returns the authored fibre lobe, or `None` when the weight is zero.
+    ///
+    /// `None` lowers to the exact sheen-free interface, so a stack authored at
+    /// the defaults keeps its previous program hash and generated WGSL bytes.
+    #[must_use]
+    pub fn sheen(&self) -> Option<prism_render_material::optical::InterfaceSheen> {
+        if self.sheen_weight == 0.0 {
+            return None;
+        }
+        // `validate` range-checks both fibre parameters on every mutation, so
+        // a stored lobe always reconstructs; the `ok()`/`is_identity()` filter
+        // only keeps this path total, exactly like `glint`.
+        prism_render_material::optical::InterfaceSheen::new(
+            self.sheen_roughness,
+            self.sheen_weight,
+        )
+        .ok()
+        .filter(|sheen| !sheen.is_identity())
+    }
+
     /// Returns the authored film, or `None` when the thickness is zero.
     pub fn film(&self) -> Result<Option<ThinFilm>, LayerStackError> {
         if self.film_thickness_nm == 0.0 {
@@ -903,6 +982,8 @@ impl LayerSpec {
             LayerParameter::FilmThickness => LayerParameterValue::Scalar(self.film_thickness_nm),
             LayerParameter::GlintDensity => LayerParameterValue::Scalar(self.glint_density),
             LayerParameter::GlintScale => LayerParameterValue::Scalar(self.glint_scale),
+            LayerParameter::SheenWeight => LayerParameterValue::Scalar(self.sheen_weight),
+            LayerParameter::SheenRoughness => LayerParameterValue::Scalar(self.sheen_roughness),
         })
     }
 
@@ -959,6 +1040,12 @@ impl LayerSpec {
             }
             (LayerParameter::GlintScale, LayerParameterValue::Scalar(value)) => {
                 self.glint_scale = value;
+            }
+            (LayerParameter::SheenWeight, LayerParameterValue::Scalar(value)) => {
+                self.sheen_weight = value;
+            }
+            (LayerParameter::SheenRoughness, LayerParameterValue::Scalar(value)) => {
+                self.sheen_roughness = value;
             }
             _ => {}
         }
@@ -1504,6 +1591,19 @@ impl LayerStack {
                     layer.glint_density().to_string(),
                 )?,
                 typed_input("glint_scale", "float", layer.glint_scale().to_string())?,
+                // Static fibre lobe. Both inputs are always written so a
+                // round-trip is lossless even at the sheen-free defaults; a
+                // weight of `0` removes the lobe.
+                typed_input(
+                    "sheen_weight",
+                    "float",
+                    layer.sheen_weight().to_string(),
+                )?,
+                typed_input(
+                    "sheen_roughness",
+                    "float",
+                    layer.sheen_roughness().to_string(),
+                )?,
                 typed_input(
                     "medium_absorption",
                     "color3",
@@ -1805,6 +1905,20 @@ impl LayerStack {
                 })?,
                 None => 1.0,
             };
+            // Static fibre lobe; older stacks carry neither input, which is the
+            // sheen-free identity and keeps their lowered program hash.
+            let sheen_weight = match child_inputs.take_optional("sheen_weight", "float")? {
+                Some(raw) => raw.parse::<f32>().map_err(|_| LayerStackError::MalformedDocument {
+                    reason: "input 'sheen_weight' must be a float".to_owned(),
+                })?,
+                None => 0.0,
+            };
+            let sheen_roughness = match child_inputs.take_optional("sheen_roughness", "float")? {
+                Some(raw) => raw.parse::<f32>().map_err(|_| LayerStackError::MalformedDocument {
+                    reason: "input 'sheen_roughness' must be a float".to_owned(),
+                })?,
+                None => 0.5,
+            };
             let absorption = read_color(
                 child_inputs.take("medium_absorption", "color3")?,
                 "medium_absorption",
@@ -1870,6 +1984,14 @@ impl LayerStack {
             layer.set_parameter(
                 LayerParameter::GlintScale,
                 LayerParameterValue::Scalar(glint_scale),
+            )?;
+            layer.set_parameter(
+                LayerParameter::SheenWeight,
+                LayerParameterValue::Scalar(sheen_weight),
+            )?;
+            layer.set_parameter(
+                LayerParameter::SheenRoughness,
+                LayerParameterValue::Scalar(sheen_roughness),
             )?;
             // Scattering is not a parameter; the setter normalizes `sigma_s ==
             // 0` to `None` so a zeroed input reads back as no scattering.
@@ -2039,7 +2161,12 @@ impl LayerStack {
             // `None` only keeps this path total.
             let film = layer.film().ok().flatten();
             let glint = layer.glint();
-            let interface = builder.layered_rough_interface(
+            // The fibre lobe is the last static attribute. A sheen-free layer
+            // keeps `layered_sheen_interface` with `None`, which delegates to
+            // the legacy seven-argument constructor, so existing stacks keep
+            // their exact program hash and generated WGSL bytes.
+            let sheen = layer.sheen();
+            let interface = builder.layered_sheen_interface(
                 eta_a,
                 eta_b,
                 roughness,
@@ -2047,6 +2174,7 @@ impl LayerStack {
                 anisotropy,
                 film,
                 glint,
+                sheen,
             )?;
             let (absorption, thickness) = layer.medium();
             // A scatter-free layer keeps the legacy constructor so its medium
@@ -2811,7 +2939,9 @@ fn validate_parameter_value(
             | LayerParameter::FilmIor
             | LayerParameter::FilmThickness
             | LayerParameter::GlintDensity
-            | LayerParameter::GlintScale,
+            | LayerParameter::GlintScale
+            | LayerParameter::SheenWeight
+            | LayerParameter::SheenRoughness,
             LayerParameterValue::Scalar(scalar),
         ) => validate_numeric(parameter, scalar),
         (LayerParameter::MediumAbsorption, LayerParameterValue::Color(color)) => {
@@ -2886,6 +3016,14 @@ fn validate_numeric(parameter: LayerParameter, value: f32) -> Result<(), LayerSt
             ),
             LayerParameter::GlintScale => format!(
                 "must be within [{}, {}], got {value} (glint sub-lobe alpha scale, unit {:?}, color space {:?})",
+                range.min, range.max, descriptor.unit, descriptor.color_space
+            ),
+            LayerParameter::SheenWeight => format!(
+                "must be within [{}, {}], got {value} (fibre lobe weight, unit {:?}, color space {:?})",
+                range.min, range.max, descriptor.unit, descriptor.color_space
+            ),
+            LayerParameter::SheenRoughness => format!(
+                "must be within [{}, {}], got {value} (Charlie fibre roughness, unit {:?}, color space {:?})",
                 range.min, range.max, descriptor.unit, descriptor.color_space
             ),
             _ => format!(
@@ -3085,6 +3223,8 @@ fn reject_non_finite_roughness_literal(xml: &str) -> Result<(), LayerStackError>
             Some("film_thickness") => LayerParameter::FilmThickness,
             Some("glint_density") => LayerParameter::GlintDensity,
             Some("glint_scale") => LayerParameter::GlintScale,
+            Some("sheen_weight") => LayerParameter::SheenWeight,
+            Some("sheen_roughness") => LayerParameter::SheenRoughness,
             _ => continue,
         };
         let Some(raw) = find_attribute(tag, "value") else {

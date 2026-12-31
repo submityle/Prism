@@ -1015,7 +1015,9 @@ fn override_name(parameter: LayerParameter, names: &LayerOverrideNames) -> Optio
         | LayerParameter::FilmIor
         | LayerParameter::FilmThickness
         | LayerParameter::GlintDensity
-        | LayerParameter::GlintScale => None,
+        | LayerParameter::GlintScale
+        | LayerParameter::SheenWeight
+        | LayerParameter::SheenRoughness => None,
         LayerParameter::InterfaceEtaA => Some(names.eta_a.clone()),
         LayerParameter::InterfaceEtaB => Some(names.eta_b.clone()),
         LayerParameter::InterfaceRoughness => Some(names.roughness.clone()),

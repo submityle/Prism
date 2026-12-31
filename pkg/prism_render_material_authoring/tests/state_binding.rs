@@ -904,6 +904,11 @@ fn dynamic_parameters_are_rejected() {
             LayerParameter::FilmThickness,
             LayerParameter::GlintDensity,
             LayerParameter::GlintScale,
+            // The fibre ("cloth sheen") pair is baked into the emitted lobe,
+            // exactly like the glint pair, so it is static and scalar and can
+            // therefore be bound to a material state.
+            LayerParameter::SheenWeight,
+            LayerParameter::SheenRoughness,
         ]
     );
 }

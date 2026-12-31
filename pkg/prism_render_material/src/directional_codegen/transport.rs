@@ -12,7 +12,7 @@
 //! `LayeredTransportCost`) for budgeting.
 use super::*;
 use crate::directional_transport::DirectionalTransportPlan;
-use crate::optical::{InterfaceAnisotropy, InterfaceGlint};
+use crate::optical::{InterfaceAnisotropy, InterfaceGlint, InterfaceSheen};
 use std::collections::BTreeSet;
 
 /// One optical layer resolved for the generated per-layer optics loop.
@@ -309,6 +309,12 @@ struct LayerInfo {
     /// legacy bytes: a glinted interface is the only one that pays for the
     /// narrowed second sub-lobe.
     glint: Option<InterfaceGlint>,
+    /// Compile-time fibre ("cloth sheen") lobe of the interface. `None` for a
+    /// sheen-free interface, which is the exact identity and therefore keeps the
+    /// legacy bytes: only a sheen-carrying interface pays for the extra lobe.
+    /// It is added to the GGX or glint lobe of the same interface, so a stack
+    /// that enables both keeps both, each scaled by its own weight.
+    sheen: Option<InterfaceSheen>,
     /// The layer's medium carries a single-scattering coefficient. A scattering
     /// medium swaps the `absorption, thickness` argument pair for
     /// `absorption, scattering, thickness` and the absorption-only helpers for
@@ -404,6 +410,16 @@ fn resolve_layers(
             } else {
                 None
             };
+            // Sheen is the same kind of immutable metadata, and the identity
+            // (`weight == 0`) is filtered out so its emitted body stays
+            // byte-identical to the sheen-free one.
+            let sheen = if rough_capable {
+                program
+                    .interface_sheen(interface)
+                    .filter(|sheen| !sheen.is_identity())
+            } else {
+                None
+            };
             // Scattering is immutable medium metadata, filtered down to the
             // non-zero entries by the optical IR, so one boolean decides the
             // emitted helper family for every occurrence of this medium.
@@ -422,6 +438,7 @@ fn resolve_layers(
                 anisotropy,
                 film,
                 glint,
+                sheen,
                 scattering,
             });
         }
@@ -1124,6 +1141,28 @@ impl<'a> DagEmitter<'a> {
                             self.spectrum,
                         );
                     }
+                    // The fibre lobe is added *after* the mirror lobe, once per
+                    // interface per view/light pair, and never replaces it: a
+                    // cloth interface is a dielectric mirror plus a fibre
+                    // scatterer. It reuses the half vector, the two cosines and
+                    // the tangent-frame registers every branch above already
+                    // emitted, so it costs one call plus one register. A
+                    // `weight == 0` interface never reaches this block, which is
+                    // what keeps sheen-free bodies byte-identical.
+                    if let Some(sheen) = layer.sheen {
+                        let sheen_lobe = format!(
+                            "prism_layer_sheen_lobe(layer_rco{id},layer_rci{id},layer_rnh{id},{:?},{:?})",
+                            sheen.roughness, sheen.weight
+                        );
+                        // A filmed interface carries a per-channel lobe, so the
+                        // achromatic fibre term is broadcast to match it.
+                        let sheen_value = if layer.film {
+                            format!("vec3<f32>({sheen_lobe})")
+                        } else {
+                            sheen_lobe
+                        };
+                        out.push_str(&format!("let layer_fibre{id}={sheen_value};\n"));
+                    }
                 }
                 let top_beam = top_value.beam.clone();
                 if branched {
@@ -1170,8 +1209,20 @@ impl<'a> DagEmitter<'a> {
                     layer.bottom
                 ));
                 let reflection = if layer.rough_capable {
+                    // A sheen-carrying interface adds its fibre lobe to the
+                    // mirror response here; a sheen-free one keeps the exact
+                    // legacy expression (no extra register, no extra bytes).
+                    // The sheen-free branch reproduces the historical
+                    // expression token for token: only a sheen-carrying
+                    // interface pays for the extra sum and its parentheses.
+                    let response = match layer.sheen {
+                        Some(_) => {
+                            format!("((layer_rr{id}+layer_fibre{id})*layer_light.visibility)")
+                        }
+                        None => format!("(layer_rr{id}*layer_light.visibility)"),
+                    };
                     Some(format!(
-                        "layer_beam{}*layer_beam{}*layer_light.illuminance*(layer_rr{id}*layer_light.visibility)",
+                        "layer_beam{}*layer_beam{}*layer_light.illuminance*{response}",
                         layer.top, layer.top
                     ))
                 } else {

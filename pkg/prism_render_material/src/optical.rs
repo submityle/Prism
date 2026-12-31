@@ -611,6 +611,99 @@ impl Default for InterfaceGlint {
     }
 }
 
+/// Fibre ("cloth sheen") lobe of a rough-capable interface.
+///
+/// A woven or brushed surface is not a mirror at the fibre scale: velvet,
+/// suede and felt gather light in the fibres that stand out of the
+/// macro-surface normal and scatter it back as a broad, achromatic lobe that
+/// peaks at grazing incidence. Neither a GGX lobe (which concentrates around
+/// the mirror direction) nor a diffuse lobe (which is cosine-flat) describes
+/// that, so the interface carries an *additional* fibre lobe.
+///
+/// The lobe is the engine's existing cloth sheen, i.e.
+/// `prism_render_shading::gi::env_brdf::sheen_clearcoat::sheen_brdf`: a Charlie
+/// fibre NDF with the Λ-fitted sheen visibility (Estevez–Kulla / Zeltner). The
+/// interface path therefore integrates the *same* fibre model as the surface
+/// path instead of a second, incompatible one; the two stay independent
+/// shaders, but they agree on the physics. It is added to the GGX lobe and
+/// never replaces it, so an interface is always a dielectric mirror plus an
+/// optional fibre term:
+///
+/// ```text
+/// f_sheen(v, l) = weight * (1 - n.v)^5 * D_charlie(n.h) * V_sheen(n.v, n.l)
+/// ```
+///
+/// The Schlick term has `F0 = 0` (a fibre is a dielectric scatterer with no
+/// specular head), which keeps the lobe purely a grazing rim term, and the
+/// whole response is bounded by `weight` because `(1 - n.v)^5 <= 1` and the
+/// sheen visibility is normalised over the hemisphere (see
+/// `sheen_clearcoat::sheen_directional_albedo` and the energy tests of
+/// `layered`).
+///
+/// Values are validated by [`Self::new`]: `roughness` must lie in `(0, 1]`
+/// (a zero-width fibre lobe has no meaning and is not the same thing as "no
+/// sheen") and `weight` in `[0, 1]`. `weight == 0` is *stored as no sheen at
+/// all* (see [`Self::is_identity`]): the interface then keeps exactly the
+/// sheen-free program hash and the sheen-free generated source.
+///
+/// Sheen, like glint, is compile-time program metadata: every interface
+/// parameter word is already in use, and the lobe is baked into the emitted
+/// source. It participates in the program hash only when it is not the
+/// identity (marker `0xF7`, see [`hash_program`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterfaceSheen {
+    /// Fibre roughness in `(0, 1]`; small values give a tight fibre glint, `1`
+    /// a fully diffuse cloth. `0.5` is the authored default (unused while the
+    /// weight is zero).
+    pub roughness: f32,
+    /// Strength of the added fibre lobe in `[0, 1]`; `0` is the sheen-free
+    /// interface.
+    pub weight: f32,
+}
+
+impl InterfaceSheen {
+    /// The sheen-free default: no fibre lobe, no added energy.
+    pub const IDENTITY: Self = Self {
+        roughness: 0.5,
+        weight: 0.0,
+    };
+
+    /// Creates validated interface sheen.
+    ///
+    /// Both fields must be finite; `roughness` must lie in `(0, 1]` and
+    /// `weight` in `[0, 1]`.
+    pub fn new(roughness: f32, weight: f32) -> Result<Self, InvalidValueReason> {
+        if !roughness.is_finite() || !weight.is_finite() {
+            return Err(InvalidValueReason::NonFinite);
+        }
+        // A fibre lobe of zero width is not a limit of the model: the Charlie
+        // NDF is only normalised for a strictly positive alpha, so this is the
+        // same closed interval the glint scale uses, minus zero.
+        if !(0.0..=1.0).contains(&roughness) || roughness == 0.0 {
+            return Err(InvalidValueReason::OutsideUnitInterval);
+        }
+        if !(0.0..=1.0).contains(&weight) {
+            return Err(InvalidValueReason::OutsideUnitInterval);
+        }
+        Ok(Self { roughness, weight })
+    }
+
+    /// Returns whether this sheen names the sheen-free interface exactly.
+    ///
+    /// `weight == 0` adds nothing to the reflection, so it is never stored: the
+    /// program hash and the generated source stay byte-identical to a program
+    /// authored before sheen existed.
+    pub fn is_identity(self) -> bool {
+        self.weight == 0.0
+    }
+}
+
+impl Default for InterfaceSheen {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 /// Isotropic single-scattering metadata of a homogeneous medium.
 ///
 /// A medium node is otherwise a pure absorber: it attenuates the transported
@@ -752,6 +845,7 @@ pub struct OpticalGraph {
     interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
     interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
+    interface_sheen: BTreeMap<OpticalNodeId, InterfaceSheen>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     medium_scattering: BTreeMap<OpticalNodeId, MediumScattering>,
     exterior: Option<ExteriorMedium>,
@@ -764,6 +858,7 @@ impl OpticalGraph {
         Self::new_with_metadata(
             nodes,
             root,
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
@@ -784,6 +879,7 @@ impl OpticalGraph {
             program.interface_normal_variance.clone(),
             program.interface_anisotropy.clone(),
             program.interface_glint.clone(),
+            program.interface_sheen.clone(),
             program.interface_film.clone(),
             program.medium_scattering.clone(),
             program.exterior,
@@ -797,6 +893,7 @@ impl OpticalGraph {
         interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
         interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
         interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
+        interface_sheen: BTreeMap<OpticalNodeId, InterfaceSheen>,
         interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
         medium_scattering: BTreeMap<OpticalNodeId, MediumScattering>,
         exterior: Option<ExteriorMedium>,
@@ -847,6 +944,23 @@ impl OpticalGraph {
             InterfaceGlint::new(glint.scale, glint.density)
                 .map_err(|reason| invalid(*id, "glint", reason))?;
         }
+        // Sheen adds a fibre lobe *on top of* the GGX lobe of the interface, so
+        // it needs that lobe to exist: it is rough-capable-interface metadata
+        // for the same reason glint is.
+        for (id, sheen) in &interface_sheen {
+            if !ids.contains_key(id) {
+                return Err(OpticalError::MissingRoot(*id));
+            }
+            if !interface_roughness.contains_key(id) {
+                return Err(invalid(
+                    *id,
+                    "sheen",
+                    InvalidValueReason::SheenRequiresRoughness,
+                ));
+            }
+            InterfaceSheen::new(sheen.roughness, sheen.weight)
+                .map_err(|reason| invalid(*id, "sheen", reason))?;
+        }
         // Scattering is metadata of a *medium* node: it re-emits the energy that
         // the slab attenuates, so it has no meaning on any other operation.
         // Values are re-validated here because this is the only door into an
@@ -879,6 +993,13 @@ impl OpticalGraph {
             .into_iter()
             .filter(|(_, glint)| !glint.is_identity())
             .collect();
+        // Sheen names its identity by absence for the same reason: `weight == 0`
+        // adds nothing, so an explicitly authored identity has to land on the
+        // sheen-free hash.
+        let interface_sheen = interface_sheen
+            .into_iter()
+            .filter(|(_, sheen)| !sheen.is_identity())
+            .collect();
         // Zero scattering names the absorption-only medium by absence, for the
         // same reason: `sigma_s == 0` must reproduce the historical hash.
         let medium_scattering = medium_scattering
@@ -892,6 +1013,7 @@ impl OpticalGraph {
             interface_normal_variance,
             interface_anisotropy,
             interface_glint,
+            interface_sheen,
             interface_film,
             medium_scattering,
             exterior,
@@ -963,6 +1085,18 @@ impl OpticalGraph {
     /// identity.
     pub fn interface_glint(&self, interface: OpticalNodeId) -> Option<InterfaceGlint> {
         self.interface_glint.get(&interface).copied()
+    }
+
+    /// Returns the authored fibre ("cloth sheen") lobe of a rough-capable
+    /// interface.
+    ///
+    /// `None` means the interface is sheen-free: either it is not
+    /// rough-capable at all, or its sheen is the identity (`weight == 0`). An
+    /// identity sheen is never stored, so programs authored before sheen
+    /// existed are indistinguishable from programs authored here with the
+    /// identity.
+    pub fn interface_sheen(&self, interface: OpticalNodeId) -> Option<InterfaceSheen> {
+        self.interface_sheen.get(&interface).copied()
     }
 
     /// Returns the declared exterior medium, if any.
@@ -1064,6 +1198,7 @@ impl OpticalGraph {
             &self.interface_normal_variance,
             &self.interface_anisotropy,
             &self.interface_glint,
+            &self.interface_sheen,
             &self.interface_film,
             &self.medium_scattering,
             self.exterior,
@@ -1082,6 +1217,7 @@ impl OpticalGraph {
             interface_normal_variance: self.interface_normal_variance.clone(),
             interface_anisotropy: self.interface_anisotropy.clone(),
             interface_glint: self.interface_glint.clone(),
+            interface_sheen: self.interface_sheen.clone(),
             interface_film: self.interface_film.clone(),
             medium_scattering: self.medium_scattering.clone(),
             exterior: self.exterior,
@@ -1108,6 +1244,7 @@ pub struct OpticalProgram {
     interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
     interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
+    interface_sheen: BTreeMap<OpticalNodeId, InterfaceSheen>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     medium_scattering: BTreeMap<OpticalNodeId, MediumScattering>,
     exterior: Option<ExteriorMedium>,
@@ -1202,6 +1339,18 @@ impl OpticalProgram {
         self.interface_glint.get(&interface).copied()
     }
 
+    /// Returns the authored fibre sheen of a rough-capable interface, or `None`
+    /// when the interface keeps the plain GGX lobe.
+    ///
+    /// Sheen is a compile-time constant of the program, like glint: it is
+    /// authored by [`OpticalGraphBuilder::layered_sheen_interface`] and is not
+    /// overridable by runtime optical inputs. An identity sheen (`weight == 0`)
+    /// is never stored, so it is indistinguishable from `None` here as well as
+    /// in the hash.
+    pub fn interface_sheen(&self, interface: OpticalNodeId) -> Option<InterfaceSheen> {
+        self.interface_sheen.get(&interface).copied()
+    }
+
     /// Returns the film attached to an interface node, if any.
     ///
     /// The film is a compile-time constant of the program: it is authored by
@@ -1261,6 +1410,7 @@ pub struct OpticalGraphBuilder {
     interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
     interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
+    interface_sheen: BTreeMap<OpticalNodeId, InterfaceSheen>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     medium_scattering: BTreeMap<OpticalNodeId, MediumScattering>,
     exterior: Option<ExteriorMedium>,
@@ -1276,6 +1426,7 @@ impl OpticalGraphBuilder {
             interface_normal_variance: BTreeMap::new(),
             interface_anisotropy: BTreeMap::new(),
             interface_glint: BTreeMap::new(),
+            interface_sheen: BTreeMap::new(),
             interface_film: BTreeMap::new(),
             medium_scattering: BTreeMap::new(),
             exterior: None,
@@ -1597,6 +1748,40 @@ impl OpticalGraphBuilder {
         )
     }
 
+    /// Adds a rough interface carrying every optional side-metadata attribute
+    /// of a layered layer stack, including the fibre sheen lobe.
+    ///
+    /// This is [`Self::layered_rough_interface`] plus the fourth static
+    /// attribute. Sheen is appended as its own argument instead of being folded
+    /// into the existing constructor so that every pre-existing call site keeps
+    /// its exact argument list (and therefore its exact program bytes): an
+    /// identity sheen stores nothing, so
+    /// `layered_sheen_interface(.., None)` and
+    /// `layered_sheen_interface(.., Some(InterfaceSheen::IDENTITY))` are both
+    /// byte-identical to [`Self::layered_rough_interface`] with the same first
+    /// seven arguments.
+    pub fn layered_sheen_interface(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: f32,
+        normal_variance: f32,
+        anisotropy: Option<InterfaceAnisotropy>,
+        film: Option<ThinFilm>,
+        glint: Option<InterfaceGlint>,
+        sheen: Option<InterfaceSheen>,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface_with_sheen(
+            eta_a,
+            eta_b,
+            Some((roughness, normal_variance)),
+            anisotropy,
+            film,
+            glint,
+            sheen,
+        )
+    }
+
     fn push_interface(
         &mut self,
         eta_a: f32,
@@ -1605,6 +1790,19 @@ impl OpticalGraphBuilder {
         anisotropy: Option<InterfaceAnisotropy>,
         film: Option<ThinFilm>,
         glint: Option<InterfaceGlint>,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface_with_sheen(eta_a, eta_b, rough, anisotropy, film, glint, None)
+    }
+
+    fn push_interface_with_sheen(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        rough: Option<(f32, f32)>,
+        anisotropy: Option<InterfaceAnisotropy>,
+        film: Option<ThinFilm>,
+        glint: Option<InterfaceGlint>,
+        sheen: Option<InterfaceSheen>,
     ) -> Result<InterfacePort, OpticalError> {
         let id = self.reserve_id()?;
         validate_positive(id, "eta_a", eta_a)?;
@@ -1650,6 +1848,24 @@ impl OpticalGraphBuilder {
             // interface, and storing it would change nothing but the hash.
             if !glint.is_identity() {
                 self.interface_glint.insert(id, glint);
+            }
+        }
+        if let Some(sheen) = sheen {
+            // Sheen adds a fibre lobe to the same GGX lobe, so it is
+            // meaningless (and a contract violation) on a smooth interface.
+            if rough.is_none() {
+                return Err(invalid(
+                    id,
+                    "sheen",
+                    InvalidValueReason::SheenRequiresRoughness,
+                ));
+            }
+            InterfaceSheen::new(sheen.roughness, sheen.weight)
+                .map_err(|reason| invalid(id, "sheen", reason))?;
+            // The identity is not stored at all: it names the sheen-free
+            // interface, and storing it would change nothing but the hash.
+            if !sheen.is_identity() {
+                self.interface_sheen.insert(id, sheen);
             }
         }
         self.nodes
@@ -1825,6 +2041,7 @@ impl OpticalGraphBuilder {
             self.interface_normal_variance,
             self.interface_anisotropy,
             self.interface_glint,
+            self.interface_sheen,
             self.interface_film,
             self.medium_scattering,
             self.exterior,
@@ -1896,6 +2113,8 @@ pub enum InvalidValueReason {
     AnisotropyRequiresRoughness,
     /// Interface glint was authored on an interface that is not rough-capable.
     GlintRequiresRoughness,
+    /// Fibre sheen was authored on an interface that is not rough-capable.
+    SheenRequiresRoughness,
     /// Anisotropic scattering (`g != 0`) was authored. This revision emits an
     /// isotropic single-scatter transport only and refuses to approximate a
     /// phase function it cannot represent.
@@ -2290,6 +2509,7 @@ fn hash_program(
     interface_normal_variance: &BTreeMap<OpticalNodeId, f32>,
     interface_anisotropy: &BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_glint: &BTreeMap<OpticalNodeId, InterfaceGlint>,
+    interface_sheen: &BTreeMap<OpticalNodeId, InterfaceSheen>,
     interface_film: &BTreeMap<OpticalNodeId, ThinFilm>,
     medium_scattering: &BTreeMap<OpticalNodeId, MediumScattering>,
     exterior: Option<ExteriorMedium>,
@@ -2367,6 +2587,18 @@ fn hash_program(
                         hash.write_u8(0xF5);
                         hash.write_f32(glint.scale);
                         hash.write_f32(glint.density);
+                    }
+                    // Sheen is written only when it is not the identity, and
+                    // only on a rough-capable interface, behind its own marker,
+                    // so every sheen-free program keeps the exact byte stream
+                    // (and hash) it had before sheen existed. Both fields are
+                    // part of the metadata: the roughness widens the fibre lobe
+                    // and the weight scales the energy it adds.
+                    if let Some(sheen) = interface_sheen.get(&id) {
+                        debug_assert!(!sheen.is_identity());
+                        hash.write_u8(0xF7);
+                        hash.write_f32(sheen.roughness);
+                        hash.write_f32(sheen.weight);
                     }
                 }
                 // A film is written only when present, behind its own marker,
@@ -3408,6 +3640,7 @@ mod tests {
             program.interface_normal_variance.clone(),
             anisotropy,
             BTreeMap::new(),
+            BTreeMap::new(),
             program.interface_film.clone(),
             program.medium_scattering.clone(),
             program.exterior_medium(),
@@ -3589,6 +3822,7 @@ mod tests {
             program.interface_normal_variance.clone(),
             BTreeMap::new(),
             glint,
+            BTreeMap::new(),
             program.interface_film.clone(),
             program.medium_scattering.clone(),
             program.exterior_medium(),
@@ -3645,6 +3879,7 @@ mod tests {
             plain.interface_normal_variance.clone(),
             anisotropy,
             glint,
+            BTreeMap::new(),
             plain.interface_film.clone(),
             plain.medium_scattering.clone(),
             plain.exterior_medium(),
@@ -3673,6 +3908,7 @@ mod tests {
             plain.interface_normal_variance.clone(),
             anisotropy,
             glint,
+            BTreeMap::new(),
             plain.interface_film.clone(),
             plain.medium_scattering.clone(),
             plain.exterior_medium(),
@@ -3720,6 +3956,178 @@ mod tests {
         let root = builder.layer(top, bottom, interface, medium).unwrap();
         let plain = builder.finish(root, OpticalBudget::default()).unwrap();
         assert_ne!(program.hash().get(), plain.hash().get());
+    }
+
+    #[test]
+    fn interface_sheen_round_trips_and_identity_keeps_the_legacy_hash() {
+        fn program(sheen: Option<InterfaceSheen>) -> OpticalProgram {
+            let mut builder = OpticalGraphBuilder::new();
+            let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+            let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+            let interface = builder
+                .layered_sheen_interface(1.0, 1.5, 0.35, 0.0, None, None, None, sheen)
+                .unwrap();
+            let medium = builder.medium([0.0; 3], 0.0).unwrap();
+            let root = builder.layer(top, bottom, interface, medium).unwrap();
+            builder.finish(root, OpticalBudget::default()).unwrap()
+        }
+
+        // A zero weight names the identity by absence, so every interface
+        // authored without a fibre lobe keeps its exact hash (and therefore its
+        // exact generated source).
+        let implicit = program(None);
+        let interface = interface_of_program(&implicit);
+        for identity in [
+            InterfaceSheen::IDENTITY,
+            InterfaceSheen::new(1.0, 0.0).unwrap(),
+        ] {
+            let explicit = program(Some(identity));
+            assert_eq!(
+                explicit.hash().get(),
+                implicit.hash().get(),
+                "identity sheen {identity:?} changed the program hash"
+            );
+            assert_eq!(explicit.interface_sheen(interface), None);
+        }
+        assert_eq!(implicit.interface_sheen(interface), None);
+
+        // A non-zero weight is part of the cache key and survives the graph
+        // round trip the authoring crate lowers through.
+        let authored = program(Some(InterfaceSheen::new(0.4, 0.6).unwrap()));
+        assert_ne!(authored.hash().get(), implicit.hash().get());
+        assert_eq!(
+            authored.interface_sheen(interface),
+            Some(InterfaceSheen::new(0.4, 0.6).unwrap())
+        );
+        let graph = OpticalGraph::from_program(&authored).unwrap();
+        assert_eq!(
+            graph.interface_sheen(interface),
+            Some(InterfaceSheen::new(0.4, 0.6).unwrap())
+        );
+        let admitted = graph.admit(OpticalBudget::default()).unwrap();
+        assert_eq!(admitted.hash().get(), authored.hash().get());
+        assert_eq!(
+            admitted.interface_sheen(interface),
+            Some(InterfaceSheen::new(0.4, 0.6).unwrap())
+        );
+
+        // Both fields are hashed: widening the fibre lobe and raising its
+        // strength each move the cache key away from the authored one.
+        let rougher = program(Some(InterfaceSheen::new(0.9, 0.6).unwrap()));
+        let stronger = program(Some(InterfaceSheen::new(0.4, 0.9).unwrap()));
+        assert_ne!(rougher.hash().get(), authored.hash().get());
+        assert_ne!(stronger.hash().get(), authored.hash().get());
+        assert_ne!(rougher.hash().get(), stronger.hash().get());
+
+        // Sheen is independent of the other interface metadata: it composes
+        // with anisotropy, a film and glint instead of overriding them.
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let interface = builder
+            .layered_sheen_interface(
+                1.0,
+                1.5,
+                0.35,
+                0.0,
+                Some(InterfaceAnisotropy::new(0.6, 0.4).unwrap()),
+                Some(ThinFilm::new(1.4, 320.0).unwrap()),
+                Some(InterfaceGlint::new(0.5, 0.25).unwrap()),
+                Some(InterfaceSheen::new(0.4, 0.6).unwrap()),
+            )
+            .unwrap();
+        let medium = builder.medium([0.0; 3], 0.0).unwrap();
+        let root = builder.layer(top, bottom, interface, medium).unwrap();
+        let composed = builder.finish(root, OpticalBudget::default()).unwrap();
+        let interface = interface_of_program(&composed);
+        assert_eq!(
+            composed.interface_sheen(interface),
+            Some(InterfaceSheen::new(0.4, 0.6).unwrap())
+        );
+        assert_eq!(
+            composed.interface_glint(interface),
+            Some(InterfaceGlint::new(0.5, 0.25).unwrap())
+        );
+        assert_eq!(
+            composed.interface_anisotropy(interface),
+            Some(InterfaceAnisotropy::new(0.6, 0.4).unwrap())
+        );
+        assert!(composed.interface_film(interface).is_some());
+    }
+
+    #[test]
+    fn interface_sheen_rejects_invalid_values_and_smooth_interfaces() {
+        // Value type bounds: roughness in (0, 1], weight in [0, 1], both
+        // finite. NaN never reaches a comparison and is reported separately.
+        assert_eq!(
+            InterfaceSheen::new(f32::NAN, 0.5),
+            Err(InvalidValueReason::NonFinite)
+        );
+        assert_eq!(
+            InterfaceSheen::new(0.5, f32::INFINITY),
+            Err(InvalidValueReason::NonFinite)
+        );
+        for roughness in [0.0f32, -0.1, 1.01] {
+            assert_eq!(
+                InterfaceSheen::new(roughness, 0.5),
+                Err(InvalidValueReason::OutsideUnitInterval),
+                "roughness {roughness}"
+            );
+        }
+        for weight in [-0.01f32, 1.01] {
+            assert_eq!(
+                InterfaceSheen::new(0.5, weight),
+                Err(InvalidValueReason::OutsideUnitInterval),
+                "weight {weight}"
+            );
+        }
+        assert_eq!(
+            InterfaceSheen::new(1.0, 1.0).unwrap(),
+            InterfaceSheen {
+                roughness: 1.0,
+                weight: 1.0
+            }
+        );
+        assert!(InterfaceSheen::new(0.5, 0.0).unwrap().is_identity());
+        assert!(!InterfaceSheen::new(0.5, 0.5).unwrap().is_identity());
+        assert_eq!(InterfaceSheen::default(), InterfaceSheen::IDENTITY);
+        assert!(InterfaceSheen::IDENTITY.is_identity());
+
+        // A fibre lobe scatters from the same micro-surface the roughness map
+        // declares, exactly like anisotropy and glint: it is meaningless on a
+        // smooth interface and rejected by the one admission door.
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let interface = builder.interface(1.0, 1.5).unwrap();
+        let medium = builder.medium([0.0; 3], 0.0).unwrap();
+        let root = builder.layer(top, bottom, interface, medium).unwrap();
+        let program = builder.finish(root, OpticalBudget::default()).unwrap();
+        let mut sheen = BTreeMap::new();
+        sheen.insert(
+            interface_of_program(&program),
+            InterfaceSheen::new(0.5, 0.5).unwrap(),
+        );
+        let error = OpticalGraph::new_with_metadata(
+            program.nodes().to_vec(),
+            program.root(),
+            program.interface_roughness.clone(),
+            program.interface_normal_variance.clone(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            sheen,
+            program.interface_film.clone(),
+            program.medium_scattering.clone(),
+            program.exterior_medium(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            OpticalError::InvalidValue {
+                reason: InvalidValueReason::SheenRequiresRoughness,
+                ..
+            }
+        ));
     }
 
     /// Builds the canonical single-layer program, optionally with an explicit
@@ -3826,6 +4234,7 @@ mod tests {
             program.interface_normal_variance.clone(),
             program.interface_anisotropy.clone(),
             program.interface_glint.clone(),
+            program.interface_sheen.clone(),
             program.interface_film.clone(),
             scattering,
             program.exterior_medium(),

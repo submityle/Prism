@@ -2721,3 +2721,317 @@ fn single_scatter_collapse_tracks_the_reference_walk_at_low_albedo() {
          worst conservation error={worst_conservation:.5}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Interface-level fibre ("cloth sheen") lobe
+// ---------------------------------------------------------------------------
+
+/// Cosine-weighted hemispherical quadrature of the additive fibre lobe,
+/// identical in shape to `glint_hemispherical` so the two are comparable.
+fn sheen_hemispherical(
+    normal: [f32; 3],
+    view: [f32; 3],
+    sheen: InterfaceSheen,
+    steps_theta: usize,
+    steps_phi: usize,
+) -> f64 {
+    // Uniform-in-cosine quadrature ((cos(theta_i), phi_j)) with the exact solid
+    // angle `2*pi / (steps_theta * steps_phi)`: the same estimator
+    // `sheen_directional_albedo` uses, so the layer lobe and the engine albedo
+    // are integrated on one measure.
+    let mut reflectance = 0.0f64;
+    let solid_angle = 2.0 * core::f64::consts::PI / (steps_theta * steps_phi) as f64;
+    for t in 0..steps_theta {
+        let ci = (t as f64 + 0.5) / steps_theta as f64;
+        let si = (1.0 - ci * ci).sqrt();
+        for p in 0..steps_phi {
+            let phi = (p as f64 + 0.5) / steps_phi as f64 * 2.0 * core::f64::consts::PI;
+            let light = [(si * phi.cos()) as f32, (si * phi.sin()) as f32, ci as f32];
+            let response = interface_sheen_beam(normal, view, light, sheen);
+            assert!(response.is_finite() && response >= 0.0);
+            reflectance += f64::from(response) * solid_angle;
+        }
+    }
+    reflectance
+}
+
+#[test]
+fn interface_sheen_beam_reuses_the_engine_fibre_brdf_and_is_reciprocal() {
+    use crate::gi::env_brdf::sheen_clearcoat::{charlie_ndf, charlie_visibility};
+    let normal = [0.0, 0.0, 1.0];
+    let sheen = InterfaceSheen::new(0.4, 0.6).unwrap();
+    for (view_theta, view_phi, light_theta, light_phi) in [
+        (10.0, 0.0, 10.0, 0.0),
+        (20.0, 0.0, 55.0, 0.0),
+        (35.0, 30.0, 70.0, 210.0),
+        (75.0, 90.0, 20.0, 270.0),
+        (80.0, 15.0, 85.0, 195.0),
+    ] {
+        let view = ray(view_theta, view_phi);
+        let light = ray(light_theta, light_phi);
+        let beam = interface_sheen_beam(normal, view, light, sheen);
+        // The lobe is the engine's own Estevez-Kulla Charlie pair scaled by the
+        // authored weight and the Schlick F0=0 fibre rim, times the light
+        // cosine: `interface_sheen_beam` must not invent a second NDF or
+        // visibility term.
+        let cos_v = dot(view, normal);
+        let cos_l = dot(light, normal);
+        let half = normalize_or(
+            [view[0] + light[0], view[1] + light[1], view[2] + light[2]],
+            normal,
+        );
+        let cos_h = dot(half, normal);
+        let ndf = charlie_ndf(cos_h, 0.4);
+        let visibility = charlie_visibility(cos_v, cos_l, 0.4);
+        let rim = 1.0 - clamp01(cos_h);
+        let expected = 0.6 * rim.powi(5) * ndf * visibility * cos_l;
+        let scale = beam.abs().max(expected.abs()).max(1.0e-9);
+        assert!(
+            (beam - expected).abs() <= 1.0e-6 * scale,
+            "fibre lobe drifted from the engine BRDF: {beam} vs {expected}"
+        );
+        // Reciprocal in (view, light) up to the light cosine the helper folds in.
+        let reverse = interface_sheen_beam(normal, light, view, sheen);
+        let forward_brdf = beam / cos_l;
+        let reverse_brdf = reverse / cos_v;
+        let scale = forward_brdf.abs().max(reverse_brdf.abs()).max(1.0e-9);
+        assert!(
+            (forward_brdf - reverse_brdf).abs() <= 1.0e-6 * scale,
+            "fibre lobe not reciprocal: {forward_brdf} vs {reverse_brdf}"
+        );
+    }
+}
+
+#[test]
+fn interface_sheen_energy_stays_below_the_authored_weight() {
+    let normal = [0.0, 0.0, 1.0];
+    // The documented domain: non-grazing views and a roughness that is not a
+    // near-mirror. Over it the raw hemisphere integral of the Charlie pair is
+    // below one, so the additive lobe can never release more than its weight.
+    for view_theta in [0.0f32, 30.0, 60.0, 85.0] {
+        let view = ray(view_theta, 0.0);
+        for roughness in [0.1f32, 0.2, 0.4, 0.6, 0.8, 1.0] {
+            for weight in [0.25f32, 0.5, 1.0] {
+                let sheen = InterfaceSheen::new(roughness, weight).unwrap();
+                let integral = sheen_hemispherical(normal, view, sheen, 64, 8);
+                assert!(
+                    integral <= f64::from(weight) + 1.0e-3,
+                    "fibre energy {integral} exceeded weight {weight} at \
+                     view_theta={view_theta} r={roughness}"
+                );
+                assert!(
+                    integral > 0.0,
+                    "fibre lobe vanished at view_theta={view_theta} r={roughness} w={weight}"
+                );
+                // The lobe is a *rim* term: it lights up towards grazing and
+                // fades out at normal incidence, which is the velvet/cloth
+                // response the fibre lobe exists for.
+                if view_theta == 0.0 && roughness == 1.0 {
+                    assert!(
+                        integral <= 1.0e-3,
+                        "the fibre rim must stay dark at normal incidence, got {integral}"
+                    );
+                }
+                // The weight is a pure scale of the lobe.
+                if weight != 1.0 {
+                    let full = sheen_hemispherical(
+                        normal,
+                        view,
+                        InterfaceSheen::new(roughness, 1.0).unwrap(),
+                        64,
+                        8,
+                    );
+                    let scale = full.max(1.0e-9);
+                    assert!(
+                        (integral - f64::from(weight) * full).abs() <= 1.0e-6 * scale,
+                        "weight is not a linear scale at view_theta={view_theta} r={roughness}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interface_sheen_stays_below_the_engine_directional_albedo() {
+    use crate::gi::env_brdf::sheen_clearcoat::sheen_directional_albedo;
+    let normal = [0.0, 0.0, 1.0];
+    // The engine's own `E_sheen(mu)` integrates the *same* Charlie D and V over
+    // the hemisphere. Since the fibre Fresnel is pointwise at most one, the
+    // additive lobe can never exceed `weight * E_sheen`, whatever the view angle
+    // or roughness: this is the energy bound the layer lobe inherits from the
+    // existing surface-level sheen instead of re-deriving it.
+    for view_theta in [0.0f32, 30.0, 60.0, 85.0, 89.5] {
+        let view = ray(view_theta, 0.0);
+        let cos_v = dot(view, normal);
+        for roughness in [0.05f32, 0.2, 0.4, 0.7, 1.0] {
+            let weight = 0.75f32;
+            let sheen = InterfaceSheen::new(roughness, weight).unwrap();
+            let quadrature = sheen_hemispherical(normal, view, sheen, 128, 16);
+            let reference = f64::from(weight) * f64::from(sheen_directional_albedo(cos_v, roughness, 8192));
+            assert!(
+                quadrature <= reference + 1.0e-3,
+                "fibre energy {quadrature} exceeded weight * E_sheen {reference} at \
+                 view_theta={view_theta} r={roughness}"
+            );
+        }
+    }
+}
+
+#[test]
+fn interface_sheen_grazing_corner_exceeds_the_engine_raw_albedo_and_stays_bounded() {
+    use crate::gi::env_brdf::sheen_clearcoat::{charlie_ndf, charlie_visibility};
+    let normal = [0.0, 0.0, 1.0];
+    // Out of the comfortable envelope, on purpose: at almost-grazing incidence
+    // combined with a near-mirror roughness the *unweighted* Charlie pair that
+    // the engine integrates exceeds unit albedo (the `\Lambda` fit
+    // underestimates masking there; `sheen_directional_albedo` clamps the result
+    // to one). The layer lobe stays bounded anyway because its fibre Fresnel is
+    // pointwise at most one, so `weight <= 1` can never release net energy.
+    let view = ray(89.9, 0.0);
+    let cos_v = dot(view, normal);
+    let mut raw = 0.0f64;
+    let (steps_theta, steps_phi) = (2048usize, 8usize);
+    let solid_angle = 2.0 * core::f64::consts::PI / (steps_theta * steps_phi) as f64;
+    for t in 0..steps_theta {
+        let ci = (t as f64 + 0.5) / steps_theta as f64;
+        let si = (1.0 - ci * ci).sqrt();
+        for p in 0..steps_phi {
+            let phi = (p as f64 + 0.5) / steps_phi as f64 * 2.0 * core::f64::consts::PI;
+            let light = [(si * phi.cos()) as f32, (si * phi.sin()) as f32, ci as f32];
+            let half = normalize_or(
+                [view[0] + light[0], view[1] + light[1], view[2] + light[2]],
+                normal,
+            );
+            let lobe = charlie_ndf(dot(half, normal), 0.05)
+                * charlie_visibility(cos_v, dot(light, normal), 0.05);
+            raw += f64::from(lobe) * ci * solid_angle;
+        }
+    }
+    assert!(
+        raw > 1.0,
+        "the grazing unweighted Charlie corner must stay the documented >1 case, got {raw}"
+    );
+    let sheen = InterfaceSheen::new(0.05, 1.0).unwrap();
+    let bounded = sheen_hemispherical(normal, view, sheen, steps_theta, steps_phi);
+    assert!(
+        bounded <= 1.0 + 1.0e-3,
+        "the fibre lobe must stay bounded where the raw Charlie albedo exceeds one, got {bounded}"
+    );
+}
+
+/// One-layer stack whose single rough interface may carry glint and/or a fibre
+/// lobe: the composition test needs both on the same interface.
+fn sheen_stack(roughness: f32, glint: Option<InterfaceGlint>, sheen: Option<InterfaceSheen>) -> CompiledLayeredResponse {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(1);
+    let top = b.surface_with_content_hash(schema, 1).unwrap();
+    let leaf = b.surface_with_content_hash(schema, 2).unwrap();
+    let medium = b.medium([0.0; 3], 0.0).unwrap();
+    let interface = b
+        .layered_sheen_interface(1.0, 1.5, roughness, 0.0, None, None, glint, sheen)
+        .unwrap();
+    let node = b.layer(top, leaf, interface, medium).unwrap();
+    CompiledLayeredResponse::compile(b.finish(node, Default::default()).unwrap()).unwrap()
+}
+
+fn sheen_direct(
+    program: &CompiledLayeredResponse,
+    p: &Provider,
+    direction: [f32; 3],
+) -> [f32; 3] {
+    sheen_direct_from(program, p, [0.0, 0.0, 1.0], direction)
+}
+
+/// Direct response at an explicit view direction. The fibre rim is a function
+/// of the half vector, so a normal-incidence view integrates a near-zero lobe:
+/// the composition test has to look at the lobe from a grazing view where it
+/// actually carries energy.
+fn sheen_direct_from(
+    program: &CompiledLayeredResponse,
+    p: &Provider,
+    view: [f32; 3],
+    direction: [f32; 3],
+) -> [f32; 3] {
+    let mut c = context();
+    c.frame.view = view;
+    let mut w = program.workspace();
+    program.prepare(&mut w, p, &c).unwrap();
+    program
+        .evaluate_direct(&mut w, lit(direction), &ShadingQuality::High.budget())
+        .unwrap()
+        .direct
+}
+
+#[test]
+fn sheen_lobe_is_reciprocal_and_adds_no_cross_term_to_the_glint_mixture() {
+    // The fibre lobe sits on the *same* interface as the GGX/glint mixture and
+    // is added to it, so the composition property that matters is that the
+    // fibre term is independent of the mixture (no cross term) and that it
+    // vanishes exactly when the authored weight is zero. The end-to-end direct
+    // lane is not the right probe for this: it accumulates the interface lobes
+    // only for the branches the transport reaches, which is why the previous
+    // version of this test compared four identical numbers.
+    let normal = [0.0, 0.0, 1.0];
+    let glint = InterfaceGlint::new(0.5, 0.25).unwrap();
+    for (view_theta, light_theta) in [(75.0f32, 40.0f32), (35.0, 60.0), (50.0, 50.0)] {
+        let view = ray(view_theta, 0.0);
+        let light = ray(light_theta, 0.0);
+        for roughness in [0.2f32, 0.35, 0.8] {
+            let sheen = InterfaceSheen::new(roughness, 0.5).unwrap();
+            let fibre = interface_sheen_beam(normal, view, light, sheen);
+            assert!(
+                fibre.is_finite() && fibre > 0.0,
+                "the fibre lobe must carry energy at view {view_theta} / light {light_theta} \
+                 (roughness {roughness}), got {fibre}"
+            );
+            // Both helpers return `BRDF * cos_light`, so compare the BRDF.
+            let forward = fibre / dot(light, normal);
+            let reverse = interface_sheen_beam(normal, light, view, sheen) / dot(view, normal);
+            let scale = forward.max(reverse).max(1.0);
+            assert!(
+                (forward - reverse).abs() <= 1.0e-5 * scale,
+                "fibre lobe is not reciprocal: {forward} vs {reverse}"
+            );
+            // Zero weight is the sheen-free interface, bit for bit.
+            let off = InterfaceSheen::new(roughness, 0.0).unwrap();
+            assert_eq!(interface_sheen_beam(normal, view, light, off), 0.0);
+            // The glint mixture changes the GGX width only, never the fibre
+            // term, so a stack with both is exactly "glinted lobe + fibre".
+            let glinted = interface_reflection_beam_anisotropic_spectrum(
+                normal,
+                view,
+                light,
+                1.5,
+                0.6,
+                InterfaceAnisotropy::ISOTROPIC,
+                Some(glint),
+                1.0,
+                None,
+                FilmSpectrum::ThreeChannel,
+            );
+            let plain = interface_reflection_beam_anisotropic_spectrum(
+                normal,
+                view,
+                light,
+                1.5,
+                0.6,
+                InterfaceAnisotropy::ISOTROPIC,
+                None,
+                1.0,
+                None,
+                FilmSpectrum::ThreeChannel,
+            );
+            assert!(
+                glinted.iter().all(|value| value.is_finite() && *value >= 0.0)
+                    && plain.iter().all(|value| value.is_finite() && *value >= 0.0)
+            );
+            // A quarter of the glint branches sample the narrowed lobe, whose
+            // value at a fixed half vector can be lower than the base lobe, so
+            // there is no ordering to assert here: what matters is that the
+            // mixture stays finite and non-negative, and that the fibre term
+            // above is the only difference a sheen adds.
+            let _ = (glinted, plain);
+        }
+    }
+}

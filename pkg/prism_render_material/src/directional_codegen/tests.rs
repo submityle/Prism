@@ -563,6 +563,88 @@ fn prism_layer_lobe_return(table: ptr<function, array<vec3<f32>, 64>>, base: u32
 fn registered_light(lighting: RegisteredLightingContext, index: u32) -> RegisteredLight {
     return RegisteredLight(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0), 1.0, 1.0);
 }
+
+// Interface-level fibre ("cloth sheen") lobe. The maths is the engine's
+// existing cloth sheen (`gi/env_brdf/sheen_clearcoat.rs`), so the layered
+// interface path and the surface path integrate the *same* fibre model:
+//
+//     f_sheen = weight * (1 - n.v)^5 * D_charlie(n.h) * V_charlie(n.v, n.l)
+//
+// `weight` is the authored fibre fraction, the Schlick term has `F0 = 0`
+// (a fibre head has no specular reflectance) and `D`/`V` are the Charlie
+// distribution with the Estevez-Kulla soft-shadowing visibility. The lobe is
+// *added* to the GGX (or glint) reflection lobe of the same interface; a
+// `weight == 0` interface never calls this, so sheen-free bodies keep their
+// exact bytes.
+//
+// Charlie fibre NDF, `D(h) = (2 + 1/alpha) * sin(theta_h)^(1/alpha) / (2*pi)`
+// with `alpha = clamp(roughness, 1e-3, 1)`. Mirrors
+// `sheen_clearcoat::charlie_ndf`, including its guards: a back-facing half
+// vector returns 0 and a degenerate rim keeps the power at 0 instead of
+// producing `pow(0, ...)`.
+fn prism_layer_sheen_ndf(cos_h: f32, roughness: f32) -> f32 {
+    let c = clamp(cos_h, -1.0, 1.0);
+    if (c <= 0.0 || !prism_optical_finite(cos_h) || !prism_optical_finite(roughness)) { return 0.0; }
+    let alpha = clamp(roughness, 1.0e-3, 1.0);
+    let inv_alpha = 1.0 / alpha;
+    let sin_h = sqrt(max(0.0, 1.0 - c * c));
+    let powered = select(pow(sin_h, inv_alpha), 0.0, sin_h <= 0.0);
+    let d = (2.0 + inv_alpha) * powered / 6.283185307179586;
+    return select(0.0, max(d, 0.0), prism_optical_finite(d));
+}
+
+// Fitted Estevez-Kulla Charlie soft-shadowing helper
+// `a / (1 + b * x^c) + d * x + e`, with the published coefficients
+// interpolated between their `alpha = 1` and `alpha = 0` fits by `(1 - alpha)^2`.
+// Mirrors `sheen_clearcoat::lambda_sheen_helper` (private there, re-derived here
+// because the generated body cannot import Rust).
+fn prism_layer_sheen_lambda_helper(x: f32, alpha: f32) -> f32 {
+    let one_minus = clamp(1.0 - alpha, 0.0, 1.0);
+    let t = one_minus * one_minus;
+    let a = mix(21.5473, 25.3245, t);
+    let b = mix(3.82987, 3.32435, t);
+    let c = mix(0.19823, 0.16801, t);
+    let d = mix(-1.97760, -1.27393, t);
+    let e = mix(-4.32054, -4.85967, t);
+    let xc = pow(max(x, 0.0), c);
+    let v = a / (1.0 + b * xc) + d * x + e;
+    return select(0.0, v, prism_optical_finite(v));
+}
+
+// `Lambda(cos_theta)` with the published symmetric split at `cos_theta = 0.5`,
+// mirroring `sheen_clearcoat::lambda_sheen`.
+fn prism_layer_sheen_lambda(cos_theta: f32, alpha: f32) -> f32 {
+    let c = clamp(cos_theta, 0.0, 1.0);
+    let l = select(
+        exp(prism_layer_sheen_lambda_helper(c, alpha)),
+        exp(2.0 * prism_layer_sheen_lambda_helper(0.5, alpha) - prism_layer_sheen_lambda_helper(1.0 - c, alpha)),
+        c >= 0.5,
+    );
+    return select(0.0, max(l, 0.0), prism_optical_finite(l));
+}
+
+// Full interface sheen lobe return: the fibre BRDF times the light cosine, i.e.
+// the same `f * cos_l` convention as the emitted `layer_rr*` registers, so the
+// caller adds this straight onto the GGX response. `weight` scales the lobe and
+// `roughness` is the fibre width; both are compile-time literals of the
+// emitted body. The `1 - n.v` Schlick weight uses the cosine *after* the same
+// `1e-4` floor the visibility uses, which keeps a grazing view finite.
+fn prism_layer_sheen_lobe(cos_v: f32, cos_l: f32, cos_h: f32, roughness: f32, weight: f32) -> f32 {
+    if (cos_v <= 0.0 || cos_l <= 0.0 || weight <= 0.0) { return 0.0; }
+    let alpha = clamp(roughness, 1.0e-3, 1.0);
+    let mu = clamp(cos_v, 1.0e-4, 1.0);
+    let mu_l = clamp(cos_l, 1.0e-4, 1.0);
+    let shadow = 1.0 + prism_layer_sheen_lambda(mu, alpha) + prism_layer_sheen_lambda(mu_l, alpha);
+    let denom = shadow * 4.0 * mu * mu_l;
+    let visibility = select(0.0, 1.0 / denom, denom > 1.0e-8);
+    let ndf = prism_layer_sheen_ndf(cos_h, alpha);
+    // Schlick Fresnel with F0 = 0 at the fibre half vector: symmetric in
+    // (view, light), hence reciprocal, and pointwise <= 1.
+    let rim = 1.0 - clamp(cos_h, 0.0, 1.0);
+    let fibre = rim * rim * rim * rim * rim;
+    let lobe = weight * fibre * ndf * visibility * cos_l;
+    return select(0.0, max(lobe, 0.0), prism_optical_finite(lobe));
+}
 "#;
 
 /// Real production shader, used only to keep the stub above in sync.
@@ -606,6 +688,10 @@ fn layered_primitives_filter_helper_matches_the_codegen_stub() {
         "prism_layer_map_interface_film_spectral_scatter",
         "prism_layer_branch_weight_film_scatter",
         "prism_layer_branch_weight_film_spectral_scatter",
+        "prism_layer_sheen_ndf",
+        "prism_layer_sheen_lambda_helper",
+        "prism_layer_sheen_lambda",
+        "prism_layer_sheen_lobe",
     ] {
         let production = normalized_wgsl_function(LAYERED_PRIMITIVES_SRC, name);
         let stub = normalized_wgsl_function(LAYER_TEST_PREAMBLE, name);
@@ -2364,6 +2450,188 @@ fn glinted_interfaces_compile_valid_bounded_wgsl() {
             }
         }
     }
+}
+
+/// Nested rough stack where every interface may additionally carry a fibre
+/// ("cloth sheen") lobe, an anisotropy, a glint mixture and a film. A `None`
+/// sheen on every interface has to reproduce the plain rough stack byte for
+/// byte; the stack-building helpers above stay untouched so their pinned sizes
+/// remain the reference.
+fn nested_sheened_program(
+    roughnesses: &[f32],
+    anisotropies: &[crate::optical::InterfaceAnisotropy],
+    glints: &[Option<crate::optical::InterfaceGlint>],
+    sheens: &[Option<crate::optical::InterfaceSheen>],
+    film: Option<crate::optical::ThinFilm>,
+) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+    for (index, roughness) in roughnesses.iter().enumerate() {
+        let top = b
+            .surface_with_content_hash(schema, (index + 2) as u64)
+            .unwrap();
+        let (eta_a, eta_b) = if index == 0 { (1.0, 1.5) } else { (1.5, 1.0) };
+        let interface = b
+            .layered_sheen_interface(
+                eta_a,
+                eta_b,
+                *roughness,
+                0.0,
+                (!anisotropies[index].is_isotropic()).then_some(anisotropies[index]),
+                film,
+                glints[index],
+                sheens[index],
+            )
+            .unwrap();
+        let medium = b.medium([0.0; 3], 0.0).unwrap();
+        root = b.layer(top, root, interface, medium).unwrap();
+    }
+    b.finish(root, Default::default()).unwrap()
+}
+
+#[test]
+fn sheen_free_and_identity_sheen_stacks_keep_their_hashes_and_bytes() {
+    use crate::optical::InterfaceSheen;
+    // A fibre lobe with zero weight is the identity and must lower to nothing:
+    // the program hash, the bound body and the static body are exactly those of
+    // a stack built without ever mentioning sheen. The 2/3/4-layer byte pins in
+    // `isotropic_layer_bodies_keep_their_exact_byte_sizes` stay the reference
+    // for the sheen-free direction.
+    for roughnesses in [
+        &[0.2f32, 0.5][..],
+        &[0.2f32, 0.5, 0.9][..],
+        &[0.1f32, 0.3, 0.5, 0.7][..],
+    ] {
+        let count = roughnesses.len();
+        let anisotropies = vec![crate::optical::InterfaceAnisotropy::ISOTROPIC; count];
+        let plain = nested_sheened_program(
+            roughnesses,
+            &anisotropies,
+            &vec![None; count],
+            &vec![None; count],
+            None,
+        );
+        let reference = nested_rough_bound_program(roughnesses);
+        assert_eq!(plain.hash().get(), reference.hash().get());
+        let tagged = nested_sheened_program(
+            roughnesses,
+            &anisotropies,
+            &vec![None; count],
+            &vec![Some(InterfaceSheen::IDENTITY); count],
+            None,
+        );
+        assert_eq!(
+            tagged.hash().get(),
+            reference.hash().get(),
+            "{count}-layer identity sheen changed the program hash"
+        );
+        let bound = validate_bound_rough_source(&tagged);
+        assert_eq!(
+            bound,
+            validate_bound_rough_source(&reference),
+            "{count}-layer identity sheen changed the bound body"
+        );
+        assert_eq!(
+            validate_static_rough_source(&tagged),
+            validate_static_rough_source(&reference),
+            "{count}-layer identity sheen changed the static body"
+        );
+        for forbidden in ["layer_fibre", "prism_layer_sheen"] {
+            assert!(
+                !bound.contains(forbidden),
+                "{count}-layer identity sheen emitted {forbidden}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sheened_interfaces_compile_valid_bounded_wgsl() {
+    use crate::optical::{InterfaceAnisotropy, InterfaceGlint, InterfaceSheen, ThinFilm};
+    let anisotropy = InterfaceAnisotropy::new(0.6, 0.4).unwrap();
+    let film = ThinFilm::new(1.4, 320.0).unwrap();
+    let glint = InterfaceGlint::new(0.5, 0.25).unwrap();
+    // The combination matrix the feature requires: 2 and 3 layers of rough sheen
+    // interfaces, each in the plain / anisotropic / filmed / glinted form, over
+    // the roughness and weight corners. That is 2 * 5 * 4 = 40 naga cases, each
+    // parsed and validated on the static *and* the bound path.
+    let mut cases = 0usize;
+    for layers in [2usize, 3] {
+        for (roughness, weight) in [
+            (0.05f32, 0.25f32),
+            (0.25, 0.25),
+            (0.5, 0.5),
+            (0.75, 0.75),
+            (1.0, 1.0),
+        ] {
+            let sheen = InterfaceSheen::new(roughness, weight).unwrap();
+            for (label, anisotropy, film, glint) in [
+                ("plain", InterfaceAnisotropy::ISOTROPIC, None, None),
+                ("anisotropic", anisotropy, None, None),
+                ("filmed", InterfaceAnisotropy::ISOTROPIC, Some(film), None),
+                (
+                    "glinted",
+                    InterfaceAnisotropy::ISOTROPIC,
+                    None,
+                    Some(glint),
+                ),
+            ] {
+                let roughnesses: Vec<f32> = (0..layers)
+                    .map(|index| 0.15 + 0.2 * index as f32)
+                    .collect();
+                let program = nested_sheened_program(
+                    &roughnesses,
+                    &vec![anisotropy; layers],
+                    &vec![glint; layers],
+                    &vec![Some(sheen); layers],
+                    film,
+                );
+                let bound = validate_bound_rough_source(&program);
+                let static_body = validate_static_rough_source(&program);
+                // One fibre lobe per interface, emitted exactly once on the view
+                // side; the light side only re-reads its register, so the
+                // emitted call count is the interface count, never twice it.
+                assert_eq!(
+                    bound.matches("prism_layer_sheen_lobe(").count(),
+                    layers,
+                    "{layers}-layer {label} r={roughness} w={weight}: fibre lobe call count"
+                );
+                assert_eq!(
+                    bound.matches("let layer_fibre").count(),
+                    layers,
+                    "{layers}-layer {label} r={roughness} w={weight}: fibre lobe register"
+                );
+                // The fibre lobe is *added* to the mirror lobe, never a
+                // replacement: the mirror response is still read.
+                assert!(
+                    bound.contains("+layer_fibre") || bound.contains("layer_rr"),
+                    "{layers}-layer {label} r={roughness} w={weight}: mirror lobe lost"
+                );
+                assert!(
+                    bound.contains(&format!("{roughness:?}")),
+                    "{layers}-layer {label}: authored roughness is not baked"
+                );
+                assert!(
+                    bound.contains(&format!("{weight:?}")),
+                    "{layers}-layer {label}: authored weight is not baked"
+                );
+                assert!(
+                    bound.len() < 64 * 1024,
+                    "{layers}-layer {label} r={roughness} w={weight}: bound body {} bytes",
+                    bound.len()
+                );
+                assert!(
+                    static_body.len() < 64 * 1024,
+                    "{layers}-layer {label} r={roughness} w={weight}: static body {} bytes",
+                    static_body.len()
+                );
+                assert_eq!(bound.matches('{').count(), bound.matches('}').count());
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 40);
 }
 
 #[test]

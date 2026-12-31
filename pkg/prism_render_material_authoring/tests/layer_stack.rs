@@ -214,7 +214,7 @@ fn parameter_descriptors_expose_units_color_space_ranges_and_dynamic_flags() {
     }
 
     // Descriptor metadata, kind predicates and names are self-consistent.
-    assert_eq!(LayerParameter::ALL.len(), 14);
+    assert_eq!(LayerParameter::ALL.len(), 16);
     let names: BTreeSet<_> = LayerParameter::ALL.iter().map(|p| p.name()).collect();
     assert_eq!(names.len(), LayerParameter::ALL.len());
     for parameter in LayerParameter::ALL {
@@ -3767,5 +3767,228 @@ fn medium_scattering_edit_bumps_the_revision_and_survives_the_document() {
             .topology_hash
             .expect("admitted undo stack"),
         baseline_hash
+    );
+}
+
+#[test]
+fn sheen_parameters_round_trip_and_reject_out_of_range_values() {
+    let mut stack = two_layer_stack();
+    // Defaults: the sheen-free interface, i.e. a zero weight at a mid
+    // roughness.
+    assert_eq!(stack.layers()[0].sheen_weight(), 0.0);
+    assert_eq!(stack.layers()[0].sheen_roughness(), 0.5);
+    assert_eq!(stack.layers()[0].sheen(), None);
+    assert_eq!(
+        stack.layers()[0]
+            .parameter(LayerParameter::SheenWeight)
+            .unwrap(),
+        LayerParameterValue::Scalar(0.0)
+    );
+    assert_eq!(
+        stack.layers()[0]
+            .parameter(LayerParameter::SheenRoughness)
+            .unwrap(),
+        LayerParameterValue::Scalar(0.5)
+    );
+
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::SheenWeight,
+            LayerParameterValue::Scalar(0.4),
+        )
+        .expect("valid fibre weight");
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::SheenRoughness,
+            LayerParameterValue::Scalar(0.3),
+        )
+        .expect("valid fibre roughness");
+    let coat = &stack.layers()[0];
+    assert_eq!(coat.sheen_weight(), 0.4);
+    assert_eq!(coat.sheen_roughness(), 0.3);
+    assert_eq!(
+        coat.sheen(),
+        Some(prism_render_material::optical::InterfaceSheen::new(0.3, 0.4).unwrap())
+    );
+
+    // Untrusted range rejection goes through the same descriptor ranges the
+    // runtime override API uses. `sheen_roughness` is the open lower bound of
+    // `InterfaceSheen`, so a zero Charlie width is rejected rather than
+    // silently dropped by `sheen()`.
+    for (parameter, value) in [
+        (LayerParameter::SheenWeight, 1.5f32),
+        (LayerParameter::SheenWeight, -0.1),
+        (LayerParameter::SheenWeight, f32::NAN),
+        (LayerParameter::SheenRoughness, 0.0),
+        (LayerParameter::SheenRoughness, -0.5),
+        (LayerParameter::SheenRoughness, 1.05),
+        (LayerParameter::SheenRoughness, f32::INFINITY),
+    ] {
+        let mut candidate = stack.clone();
+        let error = candidate
+            .set_parameter("coat", parameter, LayerParameterValue::Scalar(value))
+            .expect_err("out-of-range fibre value must be rejected");
+        match error {
+            LayerStackError::InvalidValue {
+                parameter: reported,
+                ..
+            } => assert_eq!(reported, parameter),
+            other => panic!("unexpected error for {parameter:?}: {other:?}"),
+        }
+        assert_eq!(candidate.layers()[0].sheen_weight(), 0.4);
+        assert_eq!(candidate.layers()[0].sheen_roughness(), 0.3);
+    }
+    // Range boundaries are accepted; the weight is the on/off switch, so a
+    // zero weight is the identity while any roughness stays legal.
+    let mut edge = stack.clone();
+    for (parameter, value) in [
+        (LayerParameter::SheenWeight, 0.0f32),
+        (LayerParameter::SheenWeight, 1.0),
+        (LayerParameter::SheenRoughness, f32::MIN_POSITIVE),
+        (LayerParameter::SheenRoughness, 1.0),
+    ] {
+        edge.set_parameter("coat", parameter, LayerParameterValue::Scalar(value))
+            .expect("boundary value is inside the closed range");
+    }
+
+    // The XML extension always writes both inputs and reads them back.
+    let xml = stack.to_xml().expect("serialised stack");
+    assert!(
+        xml.contains("name=\"sheen_weight\""),
+        "fibre weight must be written: {xml}"
+    );
+    assert!(
+        xml.contains("name=\"sheen_roughness\""),
+        "fibre roughness must be written: {xml}"
+    );
+    let parsed = LayerStack::from_xml(&xml).expect("round-trip");
+    assert_eq!(parsed, stack);
+    assert_eq!(parsed.layers()[0].sheen_weight(), 0.4);
+    assert_eq!(parsed.layers()[0].sheen_roughness(), 0.3);
+
+    // A document written before the fibre lobe existed has neither input and
+    // keeps the sheen-free default.
+    let legacy = xml
+        .lines()
+        .filter(|line| {
+            !line.contains("name=\"sheen_weight\"") && !line.contains("name=\"sheen_roughness\"")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let legacy_stack = LayerStack::from_xml(&legacy).expect("legacy document still parses");
+    assert_eq!(legacy_stack.layers()[0].sheen_weight(), 0.0);
+    assert_eq!(legacy_stack.layers()[0].sheen_roughness(), 0.5);
+    assert_eq!(legacy_stack, two_layer_stack());
+
+    // A non-finite literal is rejected with the parameter-specific error
+    // instead of a generic parse failure.
+    let non_finite = xml
+        .lines()
+        .map(|line| {
+            if line.contains("name=\"sheen_weight\"") {
+                line.replace("value=\"0.4\"", "value=\"NaN\"")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let error = LayerStack::from_xml(&non_finite).expect_err("NaN fibre weight is rejected");
+    match error {
+        LayerStackError::InvalidValue { parameter, .. } => {
+            assert_eq!(parameter, LayerParameter::SheenWeight);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn lowered_sheen_parameters_reach_the_interface_and_identity_keeps_the_program() {
+    let base = two_layer_stack();
+    let profile = capable_profile(&[4]);
+    let sheen_free = base.preview(&profile);
+    let sheen_free_hash = sheen_free.report.topology_hash.expect("admitted stack");
+    let sheen_free_program = sheen_free.program.expect("lowered stack");
+    assert!(
+        sheen_free_program
+            .nodes()
+            .iter()
+            .all(|node| sheen_free_program.interface_sheen(node.id).is_none()),
+        "a stack without an authored fibre lobe must not carry sheen metadata"
+    );
+
+    // Authoring the roughness alone keeps the identity: the weight is the
+    // on/off switch, so the previous program hash is preserved.
+    let mut stack = base.clone();
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::SheenRoughness,
+            LayerParameterValue::Scalar(0.2),
+        )
+        .unwrap();
+    let roughness_only = stack.preview(&profile);
+    assert_eq!(
+        roughness_only.report.topology_hash.expect("admitted stack"),
+        sheen_free_hash,
+        "the fibre roughness alone must not change the program"
+    );
+
+    // A non-zero weight lowers a genuine fibre lobe into the interface.
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::SheenWeight,
+            LayerParameterValue::Scalar(0.5),
+        )
+        .unwrap();
+    let sheened = stack.preview(&profile);
+    let sheened_hash = sheened.report.topology_hash.expect("admitted sheened stack");
+    assert_ne!(
+        sheened_hash, sheen_free_hash,
+        "an authored fibre lobe must change the program hash"
+    );
+    let program = sheened.program.expect("lowered sheened stack");
+    let with_sheen = program
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            program
+                .interface_sheen(node.id)
+                .map(|sheen| (node.id, sheen))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        with_sheen.len(),
+        1,
+        "exactly the coat interface carries a fibre lobe"
+    );
+    assert_eq!(
+        with_sheen[0].1,
+        prism_render_material::optical::InterfaceSheen::new(0.2, 0.5).unwrap()
+    );
+
+    // The lowered body carries exactly one additive fibre register per layer
+    // and the shared helper call, baked with the authored constants.
+    let sheened_body = sheened.response_source.as_deref().unwrap_or_default();
+    let sheen_free_body = sheen_free.response_source.as_deref().unwrap_or_default();
+    assert!(
+        sheened_body.contains("prism_layer_sheen_lobe("),
+        "the fibre lobe must be emitted"
+    );
+    assert!(
+        sheened_body.contains("0.2,0.5"),
+        "the authored roughness and weight must be baked as literals"
+    );
+    assert!(
+        !sheen_free_body.contains("prism_layer_sheen_lobe("),
+        "a sheen-free stack must not emit the fibre helper"
+    );
+    assert_eq!(
+        sheened_body.matches("let layer_fibre").count(),
+        sheen_free_body.matches("let layer_fibre").count() + 1,
+        "the fibre register is emitted once per sheened layer"
     );
 }

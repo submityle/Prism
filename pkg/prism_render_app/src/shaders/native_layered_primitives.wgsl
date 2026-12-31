@@ -581,3 +581,85 @@ fn prism_layer_lobe_return(table: ptr<function, array<vec3<f32>, 64>>, base: u32
     }
     return result;
 }
+
+// Interface-level fibre ("cloth sheen") lobe. The maths is the engine's
+// existing cloth sheen (`gi/env_brdf/sheen_clearcoat.rs`), so the layered
+// interface path and the surface path integrate the *same* fibre model:
+//
+//     f_sheen = weight * (1 - n.v)^5 * D_charlie(n.h) * V_charlie(n.v, n.l)
+//
+// `weight` is the authored fibre fraction, the Schlick term has `F0 = 0`
+// (a fibre head has no specular reflectance) and `D`/`V` are the Charlie
+// distribution with the Estevez-Kulla soft-shadowing visibility. The lobe is
+// *added* to the GGX (or glint) reflection lobe of the same interface; a
+// `weight == 0` interface never calls this, so sheen-free bodies keep their
+// exact bytes.
+//
+// Charlie fibre NDF, `D(h) = (2 + 1/alpha) * sin(theta_h)^(1/alpha) / (2*pi)`
+// with `alpha = clamp(roughness, 1e-3, 1)`. Mirrors
+// `sheen_clearcoat::charlie_ndf`, including its guards: a back-facing half
+// vector returns 0 and a degenerate rim keeps the power at 0 instead of
+// producing `pow(0, ...)`.
+fn prism_layer_sheen_ndf(cos_h: f32, roughness: f32) -> f32 {
+    let c = clamp(cos_h, -1.0, 1.0);
+    if (c <= 0.0 || !prism_optical_finite(cos_h) || !prism_optical_finite(roughness)) { return 0.0; }
+    let alpha = clamp(roughness, 1.0e-3, 1.0);
+    let inv_alpha = 1.0 / alpha;
+    let sin_h = sqrt(max(0.0, 1.0 - c * c));
+    let powered = select(pow(sin_h, inv_alpha), 0.0, sin_h <= 0.0);
+    let d = (2.0 + inv_alpha) * powered / 6.283185307179586;
+    return select(0.0, max(d, 0.0), prism_optical_finite(d));
+}
+
+// Fitted Estevez-Kulla Charlie soft-shadowing helper
+// `a / (1 + b * x^c) + d * x + e`, with the published coefficients
+// interpolated between their `alpha = 1` and `alpha = 0` fits by `(1 - alpha)^2`.
+// Mirrors `sheen_clearcoat::lambda_sheen_helper` (private there, re-derived here
+// because the generated body cannot import Rust).
+fn prism_layer_sheen_lambda_helper(x: f32, alpha: f32) -> f32 {
+    let one_minus = clamp(1.0 - alpha, 0.0, 1.0);
+    let t = one_minus * one_minus;
+    let a = mix(21.5473, 25.3245, t);
+    let b = mix(3.82987, 3.32435, t);
+    let c = mix(0.19823, 0.16801, t);
+    let d = mix(-1.97760, -1.27393, t);
+    let e = mix(-4.32054, -4.85967, t);
+    let xc = pow(max(x, 0.0), c);
+    let v = a / (1.0 + b * xc) + d * x + e;
+    return select(0.0, v, prism_optical_finite(v));
+}
+
+// `Lambda(cos_theta)` with the published symmetric split at `cos_theta = 0.5`,
+// mirroring `sheen_clearcoat::lambda_sheen`.
+fn prism_layer_sheen_lambda(cos_theta: f32, alpha: f32) -> f32 {
+    let c = clamp(cos_theta, 0.0, 1.0);
+    let l = select(
+        exp(prism_layer_sheen_lambda_helper(c, alpha)),
+        exp(2.0 * prism_layer_sheen_lambda_helper(0.5, alpha) - prism_layer_sheen_lambda_helper(1.0 - c, alpha)),
+        c >= 0.5,
+    );
+    return select(0.0, max(l, 0.0), prism_optical_finite(l));
+}
+
+// Full interface sheen lobe return: the fibre BRDF times the light cosine, i.e.
+// the same `f * cos_l` convention as the emitted `layer_rr*` registers, so the
+// caller adds this straight onto the GGX response. `weight` scales the lobe and
+// `roughness` is the fibre width; both are compile-time literals of the
+// emitted body. The `1 - n.v` Schlick weight uses the cosine *after* the same
+// `1e-4` floor the visibility uses, which keeps a grazing view finite.
+fn prism_layer_sheen_lobe(cos_v: f32, cos_l: f32, cos_h: f32, roughness: f32, weight: f32) -> f32 {
+    if (cos_v <= 0.0 || cos_l <= 0.0 || weight <= 0.0) { return 0.0; }
+    let alpha = clamp(roughness, 1.0e-3, 1.0);
+    let mu = clamp(cos_v, 1.0e-4, 1.0);
+    let mu_l = clamp(cos_l, 1.0e-4, 1.0);
+    let shadow = 1.0 + prism_layer_sheen_lambda(mu, alpha) + prism_layer_sheen_lambda(mu_l, alpha);
+    let denom = shadow * 4.0 * mu * mu_l;
+    let visibility = select(0.0, 1.0 / denom, denom > 1.0e-8);
+    let ndf = prism_layer_sheen_ndf(cos_h, alpha);
+    // Schlick Fresnel with F0 = 0 at the fibre half vector: symmetric in
+    // (view, light), hence reciprocal, and pointwise <= 1.
+    let rim = 1.0 - clamp(cos_h, 0.0, 1.0);
+    let fibre = rim * rim * rim * rim * rim;
+    let lobe = weight * fibre * ndf * visibility * cos_l;
+    return select(0.0, max(lobe, 0.0), prism_optical_finite(lobe));
+}
