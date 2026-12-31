@@ -16,12 +16,14 @@ mod admission;
 mod amplification;
 mod aoi;
 mod bandwidth;
+mod congestion;
 #[cfg(feature = "crypto")]
 mod crypto_transport;
 mod delta_codec;
 mod delta_common;
 mod firewall;
 mod interest;
+mod jitter_buffer;
 mod move_auth;
 #[cfg(feature = "crypto")]
 mod psk_handshake;
@@ -59,6 +61,14 @@ pub use bandwidth::{
     ConnectionReplication, ReplicationBudget, ReplicationBudgetKind, ReplicationError,
     ReplicationStream, TrafficPriority, DELTA_BODY_HEADER, FRAME_OVERHEAD, MIN_TICK_BYTES,
 };
+pub use congestion::{
+    CongestionBudgetKind, CongestionConfig, CongestionController, CongestionError,
+    CongestionObservation, CongestionPhase, CongestionReport, CongestionSnapshot,
+    ReplicationErrorRef, DEFAULT_BETA_PER_MILLE, DEFAULT_INITIAL_RTO_NANOS,
+    DEFAULT_INITIAL_WINDOW_BYTES, DEFAULT_MAX_PACKETS_PER_OBSERVATION, DEFAULT_MAX_RTO_NANOS,
+    DEFAULT_MAX_SAMPLES, DEFAULT_MAX_SAMPLES_PER_OBSERVATION, DEFAULT_MAX_WINDOW_BYTES,
+    DEFAULT_MIN_RTO_NANOS, DEFAULT_MSS_BYTES,
+};
 #[cfg(feature = "crypto")]
 pub use crypto_transport::{
     Aes256GcmTransport, CryptoTransportError, CryptoTransportErrorSource, ReplayWindow,
@@ -71,6 +81,10 @@ pub use firewall::{FirewallError, FirewallStats, FirewallVerdict, ReplicationFir
 pub use interest::{
     stagger_of, InterestBoundKind, InterestError, InterestGrid, InterestGridBounds,
     InterestGridConfig, InterestPreview, RateTier, TierBoundary, TierRates, UpdateTier,
+};
+pub use jitter_buffer::{
+    JitterBudgetKind, JitterBuffer, JitterError, JitterFrame, JitterLimits, JitterPushOutcome,
+    JitterStats, DEFAULT_MAX_BYTES, DEFAULT_MAX_SLOTS, DEFAULT_MAX_SPAN,
 };
 pub use move_auth::{
     BudgetUsage, FrameOutcome, MoveAuthBudget, MoveAuthError, MoveAuthPolicy, MoveAuthStats,
