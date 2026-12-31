@@ -88,7 +88,7 @@ fn smooth_interface_preserves_snell_and_separate_measures() {
         let w = [0.6, 0.0, 0.8];
         let sigma = [0.1, 0.3, 0.7];
         let depth = 0.4;
-        let mapping = map_interface(w, [0.0, 0.0, 1.0], eta, sigma, depth, 1.0, None).unwrap();
+        let mapping = map_interface(w, [0.0, 0.0, 1.0], eta, sigma, 0.0, depth, 1.0, None).unwrap();
         let (direction, exit, entry) = reference(w, f64::from(eta), sigma, depth);
         assert!(mapping.open);
         near(mapping.direction, direction);
@@ -102,6 +102,7 @@ fn smooth_interface_preserves_snell_and_separate_measures() {
             [0.0, 0.0, 1.0],
             0.5,
             [0.0; 3],
+            0.0,
             0.0,
             1.0,
             None

@@ -4,6 +4,11 @@ mod transport;
 #[path = "../../text/unit/layered_exterior.rs"]
 mod exterior;
 use crate::{evaluate_principled_direct_channels, ShadingQuality};
+use prism_render_architecture::reference_pt::medium_stack::{
+    MediumReferenceError, MediumWalkBudget, SlabExit, SlabInterfaces, SlabMedium, SlabMediumConfig,
+};
+use prism_render_architecture::reference_pt::sampler::Rng;
+use prism_render_architecture::reference_pt::Vec3;
 use prism_render_material::{
     directional_codegen::DirectionalOpticalTerminal,
     directional_parameters::DirectionalParameterLayout, FilmSpectrum, InterfaceAnisotropy,
@@ -776,7 +781,7 @@ fn emission_exits_once_and_is_not_added_for_each_light() {
 
 #[test]
 fn total_internal_reflection_and_geometry_backfaces_close_the_path() {
-    assert_eq!(interface_beam(0.5, 1.0 / 1.5, [0.0; 3], 0.0), [0.0; 3]);
+    assert_eq!(interface_beam(0.5, 1.0 / 1.5, [0.0; 3], 0.0, 0.0), [0.0; 3]);
     let program = layer([0.0; 3], 0.0, 1.0);
     let mut bottom = terminal(SurfaceSample::default(), [0.0; 3]);
     bottom.normal = [0.0, 0.8, -0.6];
@@ -797,7 +802,7 @@ fn exiting_interface_keeps_exact_dielectric_fresnel_below_unit_ior_ratio() {
     for eta in [1.0_f32 / 1.5, 1.1 / 1.4, 1.0, 1.5] {
         let reflection = ((1.0 - eta) / (1.0 + eta)).powi(2);
         near(
-            interface_beam(1.0, eta, [0.0; 3], 0.0),
+            interface_beam(1.0, eta, [0.0; 3], 0.0, 0.0),
             [1.0 - reflection; 3],
         );
     }
@@ -807,8 +812,8 @@ fn exiting_interface_keeps_exact_dielectric_fresnel_below_unit_ior_ratio() {
     let cos_i = 0.9_f32;
     let cos_t = (1.0 - (1.0 - cos_i * cos_i) / (eta * eta)).sqrt();
     near(
-        interface_beam(cos_i, eta, [0.0; 3], 0.0),
-        interface_beam(cos_t, 1.0 / eta, [0.0; 3], 0.0),
+        interface_beam(cos_i, eta, [0.0; 3], 0.0, 0.0),
+        interface_beam(cos_t, 1.0 / eta, [0.0; 3], 0.0, 0.0),
     );
 }
 
@@ -1353,7 +1358,7 @@ fn rough_reflection_lobe_is_bounded_reciprocal_and_grazing_stable() {
     // the same incidence angle must add up to unit energy.
     for eta in [1.0 / 1.5, 1.5, 4.0, 0.25] {
         for cosine in [0.05f32, 0.2, 0.5, 0.9, 1.0] {
-            let transmission = interface_beam(cosine, eta, [0.0; 3], 0.0)[0];
+            let transmission = interface_beam(cosine, eta, [0.0; 3], 0.0, 0.0)[0];
             let fresnel = fresnel_dielectric(cosine, 1.0, eta);
             let total = transmission + fresnel;
             assert!(
@@ -1372,7 +1377,7 @@ fn smooth_slab_matches_the_analytic_multiple_scattering_series() {
         let steps = 8192usize;
         for i in 0..steps {
             let c = (i as f64 + 0.5) / steps as f64;
-            let reflectance = 1.0 - f64::from(interface_beam(c as f32, 1.0 / eta, [0.0; 3], 0.0)[0]);
+            let reflectance = 1.0 - f64::from(interface_beam(c as f32, 1.0 / eta, [0.0; 3], 0.0, 0.0)[0]);
             for channel in 0..3 {
                 let attenuation = (-2.0 * sigma[channel] * thickness / c).exp();
                 integral[channel] += reflectance * attenuation * 2.0 * c / steps as f64;
@@ -1402,7 +1407,7 @@ fn smooth_slab_matches_the_analytic_multiple_scattering_series() {
                 [0.0; 3],
             ),
         );
-        let transmission = interface_beam(1.0, eta, sigma, thickness);
+        let transmission = interface_beam(1.0, eta, sigma, 0.0, thickness);
         let e = internal_return(eta, [f64::from(sigma[0]), f64::from(sigma[1]), f64::from(sigma[2])], f64::from(thickness));
         // Normal incidence: view and light aligned with the slab normal.
         let output = eval(&program, &p, &context(), light());
@@ -1555,7 +1560,7 @@ fn internal_return(eta: f32) -> [f64; 3] {
     for i in 0..steps {
         let c = (i as f64 + 0.5) / steps as f64;
         let reflectance =
-            1.0 - f64::from(interface_beam(c as f32, 1.0 / eta, [0.0; 3], 0.0)[0]);
+            1.0 - f64::from(interface_beam(c as f32, 1.0 / eta, [0.0; 3], 0.0, 0.0)[0]);
         for channel in 0..3 {
             integral[channel] += reflectance * 2.0 * c / steps as f64;
         }
@@ -1605,7 +1610,7 @@ fn smooth_film_replaces_the_entry_transmission_with_its_airy_transmittance() {
             "filmed slab channel {channel}: actual {actual} expected {expected} (rel {rel})"
         );
         let bare_expected = {
-            let b = f64::from(interface_beam(1.0, eta, [0.0; 3], 0.0)[0]);
+            let b = f64::from(interface_beam(1.0, eta, [0.0; 3], 0.0, 0.0)[0]);
             (b * b * f64::from(rho) / (f64::from(eta) * f64::from(eta))
                 / core::f64::consts::PI)
                 / (1.0 - f64::from(rho) * e[channel])
@@ -2478,4 +2483,241 @@ fn anisotropic_stack_is_reciprocal_and_bounded() {
             + f64::from(anisotropic.transmission[channel]);
         assert!(total.is_finite() && total <= 64.0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// isotropic single scattering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn white_furnace_scattering_layer_conserves_energy() {
+    // Pure scattering (single-scatter albedo exactly one) must neither lose nor
+    // create energy. The collapse `T + a*(1 - T)` is `T + (1 - T)` for `a == 1`,
+    // so this pins the algebra instead of the approximation: the approximation's
+    // own error shows up in the reference comparison below.
+    for scattering in [0.05f32, 0.5, 2.0, 32.0] {
+        for thickness in [0.01f32, 0.3, 5.0] {
+            for cosine in [1.0f32, 0.5, 0.1] {
+                for twice in [false, true] {
+                    let value = super::medium_collapse(
+                        [0.0; 3],
+                        scattering,
+                        thickness,
+                        cosine,
+                        twice,
+                    );
+                    for channel in value {
+                        assert!(
+                            (channel - 1.0).abs() < 1.0e-3,
+                            "white furnace lost energy: sigma_s={scattering} \
+                             thickness={thickness} cosine={cosine} twice={twice} -> {channel}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_scattering_collapse_is_bit_identical_to_the_absorption_formula() {
+    // The historical medium attenuates with `exp(-sigma_a * d / cos)`. With no
+    // scattering the collapse must reproduce that expression bit for bit, so an
+    // absorption-only stack keeps every digit it had before this model existed.
+    for absorption in [[0.0f32, 0.0, 0.0], [0.1, 0.7, 3.0], [1.0e-6, 0.0, 12.0]] {
+        for thickness in [0.0f32, 0.01, 1.0, 4.0] {
+            for cosine in [1.0f32, 0.3, 0.02] {
+                for twice in [false, true] {
+                    let collapse =
+                        super::medium_collapse(absorption, 0.0, thickness, cosine, twice);
+                    let clamp = cosine.max(1.0e-6);
+                    for (channel, value) in collapse.iter().enumerate() {
+                        let depth = absorption[channel] * thickness;
+                        let depth = if twice { 2.0 * depth } else { depth };
+                        // Same `prism_math::ops::exp` the evaluator uses: comparing
+                        // against `f32::exp` would differ by the last bit, which is
+                        // precisely the bit this pin exists to protect.
+                        let expected = if depth > 0.0 {
+                            prism_math::ops::exp(-depth / clamp)
+                        } else {
+                            1.0
+                        };
+                        assert_eq!(
+                            value.to_bits(),
+                            expected.to_bits(),
+                            "sigma_a={absorption:?} thickness={thickness} cosine={cosine} \
+                             twice={twice} channel={channel}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One reference slab with the runtime model's own parameters: index matched,
+/// non-reflecting interfaces and a transmissive exit, so the walk transports
+/// through the medium alone and `transmitted` is directly comparable.
+///
+/// The reference reports [`MediumReferenceError::InvalidResult`] when an
+/// isotropic phase sample lands within `PARALLEL_EPS` of the slab plane, which is
+/// a property of its own walk loop rather than of the medium. That is a sampling
+/// accident, so the helper retries with independent streams and gives up after a
+/// few attempts instead of turning a rare degeneracy into a flaky failure.
+fn reference_transmitted(
+    sigma_a: f32,
+    sigma_s: f32,
+    thickness: f32,
+    walks: u32,
+) -> Option<prism_render_architecture::reference_pt::medium_stack::SlabTransport> {
+    let slab = SlabMedium::new(SlabMediumConfig {
+        sigma_a: Vec3::new(sigma_a, sigma_a, sigma_a),
+        sigma_s: Vec3::new(sigma_s, sigma_s, sigma_s),
+        anisotropy: 0.0,
+        thickness,
+        ior: 1.0,
+        exterior_ior: 1.0,
+        interfaces: SlabInterfaces::NonReflecting,
+        exit: SlabExit::Transmissive,
+    })
+    .expect("valid slab");
+    // `evaluation_walks` × three channels × the per-walk draws must fit the draw
+    // budget, otherwise the reference aborts with `DrawBudgetExceeded`.
+    let budget = MediumWalkBudget {
+        evaluation_walks: walks,
+        max_draws: 32 * 1_048_576,
+        ..MediumWalkBudget::DEFAULT
+    };
+    for sequence in [7u64, 11, 13, 17] {
+        let mut rng = Rng::with_stream(0x5eed_1234, sequence);
+        match slab.evaluate(Vec3::new(0.0, 0.0, 1.0), budget, &mut rng) {
+            Ok(transport) => return Some(transport),
+            Err(MediumReferenceError::InvalidResult) => continue,
+            Err(error) => panic!("reference walk failed: {error:?}"),
+        }
+    }
+    None
+}
+
+#[test]
+fn single_scatter_collapse_tracks_the_reference_walk_at_low_albedo() {
+    // Fixed grid over (sigma_a, sigma_s, thickness) at g == 0, measured against
+    // the random-walk reference in `prism_render_architecture::reference_pt`.
+    //
+    // The runtime model is a single-scatter *collapse*, so the comparison has a
+    // known, one-sided error: every in-scattered photon is assumed to leave along
+    // the transmitted direction, while the reference also lets it reflect or
+    // scatter again. Consequences, all asserted below:
+    //   * at albedo one both sides conserve energy (the reference because the walk
+    //     terminates on the interface, the model because `T + a*(1 - T)` is one);
+    //   * at low albedo multiple scattering is negligible and the transmitted
+    //     share agrees with the reference within Monte Carlo noise;
+    //   * at high albedo the collapse only ever *over*-estimates the transmitted
+    //     share, because it moves the multiply-scattered reflected energy into the
+    //     beam. That is the approximation's boundary, not a defect.
+    let sigma_a = 0.05f32;
+    let walks = 20_000;
+    let mut compared = 0usize;
+    let mut worst_low_albedo: f32 = 0.0;
+    let mut worst_high_albedo: f32 = 0.0;
+    let mut worst_conservation: f32 = 0.0;
+    for (absorption, sigma_s, thickness) in [
+        (0.0f32, 0.5f32, 1.0f32),
+        (0.0, 1.0, 0.5),
+        (sigma_a, 0.0, 0.25),
+        (sigma_a, 0.0, 4.0),
+        (sigma_a, 0.025, 0.5),
+        (sigma_a, 0.05, 1.0),
+        (sigma_a, 0.2, 1.0),
+        (sigma_a, 0.4, 0.5),
+    ] {
+        let Some(transport) = reference_transmitted(absorption, sigma_s, thickness, walks) else {
+            eprintln!(
+                "[scatter-ref] skipped sigma_a={absorption} sigma_s={sigma_s} \
+                 d={thickness}: every sampled phase direction was grazing"
+            );
+            continue;
+        };
+        compared += 1;
+        let albedo = sigma_s / (absorption + sigma_s);
+        let reference = transport.transmitted.x;
+        let model =
+            super::medium_collapse([absorption; 3], sigma_s, thickness, 1.0, false)[0];
+        assert!(
+            model <= 1.0 + 1.0e-6,
+            "sigma_a={absorption} sigma_s={sigma_s} thickness={thickness} \
+             model={model} exceeds unity"
+        );
+        if albedo == 1.0 {
+            let total = transport.total().x;
+            let error = (total - 1.0).abs();
+            worst_conservation = worst_conservation.max(error);
+            assert!(
+                error < 2.0e-2,
+                "reference walk lost energy: sigma_s={sigma_s} thickness={thickness} \
+                 total={total}"
+            );
+            assert!(
+                (model - 1.0).abs() < 1.0e-3,
+                "white furnace model={model} for sigma_s={sigma_s} thickness={thickness}"
+            );
+        } else if albedo <= 0.35 {
+            let error = (model - reference).abs();
+            worst_low_albedo = worst_low_albedo.max(error);
+            assert!(
+                error < 2.0e-2,
+                "sigma_a={absorption} sigma_s={sigma_s} thickness={thickness} \
+                 albedo={albedo}: model={model} reference={reference} error={error}"
+            );
+        } else {
+            // The collapse moves energy *into* the beam, and by at most the
+            // reflected share it steals (every in-scattered photon is booked as
+            // transmitted). That is the model's exact error bound, so it is the
+            // assertion: never below the reference, and never above it by more
+            // than the reference's own reflected lobe plus MC noise.
+            let error = model - reference;
+            worst_high_albedo = worst_high_albedo.max(error);
+            assert!(
+                error > -2.0e-2 && error <= transport.reflected.x + 2.0e-2,
+                "collapse left its one-sided band: sigma_a={absorption} \
+                 sigma_s={sigma_s} thickness={thickness} model={model} \
+                 reference={reference} reflected={}",
+                transport.reflected.x
+            );
+        }
+        eprintln!(
+            "[scatter-ref] sigma_a={absorption} sigma_s={sigma_s} d={thickness} \
+             albedo={albedo:.3} model={model:.5} reference={reference:.5} \
+             reference_total={:.5}",
+            transport.total().x
+        );
+    }
+    assert!(
+        compared >= 7,
+        "the reference only produced {compared} of 8 comparable configurations"
+    );
+    // Out of the envelope, on purpose: at optical depth five with albedo 0.8 the
+    // collapse still books every in-scattered photon as transmitted while the
+    // reference absorbs most of them, so the model over-estimates by more than an
+    // order of magnitude. This is the boundary the model is documented with — a
+    // single-event approximation, not a diffusion solver — and asserting the
+    // direction keeps it from being mistaken for an accuracy claim.
+    if let Some(deep) = reference_transmitted(1.0, 4.0, 1.0, walks) {
+        let model = super::medium_collapse([1.0; 3], 4.0, 1.0, 1.0, false)[0];
+        eprintln!(
+            "[scatter-ref] out-of-envelope tau=5 albedo=0.8: model={model:.5} \
+             reference_transmitted={:.5} reference_total={:.5}",
+            deep.transmitted.x,
+            deep.total().x
+        );
+        assert!(
+            model > deep.total().x * 1.5,
+            "the deep-slab probe must stay the documented over-estimate case"
+        );
+    }
+    eprintln!(
+        "[scatter-ref] worst low-albedo |err|={worst_low_albedo:.5} \
+         worst high-albedo over-estimate={worst_high_albedo:.5} \
+         worst conservation error={worst_conservation:.5}"
+    );
 }

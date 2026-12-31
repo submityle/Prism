@@ -261,6 +261,11 @@ enum Op {
         glint: Option<InterfaceGlint>,
         absorption: [f32; 3],
         thickness: f32,
+        /// Scalar single-scattering coefficient of this layer's medium. Zero is
+        /// the historic purely absorbing medium and keeps every response
+        /// bit-identical; a positive value switches the medium terms to the
+        /// collapsed single-scatter approximation (see [`medium_collapse`]).
+        scattering: f32,
         interface_slot: usize,
         medium_slot: usize,
         /// Exterior IOR when this interface is the outermost one and the
@@ -584,6 +589,9 @@ impl CompiledLayeredResponse {
                         glint: program.interface_glint(interface),
                         absorption: *absorption,
                         thickness: *thickness,
+                        scattering: program
+                            .medium_scattering(medium)
+                            .map_or(0.0, |scattering| scattering.sigma_s()),
                         interface_slot: input_slot(interface)?,
                         medium_slot: input_slot(medium)?,
                         exterior_ior: interface_exterior,
@@ -929,6 +937,7 @@ impl CompiledLayeredResponse {
                 eta,
                 roughness,
                 absorption,
+                scattering,
                 thickness,
                 ..
             } = workspace.ops[index]
@@ -938,6 +947,7 @@ impl CompiledLayeredResponse {
                     eta,
                     roughness,
                     absorption,
+                    scattering,
                     thickness,
                 );
             }
@@ -957,6 +967,7 @@ impl CompiledLayeredResponse {
                 anisotropy,
                 glint,
                 absorption,
+                scattering,
                 thickness,
                 film,
                 incident_ior,
@@ -992,6 +1003,7 @@ impl CompiledLayeredResponse {
                 interface_normal,
                 eta,
                 absorption,
+                scattering,
                 thickness,
                 incident_ior,
                 film,
@@ -1005,6 +1017,7 @@ impl CompiledLayeredResponse {
                 eta,
                 branch_weight_roughness(roughness, anisotropy, glint),
                 absorption,
+                scattering,
                 thickness,
                 true,
                 incident_ior,
@@ -1197,6 +1210,7 @@ impl CompiledLayeredResponse {
                     anisotropy,
                     glint,
                     absorption,
+                    scattering,
                     thickness,
                     film,
                     incident_ior,
@@ -1229,6 +1243,7 @@ impl CompiledLayeredResponse {
                     interface_normal,
                     eta,
                     absorption,
+                    scattering,
                     thickness,
                     incident_ior,
                     film,
@@ -1242,6 +1257,7 @@ impl CompiledLayeredResponse {
                     eta,
                     branch_weight_roughness(roughness, anisotropy, glint),
                     absorption,
+                    scattering,
                     thickness,
                     false,
                     incident_ior,
@@ -1632,6 +1648,7 @@ fn map_interface(
     normal: [f32; 3],
     eta: f32,
     absorption: [f32; 3],
+    scattering: f32,
     thickness: f32,
     incident_ior: f32,
     film: Option<ThinFilm>,
@@ -1641,6 +1658,7 @@ fn map_interface(
         normal,
         eta,
         absorption,
+        scattering,
         thickness,
         incident_ior,
         film,
@@ -1654,6 +1672,7 @@ fn map_interface_spectrum(
     normal: [f32; 3],
     eta: f32,
     absorption: [f32; 3],
+    scattering: f32,
     thickness: f32,
     incident_ior: f32,
     film: Option<ThinFilm>,
@@ -1696,11 +1715,12 @@ fn map_interface_spectrum(
             film,
             cosine,
             absorption,
+            scattering,
             thickness,
             cos_t,
             spectrum,
         ),
-        None => interface_beam(cosine, eta, absorption, thickness),
+        None => interface_beam(cosine, eta, absorption, scattering, thickness),
     };
     mapping.inverse_eta_sq = inverse_eta_sq;
     mapping.angular_ratio = angular_ratio;
@@ -1718,6 +1738,7 @@ fn film_beam(
     film: ThinFilm,
     cosine: f32,
     absorption: [f32; 3],
+    scattering: f32,
     thickness: f32,
     cos_t: f32,
 ) -> [f32; 3] {
@@ -1727,6 +1748,7 @@ fn film_beam(
         film,
         cosine,
         absorption,
+        scattering,
         thickness,
         cos_t,
         FilmSpectrum::ThreeChannel,
@@ -1741,22 +1763,30 @@ fn film_beam_spectrum(
     film: ThinFilm,
     cosine: f32,
     absorption: [f32; 3],
+    scattering: f32,
     thickness: f32,
     cos_t: f32,
     spectrum: FilmSpectrum,
 ) -> [f32; 3] {
     let transmittance =
         spectrum.transmittance(incident_ior, eta * incident_ior, film, cosine.min(1.0));
-    core::array::from_fn(|channel| {
-        transmittance[channel]
-            * prism_math::ops::exp(-absorption[channel] * thickness / cos_t.max(1.0e-6))
-    })
+    let medium = medium_collapse(absorption, scattering, thickness, cos_t, false);
+    core::array::from_fn(|channel| transmittance[channel] * medium[channel])
 }
 
 /// One-way power transmission. The explicit eta ratio belongs to this Layer
 /// boundary; callers must not encode the same interface again in the beam
 /// coefficient. Total internal reflection closes the path before division.
-fn interface_beam(cosine: f32, eta: f32, absorption: [f32; 3], thickness: f32) -> [f32; 3] {
+///
+/// `scattering` is the medium's scalar `sigma_s`; zero reproduces the historic
+/// absorption-only Beer term bit for bit.
+fn interface_beam(
+    cosine: f32,
+    eta: f32,
+    absorption: [f32; 3],
+    scattering: f32,
+    thickness: f32,
+) -> [f32; 3] {
     if cosine <= 0.0 {
         return [0.0; 3];
     }
@@ -1771,8 +1801,48 @@ fn interface_beam(cosine: f32, eta: f32, absorption: [f32; 3], thickness: f32) -
     let rs = (cosine - eta * cos_t) / (cosine + eta * cos_t).max(1.0e-6);
     let rp = (eta * cosine - cos_t) / (eta * cosine + cos_t).max(1.0e-6);
     let transmission = 1.0 - 0.5 * (rs * rs + rp * rp);
+    let medium = medium_collapse(absorption, scattering, thickness, cos_t, false);
+    core::array::from_fn(|c| transmission * medium[c])
+}
+
+/// Collapsed single-scatter medium response over one straight-through path.
+///
+/// This is an APPROXIMATION, not a random walk. Exact single scattering would
+/// redistribute the in-scattered energy over the whole sphere and the multiple
+/// scattering tail would need a full walk; here the scattered share is folded
+/// back onto the straight-through lobe by its isotropic (Lambertian)
+/// equivalent, which conserves energy but not angular distribution. With
+/// `sigma_t = sigma_a + sigma_s`, `tau = sigma_t * thickness`,
+/// `T = exp(-tau / cos)` and the single-scattering albedo `a = sigma_s /
+/// sigma_t` the result is
+/// `T + a * (1 - T)`: the transmitted share plus the isotropic in-scattered
+/// share (equivalently `1 - (sigma_a / sigma_t) * (1 - T)`). `a == 1` (pure
+/// scattering) is exactly one and `sigma_s == 0` reduces to the legacy
+/// absorption-only Beer term. `twice` doubles the optical depth for the
+/// incident-plus-reflected path of the hemisphere quadrature.
+fn medium_collapse(
+    absorption: [f32; 3],
+    scattering: f32,
+    thickness: f32,
+    cosine: f32,
+    twice: bool,
+) -> [f32; 3] {
+    let scattering = if scattering > 0.0 { scattering } else { 0.0 };
+    // Division, not a reciprocal multiply: with `scattering == 0` this is the
+    // exact legacy expression `exp(-sigma_a * thickness / cos)`.
+    let cosine = cosine.max(1.0e-6);
     core::array::from_fn(|c| {
-        transmission * prism_math::ops::exp(-absorption[c] * thickness / cos_t.max(1.0e-6))
+        let sigma_t = absorption[c] + scattering;
+        let tau = sigma_t * thickness;
+        let transmit = if !(tau > 0.0) {
+            1.0
+        } else if twice {
+            prism_math::ops::exp(-2.0 * tau / cosine)
+        } else {
+            prism_math::ops::exp(-tau / cosine)
+        };
+        let albedo = if sigma_t > 0.0 { scattering / sigma_t } else { 0.0 };
+        transmit + albedo * (1.0 - transmit)
     })
 }
 
@@ -1821,7 +1891,7 @@ fn rough_internal_reflectance(
             continue;
         }
         let fresnel =
-            (1.0 - interface_beam(cos_h.min(1.0), inverse_eta, [0.0; 3], 0.0)[0]).clamp(0.0, 1.0);
+            (1.0 - interface_beam(cos_h.min(1.0), inverse_eta, [0.0; 3], 0.0, 0.0)[0]).clamp(0.0, 1.0);
         let geometry = smith_g2(cosine, cos_l.min(1.0), roughness);
         let term = fresnel * geometry * (cos_h / (cosine * cos_nh));
         if term.is_finite() && term > 0.0 {
@@ -1854,6 +1924,7 @@ fn layer_optics(
     eta: f32,
     roughness: f32,
     absorption: [f32; 3],
+    scattering: f32,
     thickness: f32,
 ) -> LayerOptics {
     const STEPS: usize = 8;
@@ -1866,13 +1937,34 @@ fn layer_optics(
         if rough {
             rough_internal_reflectance(macro_normal, cosine, roughness, eta)
         } else {
-            (1.0 - interface_beam(cosine.max(1.0e-6), 1.0 / eta, [0.0; 3], 0.0)[0]).clamp(0.0, 1.0)
+            (1.0 - interface_beam(cosine.max(1.0e-6), 1.0 / eta, [0.0; 3], 0.0, 0.0)[0]).clamp(0.0, 1.0)
         }
     };
+    // Optical depth is the total extinction `sigma_t * thickness`, and the
+    // attenuation is the collapsed single-scatter response (see
+    // [`medium_collapse`]). `scattering == 0` reproduces the historic
+    // absorption-only `exp(-2 sigma_a d / c)` / `exp(-sigma_a d / c)` exactly.
     let depth = [
-        absorption[0] * thickness,
-        absorption[1] * thickness,
-        absorption[2] * thickness,
+        (absorption[0] + scattering) * thickness,
+        (absorption[1] + scattering) * thickness,
+        (absorption[2] + scattering) * thickness,
+    ];
+    let albedo = [
+        if depth[0] > 0.0 {
+            scattering / (absorption[0] + scattering)
+        } else {
+            0.0
+        },
+        if depth[1] > 0.0 {
+            scattering / (absorption[1] + scattering)
+        } else {
+            0.0
+        },
+        if depth[2] > 0.0 {
+            scattering / (absorption[2] + scattering)
+        } else {
+            0.0
+        },
     ];
     let attenuation = |channel: usize, cosine: f32, twice: bool| -> f32 {
         let d = depth[channel];
@@ -1880,7 +1972,8 @@ fn layer_optics(
             1.0
         } else {
             let exponent = if twice { -2.0 } else { -1.0 };
-            (exponent * d / cosine.max(1.0e-6)).exp()
+            let transmit = (exponent * d / cosine.max(1.0e-6)).exp();
+            transmit + albedo[channel] * (1.0 - transmit)
         }
     };
     let mut accumulate = |cosine: f32, weight: f32, e0: &mut f32| -> f32 {
@@ -2064,6 +2157,7 @@ fn interface_branch_weight(
     eta: f32,
     roughness: f32,
     absorption: [f32; 3],
+    scattering: f32,
     thickness: f32,
     view: bool,
     incident_ior: f32,
@@ -2077,6 +2171,7 @@ fn interface_branch_weight(
         eta,
         roughness,
         absorption,
+        scattering,
         thickness,
         view,
         incident_ior,
@@ -2095,6 +2190,7 @@ fn interface_branch_weight_spectrum(
     eta: f32,
     roughness: f32,
     absorption: [f32; 3],
+    scattering: f32,
     thickness: f32,
     view: bool,
     incident_ior: f32,
@@ -2112,11 +2208,14 @@ fn interface_branch_weight_spectrum(
         return None;
     }
     let attenuation = |channel: usize| -> f32 {
-        let depth = absorption[channel] * thickness;
+        let sigma_t = absorption[channel] + scattering;
+        let depth = sigma_t * thickness;
         if depth <= 0.0 {
             1.0
         } else {
-            prism_math::ops::exp(-depth / cos_t.max(1.0e-6))
+            let transmit = prism_math::ops::exp(-depth / cos_t.max(1.0e-6));
+            let albedo = if sigma_t > 0.0 { scattering / sigma_t } else { 0.0 };
+            transmit + albedo * (1.0 - transmit)
         }
     };
     if eta == 1.0 && film.is_none() {
@@ -2149,7 +2248,7 @@ fn interface_branch_weight_spectrum(
         }
         None => {
             let transmission =
-                interface_beam(cos_xh.min(1.0), eta, [0.0; 3], 0.0)[0].clamp(0.0, 1.0);
+                interface_beam(cos_xh.min(1.0), eta, [0.0; 3], 0.0, 0.0)[0].clamp(0.0, 1.0);
             let weight = transmission
                 * geometry
                 * ratio

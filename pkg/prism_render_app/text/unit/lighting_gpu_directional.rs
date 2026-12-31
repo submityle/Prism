@@ -1154,6 +1154,70 @@ fn build_rough_stack(
     }
 }
 
+/// [`build_rough_stack`] with an isotropic scattering coefficient per medium.
+///
+/// A zero entry keeps the plain `medium` constructor, so a mixed stack exercises
+/// the legacy and the scattering emission side by side in one program.
+fn build_scattering_stack(
+    roughness: &[f32],
+    eta: &[(f32, f32)],
+    smooth: bool,
+    surfaces: &[GpuSurfaceParameters],
+    beams: &[[f32; 3]],
+    absorption: &[[f32; 3]],
+    scattering: &[f32],
+    thickness: &[f32],
+    tilted: Option<[f32; 3]>,
+) -> RoughStack {
+    let layers = roughness.len();
+    assert_eq!(eta.len(), layers);
+    assert_eq!(scattering.len(), layers);
+    assert_eq!(surfaces.len(), layers + 1);
+    assert_eq!(beams.len(), layers + 1);
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(ROUGH_STACK_SCHEMA);
+    let handles: Vec<_> = (1..=(layers + 1) as u64)
+        .map(|hash| b.surface_with_content_hash(schema, hash).unwrap())
+        .collect();
+    let top = handles[0];
+    let substrate = handles[1];
+    let mids = handles[2..].to_vec();
+    let mut interfaces = vec![None; layers];
+    let mut root = substrate;
+    for k in (0..layers).rev() {
+        let top_node = if k == 0 { top } else { mids[k - 1] };
+        let interface = if smooth {
+            b.interface(eta[k].0, eta[k].1).unwrap()
+        } else {
+            b.rough_interface(eta[k].0, eta[k].1, roughness[k]).unwrap()
+        };
+        interfaces[k] = Some(interface.node_id());
+        let medium = if scattering[k] > 0.0 {
+            let payload = prism_render_material::optical::MediumScattering::isotropic(scattering[k])
+                .unwrap();
+            b.medium_with_scattering(absorption[k], thickness[k], Some(payload))
+                .unwrap()
+        } else {
+            b.medium(absorption[k], thickness[k]).unwrap()
+        };
+        root = b.layer(top_node, root, interface, medium).unwrap();
+    }
+    let program = b.finish(root, Default::default()).unwrap();
+    let mut terminals: Vec<_> = surfaces
+        .iter()
+        .zip(beams)
+        .map(|(surface, beam)| DirectionalOpticalTerminal::new(*surface, *beam).unwrap())
+        .collect();
+    if let Some(world_normal) = tilted {
+        terminals[0].normal = [world_normal[2], world_normal[0], world_normal[1]];
+    }
+    RoughStack {
+        program,
+        interfaces: interfaces.into_iter().map(Option::unwrap).collect(),
+        terminals,
+    }
+}
+
 /// [`build_rough_stack`] with an interface-glint mixture on every interface.
 fn build_glint_stack(
     roughness: &[f32],
@@ -1963,6 +2027,102 @@ fn physical_gpu_rough_linear_stack_matches_cpu_across_roughness_and_ior() {
         eprintln!("[rough-static] {} ok", case.label);
     }
     eprintln!("[rough-static] tested={tested} max_abs={max_abs:.6} max_rel={max_rel:.6}");
+}
+
+#[test]
+fn physical_gpu_scattering_media_match_cpu_single_scatter_collapse() {
+    // The shader twin (`prism_layer_medium_beam`) folds the in-scattered share
+    // onto the straight-through lobe; both the static and the bound dispatch
+    // path must reproduce the CPU collapse exactly, and a scattering medium
+    // must move the response away from the absorption-only stack.
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    let cases: [(&str, &[f32], &[(f32, f32)], &[f32]); 3] = [
+        ("2l_mixed", &[0.2, 0.5], &[(1.0, 1.4), (1.5, 1.2)], &[0.0, 0.5]),
+        ("2l_both", &[0.1, 0.3], &[(1.0, 1.5), (1.5, 1.2)], &[0.4, 0.4]),
+        (
+            "3l_middle",
+            &[0.3, 0.2, 0.4],
+            &[(1.0, 1.4), (1.4, 1.2), (1.2, 1.6)],
+            &[0.0, 0.6, 0.0],
+        ),
+    ];
+    for (label, roughness, eta, scattering) in cases {
+        let layers = roughness.len();
+        let (top_surface, bottom_surface) = rough_surface_pair(false);
+        let mut surfaces = vec![top_surface, bottom_surface];
+        for _ in 1..layers {
+            surfaces.push(GpuSurfaceParameters {
+                base_color: [0.05, 0.15, 0.25, 1.0],
+                specular_roughness: 0.29,
+                base_weight: 0.12,
+                ..Default::default()
+            });
+        }
+        let mut beams = vec![[0.85, 0.75, 0.6]; layers + 1];
+        beams[0] = [0.7; 3];
+        beams[1] = [0.0; 3];
+        let absorption = vec![[0.1, 0.3, 0.7]; layers];
+        let thickness = vec![0.5; layers];
+        let stack = build_scattering_stack(
+            roughness,
+            eta,
+            false,
+            &surfaces,
+            &beams,
+            &absorption,
+            scattering,
+            &thickness,
+            None,
+        );
+        let plain = build_rough_stack(
+            roughness,
+            eta,
+            false,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            None,
+        );
+        let expected = rough_cpu_response(&stack.program, &stack.terminals);
+        let plain_expected = rough_cpu_response(&plain.program, &plain.terminals);
+        let mut moved = 0.0f32;
+        for channel in 0..3 {
+            moved = moved.max((expected.direct[channel] - plain_expected.direct[channel]).abs());
+        }
+        assert!(
+            moved > 1.0e-5,
+            "{label}: scattering did not move the CPU response ({moved:e})"
+        );
+        for bound in [false, true] {
+            let Some((f, layout)) = rough_gpu_fixture(&stack.program, bound, &stack.terminals) else {
+                return;
+            };
+            let gpu = rough_gpu_run(
+                &f,
+                layout.as_ref(),
+                &stack.program,
+                &stack.terminals,
+                &[],
+                None,
+            );
+            let name = format!("{label}_bound{bound}");
+            compare_rough_output(&name, &gpu, &expected, &mut max_abs, &mut max_rel);
+            eprintln!("[scatter-gpu] {name} ok moved={moved:e}");
+        }
+    }
+    // `compare_rough_output` already holds every response lane to
+    // ROUGH_RESPONSE_TOLERANCE absolute and every HDR channel to a magnitude
+    // scaled half-precision bound. The aggregate here is therefore relative: an
+    // absolute aggregate would be dominated by the rgba16float quantisation of
+    // the HDR target, which the scattering stacks raise above the magnitude the
+    // absolute floor was calibrated for.
+    assert!(
+        max_rel < 1.0e-3,
+        "scattering GPU vs CPU: max_rel={max_rel:e} max_abs={max_abs:e}"
+    );
+    eprintln!("[scatter-gpu] max_rel={max_rel:e} max_abs={max_abs:e}");
 }
 
 #[test]

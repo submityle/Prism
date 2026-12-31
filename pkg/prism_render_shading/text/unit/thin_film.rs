@@ -140,6 +140,7 @@ fn filmed_interface_beam_carries_the_film_transmittance_and_path_attenuation() {
                 normal,
                 eta,
                 absorption,
+                0.0,
                 thickness,
                 eta_a,
                 Some(film),
@@ -176,12 +177,13 @@ fn filmed_interface_beam_carries_the_film_transmittance_and_path_attenuation() {
     // A zero-thickness film must reproduce the bare interface beam exactly.
     let normal = [0.0f32, 0.0, 1.0];
     let direction = [0.6f32, 0.0, 0.8];
-    let bare = map_interface(direction, normal, 1.5, [0.1; 3], 0.7, 1.0, None).unwrap();
+    let bare = map_interface(direction, normal, 1.5, [0.1; 3], 0.0, 0.7, 1.0, None).unwrap();
     let filmed = map_interface(
         direction,
         normal,
         1.5,
         [0.1; 3],
+        0.0,
         0.7,
         1.0,
         Some(film(1.4, 0.0)),
@@ -205,6 +207,7 @@ fn filmed_branch_weight_keeps_the_beam_measure_relation() {
             normal,
             eta,
             absorption,
+            0.0,
             thickness,
             1.0,
             Some(film),
@@ -218,6 +221,7 @@ fn filmed_branch_weight_keeps_the_beam_measure_relation() {
             eta,
             0.0,
             absorption,
+            0.0,
             thickness,
             true,
             1.0,
@@ -257,6 +261,7 @@ fn filmed_branch_weight_keeps_the_beam_measure_relation() {
             normal,
             1.5,
             absorption,
+            0.0,
             thickness,
             1.0,
             Some(film),
@@ -270,6 +275,7 @@ fn filmed_branch_weight_keeps_the_beam_measure_relation() {
             1.5,
             roughness,
             absorption,
+            0.0,
             thickness,
             true,
             1.0,
@@ -367,7 +373,7 @@ fn index_matched_film_keeps_reflecting_and_refracting() {
     let normal = [0.0f32, 0.0, 1.0];
     // Without a film an index-matched interface is a pure identity: no
     // reflection lobe and no power loss in the beam.
-    let bare_beam = interface_beam(0.8, 1.0, [0.0; 3], 0.0);
+    let bare_beam = interface_beam(0.8, 1.0, [0.0; 3], 0.0, 0.0);
     near3(bare_beam, [1.0; 3], 1.0e-6, "index-matched bare beam");
     let bare_lobe = interface_reflection_beam(
         normal,
@@ -382,7 +388,7 @@ fn index_matched_film_keeps_reflecting_and_refracting() {
     // A film adds a chromatic split to the same interface.
     let film = film(1.33, 100.0);
     let direction = [0.6f32, 0.0, 0.8];
-    let mapping = map_interface(direction, normal, 1.0, [0.0; 3], 0.0, 1.0, Some(film)).unwrap();
+    let mapping = map_interface(direction, normal, 1.0, [0.0; 3], 0.0, 0.0, 1.0, Some(film)).unwrap();
     let (reflectance, transmittance) = reference_response(1.0, 1.0, film, 0.8);
     near3(
         mapping.beam,

@@ -399,6 +399,123 @@ fn prism_layer_branch_weight_film_spectral(direction: vec3<f32>, macro_normal: v
     return vec4<f32>(result, 1.0);
 }
 
+// Collapsed single-scatter medium response over one straight-through path of
+// optical depth `sigma_t * thickness`, cosine `cosine` inside the medium.
+//
+// This is an APPROXIMATION, not a random walk. The exact single-scattering
+// transport would send the in-scattered share into the whole 4*pi sphere and the
+// multiple-scattering tail would need a full walk; here the scattered share is
+// folded back onto the straight-through (transmitted) lobe by its isotropic
+// (Lambertian) equivalent factor, so the result conserves energy but does not
+// redistribute it in angle. With
+//   sigma_t = sigma_a + sigma_s        (sigma_s scalar, sigma_a per channel)
+//   tau     = sigma_t * thickness
+//   T       = exp(-tau / cos)          (T = 1 where tau <= 0, the legacy guard)
+//   a       = sigma_s / sigma_t        (per channel, 0 where sigma_t <= 0)
+// the returned value is `T + a * (1 - T)`, i.e. the transmitted share plus the
+// isotropic in-scattered share `a(1 - T)` (equivalently
+// `1 - (sigma_a / sigma_t) * (1 - T)`). For `a == 1` (pure scattering) it is
+// exactly `1`, for `sigma_s == 0` it reduces to `T`.
+fn prism_layer_medium_beam(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32) -> vec3<f32> {
+    let layer_sig = vec3<f32>(max(scattering, 0.0));
+    let layer_st = absorption + layer_sig;
+    let layer_tau = layer_st * thickness;
+    let layer_tr = select(vec3<f32>(1.0), exp(-layer_tau / max(cosine, 1.0e-6)), layer_tau > vec3<f32>(0.0));
+    let layer_alb = select(vec3<f32>(0.0), layer_sig / layer_st, layer_st > vec3<f32>(0.0));
+    return layer_tr + layer_alb * (vec3<f32>(1.0) - layer_tr);
+}
+
+// Double pass variant of `prism_layer_medium_beam` (incident plus reflected
+// path), mirroring the `twice` flag of the CPU hemisphere quadrature.
+fn prism_layer_medium_beam_twice(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32) -> vec3<f32> {
+    let layer_sig = vec3<f32>(max(scattering, 0.0));
+    let layer_st = absorption + layer_sig;
+    let layer_tau = layer_st * thickness;
+    let layer_tr = select(vec3<f32>(1.0), exp(-2.0 * layer_tau / max(cosine, 1.0e-6)), layer_tau > vec3<f32>(0.0));
+    let layer_alb = select(vec3<f32>(0.0), layer_sig / layer_st, layer_st > vec3<f32>(0.0));
+    return layer_tr + layer_alb * (vec3<f32>(1.0) - layer_tr);
+}
+
+// Scattering twin of `prism_layer_interface_beam`: identical Fresnel/closing
+// guards, with the absorption-only Beer term replaced by the collapsed
+// single-scatter response. `scattering == 0` reproduces the legacy beam bit for
+// bit (the collapse is then exactly `exp(-sigma_a * thickness / cos_t)`).
+fn prism_layer_interface_beam_scatter(cosine: f32, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32) -> vec3<f32> {
+    if cosine <= 0.0 { return vec3<f32>(0.0); }
+    let cos_i = min(cosine, 1.0);
+    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if sin2_t >= 1.0 { return vec3<f32>(0.0); }
+    let cos_t = sqrt(max(1.0 - sin2_t, 0.0));
+    return prism_layer_interface_beam(cosine, eta, vec3<f32>(0.0), 0.0) * prism_layer_medium_beam(absorption, scattering, thickness, cos_t);
+}
+
+// Scattering twin of `prism_layer_map_interface`. Refraction, closed-path and
+// validity behaviour are delegated to the legacy helper with a lossless medium,
+// so only the beam differs; the geometry cannot drift.
+fn prism_layer_map_interface_scatter(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, vec3<f32>(0.0), 0.0);
+    if !result.open { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    result.beam = prism_layer_interface_beam_scatter(cosine, eta, absorption, scattering, thickness);
+    return result;
+}
+
+fn prism_layer_film_beam_scatter(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, cos_t: f32) -> vec3<f32> {
+    let film = prism_layer_film(incident_ior, exit_ior, film_ior, thickness_nm, cosine);
+    return film.transmittance * prism_layer_medium_beam(absorption, scattering, thickness, cos_t);
+}
+
+// Scattering twin of `prism_layer_map_interface_film`.
+fn prism_layer_map_interface_film_scatter(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, incident_ior: f32, film_ior: f32, film_thickness_nm: f32) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, vec3<f32>(0.0), 0.0);
+    if !result.open || !(result.angular_ratio > 0.0) { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    let cos_t = cosine / result.angular_ratio;
+    if !(cos_t > 0.0) { result.beam = vec3<f32>(0.0); return result; }
+    result.beam = prism_layer_film_beam_scatter(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, cosine, absorption, scattering, thickness, cos_t);
+    return result;
+}
+
+// Scattering twin of `prism_layer_branch_weight`: the legacy body with a
+// lossless medium, scaled by the collapsed single-scatter response along the
+// macro-normal refracted direction. The `eta == 1` attenuation-only branch
+// becomes the bare collapse, which is what the CPU reference evaluates.
+fn prism_layer_branch_weight_scatter(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, view: bool) -> vec4<f32> {
+    let cos_t = dot(mapped.direction, macro_normal);
+    let lossless = prism_layer_branch_weight(direction, macro_normal, interface_normal, mapped, eta, roughness, vec3<f32>(0.0), 0.0, view);
+    return lossless * vec4<f32>(prism_layer_medium_beam(absorption, scattering, thickness, cos_t), 1.0);
+}
+
+fn prism_layer_film_beam_spectral_scatter(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, cos_t: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec3<f32> {
+    let film = prism_layer_film_spectral(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths, weight_r, weight_g, weight_b);
+    return film.transmittance * prism_layer_medium_beam(absorption, scattering, thickness, cos_t);
+}
+
+// Scattering twin of `prism_layer_map_interface_film_spectral`.
+fn prism_layer_map_interface_film_spectral_scatter(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, incident_ior: f32, film_ior: f32, film_thickness_nm: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, vec3<f32>(0.0), 0.0);
+    if !result.open || !(result.angular_ratio > 0.0) { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    let cos_t = cosine / result.angular_ratio;
+    if !(cos_t > 0.0) { result.beam = vec3<f32>(0.0); return result; }
+    result.beam = prism_layer_film_beam_spectral_scatter(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, cosine, absorption, scattering, thickness, cos_t, wavelengths, weight_r, weight_g, weight_b);
+    return result;
+}
+
+// Scattering twin of `prism_layer_branch_weight_film`.
+fn prism_layer_branch_weight_film_scatter(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, view: bool, incident_ior: f32, film_ior: f32, film_thickness_nm: f32) -> vec4<f32> {
+    let cos_t = dot(mapped.direction, macro_normal);
+    let lossless = prism_layer_branch_weight_film(direction, macro_normal, interface_normal, mapped, eta, roughness, vec3<f32>(0.0), 0.0, view, incident_ior, film_ior, film_thickness_nm);
+    return lossless * vec4<f32>(prism_layer_medium_beam(absorption, scattering, thickness, cos_t), 1.0);
+}
+
+// Scattering twin of `prism_layer_branch_weight_film_spectral`.
+fn prism_layer_branch_weight_film_spectral_scatter(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, view: bool, incident_ior: f32, film_ior: f32, film_thickness_nm: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec4<f32> {
+    let cos_t = dot(mapped.direction, macro_normal);
+    let lossless = prism_layer_branch_weight_film_spectral(direction, macro_normal, interface_normal, mapped, eta, roughness, vec3<f32>(0.0), 0.0, view, incident_ior, film_ior, film_thickness_nm, wavelengths, weight_r, weight_g, weight_b);
+    return lossless * vec4<f32>(prism_layer_medium_beam(absorption, scattering, thickness, cos_t), 1.0);
+}
+
 // CPU `lobe_table` for one layer (16 cosine nodes): `lobe_average(profile,
 // (node+0.5)/16, roughness)` with the fixed 8 quantile x 8 azimuth samples,
 // Smith geometry weighting, linear profile interpolation and [0,1] clamp.

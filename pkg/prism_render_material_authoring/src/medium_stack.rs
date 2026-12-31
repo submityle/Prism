@@ -9,8 +9,19 @@
 //!
 //! This module is the only place where the two representations are translated,
 //! so the absolute-relative conversion, the substrate closure and the
-//! scattering rejection live in one contract instead of being re-derived by
-//! every caller.
+//! scattering contract live in one place instead of being re-derived by every
+//! caller.
+//!
+//! # Scattering
+//!
+//! The runtime medium IR carries one scalar **isotropic** single-scattering
+//! coefficient per layer, so a scattering absolute layer lowers instead of
+//! being rejected: `sigma_s` collapses to its channel mean and the layer keeps
+//! the [`MediumModel::SingleScatter`] capability tier. Two limits stay explicit
+//! rather than silent: oriented scattering (`g != 0`) is rejected with
+//! [`MediumStackLoweringError::AnisotropicScatteringUnsupported`], and the
+//! chromatic split of a non-grey `sigma_s` is not recoverable by the reverse
+//! conversion, which reconstructs a grey coefficient.
 //!
 //! # Interface accounting: `N + 1` layer specs for `N` media
 //!
@@ -94,7 +105,8 @@
 use prism_render_material::medium_stack::{
     MediumLayer, MediumStack, MediumStackError, MediumSubstrate,
 };
-use prism_render_material::{ExteriorMedium, EXTERIOR_IOR_TOLERANCE};
+use prism_render_material::optical::{MediumModel, MediumScattering};
+use prism_render_material::{ExteriorMedium, InvalidValueReason, EXTERIOR_IOR_TOLERANCE};
 
 use crate::layer_stack::{LayerSpec, LayerStack, LayerStackError, SurfaceIdentity};
 
@@ -143,6 +155,7 @@ pub struct LoweredMediumStack {
     layer_stack: LayerStack,
     interfaces: Vec<LoweredInterface>,
     substrate_surface: SurfaceIdentity,
+    medium_model: MediumModel,
 }
 
 impl LoweredMediumStack {
@@ -164,6 +177,16 @@ impl LoweredMediumStack {
         self.substrate_surface
     }
 
+    /// Host-side medium capability tier the lowered stack requires.
+    ///
+    /// [`MediumModel::AbsorptionOnly`] when every layer is purely absorbing, so
+    /// historical stacks keep their exact capability record;
+    /// [`MediumModel::SingleScatter`] as soon as one layer scatters isotropically.
+    #[must_use]
+    pub const fn medium_model(&self) -> MediumModel {
+        self.medium_model
+    }
+
     /// Consumes the lowering and returns just the runtime stack.
     #[must_use]
     pub fn into_layer_stack(self) -> LayerStack {
@@ -182,12 +205,30 @@ pub enum MediumStackLoweringError {
         /// Supplied count.
         found: usize,
     },
-    /// A layer scatters, which a layer stack cannot represent.
-    ScatteringUnsupported {
+    /// A layer requests *oriented* scattering, which the runtime layer stack
+    /// cannot represent.
+    ///
+    /// The runtime medium model is isotropic single scattering only (`g == 0`).
+    /// Isotropic scattering lowers; an anisotropic request is rejected
+    /// explicitly rather than silently approximated as isotropic, because a
+    /// forward-peaked phase function changes the transmitted lobe far more than
+    /// the collapsed isotropic share it would be replaced with.
+    AnisotropicScatteringUnsupported {
         /// Incident-to-substrate layer index.
         layer: usize,
-        /// Rejected scattering coefficient, inverse metres.
-        sigma_s: [f32; 3],
+        /// Rejected phase anisotropy `g`.
+        anisotropy: f32,
+    },
+    /// A layer's scattering coefficient is outside the medium contract.
+    ///
+    /// [`MediumLayer`] validates its own coefficients, so this is a guard for
+    /// producers that bypass that validation rather than a value an authored
+    /// stack can reach.
+    InvalidScattering {
+        /// Incident-to-substrate layer index.
+        layer: usize,
+        /// Reason the coefficient was rejected.
+        reason: InvalidValueReason,
     },
     /// The runtime stack rejected one of the translated layers.
     LayerStack(LayerStackError),
@@ -200,9 +241,14 @@ impl core::fmt::Display for MediumStackLoweringError {
                 formatter,
                 "medium stack lowering needs {expected} surface identities, found {found}"
             ),
-            Self::ScatteringUnsupported { layer, sigma_s } => write!(
+            Self::InvalidScattering { layer, reason } => write!(
                 formatter,
-                "medium layer {layer} scatters ({sigma_s:?}); a layer stack cannot represent it"
+                "medium layer {layer} has an invalid scattering coefficient: {reason:?}"
+            ),
+            Self::AnisotropicScatteringUnsupported { layer, anisotropy } => write!(
+                formatter,
+                "medium layer {layer} requests anisotropic scattering (g = {anisotropy}); \
+                 the runtime layer stack models isotropic (g == 0) single scattering only"
             ),
             Self::LayerStack(error) => {
                 write!(formatter, "layer stack rejected the translation: {error:?}")
@@ -296,14 +342,6 @@ pub fn lower_medium_stack(
             found: surfaces.len(),
         });
     }
-    for (index, layer) in layers.iter().enumerate() {
-        if !layer.is_non_scattering() {
-            return Err(MediumStackLoweringError::ScatteringUnsupported {
-                layer: index,
-                sigma_s: layer.sigma_s(),
-            });
-        }
-    }
     // `surfaces.len() == layers.len() + 1 >= 1`, so the substrate closure is always
     // present; it is also the marker spec's own surface (see the module docs).
     let substrate_surface = surfaces[layers.len()];
@@ -317,7 +355,7 @@ pub fn lower_medium_stack(
     for (index, layer) in layers.iter().enumerate() {
         let transmitted_ior = layer.ior();
         let id = format!("{MEDIUM_LAYER_ID_PREFIX}{index}");
-        let spec = LayerSpec::new(
+        let mut spec = LayerSpec::new(
             id.clone(),
             surfaces[index],
             incident_ior,
@@ -326,6 +364,22 @@ pub fn lower_medium_stack(
             layer.thickness(),
         )
         .map_err(MediumStackLoweringError::LayerStack)?;
+        // The runtime medium IR carries one scalar isotropic coefficient, so a
+        // chromatic `sigma_s` collapses to its channel mean. That is exact for a
+        // grey medium (the common case) and a documented approximation
+        // otherwise: the collapsed term redistributes the in-scattered share per
+        // channel by `sigma_s / sigma_t`, so a medium that scatters blue much
+        // more than red loses that split but keeps its total energy.
+        if !layer.is_non_scattering() {
+            let sigma_s = layer.sigma_s();
+            let mean = (sigma_s[0] + sigma_s[1] + sigma_s[2]) / 3.0;
+            let scattering = MediumScattering::isotropic(mean)
+                .map_err(|reason| MediumStackLoweringError::InvalidScattering {
+                    layer: index,
+                    reason,
+                })?;
+            spec.set_medium_scattering(Some(scattering));
+        }
         lowered
             .add_bottom_layer(spec)
             .map_err(MediumStackLoweringError::LayerStack)?;
@@ -359,10 +413,16 @@ pub fn lower_medium_stack(
             layer_id: SUBSTRATE_INTERFACE_ID.to_owned(),
         });
     }
+    let medium_model = if layers.iter().any(|layer| !layer.is_non_scattering()) {
+        MediumModel::SingleScatter
+    } else {
+        MediumModel::AbsorptionOnly
+    };
     Ok(LoweredMediumStack {
         layer_stack: lowered,
         interfaces,
         substrate_surface,
+        medium_model,
     })
 }
 
@@ -382,7 +442,8 @@ impl LayerStack {
     /// and must carry an empty medium. Absolute indices are re-derived along the
     /// chain and every link is checked against [`EXTERIOR_IOR_TOLERANCE`]; a broken
     /// link is a typed error rather than a silent substitution. Scattering
-    /// coefficients are reconstructed as zero (a layer stack has none), and
+    /// coefficients are reconstructed as the layer's scalar isotropic value
+    /// replicated across channels (a layer stack has no chromatic split), and
     /// roughness/anisotropy/film parameters are not representable as medium
     /// parameters.
     pub fn to_medium_stack(&self) -> Result<MediumStack, LayerStackMediumError> {
@@ -434,7 +495,15 @@ impl LayerStack {
         for spec in &layers[..layers.len() - 1] {
             let (_, eta_b) = spec.interface();
             let (absorption, thickness) = spec.medium();
-            let layer = MediumLayer::new(eta_b, absorption, [0.0; 3], thickness)
+            // The runtime stack stores one scalar isotropic coefficient, so the
+            // absolute reconstruction is grey in `sigma_s` by construction. A
+            // chromatic absolute stack that was lowered collapses to its channel
+            // mean and cannot be recovered here; that loss is documented on
+            // [`lower_medium_stack`].
+            let sigma_s = spec
+                .medium_scattering()
+                .map_or(0.0, |scattering| scattering.sigma_s());
+            let layer = MediumLayer::new(eta_b, absorption, [sigma_s; 3], thickness)
                 .map_err(LayerStackMediumError::MediumStack)?;
             stack
                 .push(layer)

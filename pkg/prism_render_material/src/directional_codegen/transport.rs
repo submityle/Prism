@@ -21,6 +21,8 @@ struct OpticsLayer {
     interface: usize,
     medium: usize,
     rough_capable: bool,
+    /// Whether this layer's medium carries a non-zero scattering coefficient.
+    scattering: bool,
 }
 
 pub(super) fn emit_transport_with(
@@ -175,15 +177,48 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
             .map(|l| format!("layer_thickness{}", l.medium))
             .collect(),
     );
+    // A scattering stack needs the extra per-layer scattering register and the
+    // collapsed single-scatter Beer term; an absorption-only stack keeps the
+    // historic array set, body text and therefore bytes exactly.
+    let any_scatter = layers.iter().any(|l| l.scattering);
+    if any_scatter {
+        let s_list = join(
+            layers
+                .iter()
+                .map(|l| {
+                    if l.scattering {
+                        format!("layer_sct{}", l.medium)
+                    } else {
+                        "0.0".to_string()
+                    }
+                })
+                .collect(),
+        );
+        out.push_str(&format!(
+            "let layer_ol_s=array<f32,{count}>({s_list});\n"
+        ));
+    }
     out.push_str(&format!(
         "let layer_ol_n=array<vec3<f32>,{count}>({n_list});\nlet layer_ol_e=array<f32,{count}>({e_list});\nlet layer_ol_r=array<f32,{count}>({r_list});\nlet layer_ol_a=array<vec3<f32>,{count}>({a_list});\nlet layer_ol_t=array<f32,{count}>({t_list});\nvar layer_ol_p=array<vec3<f32>,64>();\nvar layer_ol_rf=array<vec3<f32>,{count}>();\nvar layer_ol_esc=array<vec3<f32>,{count}>();\nvar layer_ol_df=array<f32,{count}>();\nfor(var layer_oi=0u; layer_oi<{count}u; layer_oi+=1u) {{\n",
     ));
-    out.push_str("let layer_on=layer_ol_n[layer_oi]; let layer_oe=layer_ol_e[layer_oi]; let layer_or=layer_ol_r[layer_oi]; let layer_oa=layer_ol_a[layer_oi]; let layer_ot=layer_ol_t[layer_oi];\nif(!(layer_oe>0.0) || !prism_optical_finite(layer_oe)) { continue; }\n");
+    out.push_str("let layer_on=layer_ol_n[layer_oi]; let layer_oe=layer_ol_e[layer_oi]; let layer_or=layer_ol_r[layer_oi]; let layer_oa=layer_ol_a[layer_oi]; let layer_ot=layer_ol_t[layer_oi];");
+    if any_scatter {
+        out.push_str(" let layer_os=layer_ol_s[layer_oi];");
+    }
+    out.push_str("\nif(!(layer_oe>0.0) || !prism_optical_finite(layer_oe)) { continue; }\n");
     out.push_str("let layer_otg=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_on.z)>=0.9),layer_on));\n");
     if any_rough {
         out.push_str("let layer_omt=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_on.z)>=0.999),layer_on)); let layer_omb=cross(layer_on,layer_omt);\nlet layer_osa=clamp(layer_or,0.0,1.0); let layer_osa2=layer_osa*layer_osa; let layer_oma=max(layer_osa2,1.0e-4); let layer_omd=layer_oma*layer_oma-1.0;\n");
     }
-    out.push_str("var layer_ol_e0=0.0; var layer_ol_rfv=vec3<f32>(0.0); var layer_ol_escv=vec3<f32>(0.0);\nfor(var layer_qi=0u; layer_qi<32u; layer_qi+=1u) {\nlet layer_q2=layer_qi & 15u; let layer_qfirst=layer_q2<8u; let layer_qprof=layer_qi>=16u; let layer_qf=(f32(layer_q2 & 7u)+0.5)*0.125;\nlet layer_qcrit=sqrt(max(0.0,1.0-1.0/(layer_oe*layer_oe))); let layer_qlow=max(0.0,1.0-layer_oe*layer_oe);\nlet layer_qcq=select(sqrt(max(0.0,1.0-(1.0-(layer_qlow+(1.0-layer_qlow)*layer_qf))/(layer_oe*layer_oe))),layer_qcrit*sqrt(layer_qf),layer_qfirst && !layer_qprof);\nlet layer_qc=select(layer_qcq,(f32(layer_q2)+0.5)*0.0625,layer_qprof);\nlet layer_qw=select(select((1.0-layer_qlow)/(8.0*layer_oe*layer_oe),select(0.0,layer_qcrit*layer_qcrit*0.125,layer_oe>1.0),layer_qfirst),0.0,layer_qprof);\nlet layer_qd=layer_oa*layer_ot;\nlet layer_qat1=select(vec3<f32>(1.0),exp(-layer_qd/max(layer_qc,1.0e-6)),layer_qd>vec3<f32>(0.0));\nlet layer_qat2=select(vec3<f32>(1.0),exp(-2.0*layer_qd/max(layer_qc,1.0e-6)),layer_qd>vec3<f32>(0.0));\n");
+    out.push_str("var layer_ol_e0=0.0; var layer_ol_rfv=vec3<f32>(0.0); var layer_ol_escv=vec3<f32>(0.0);\nfor(var layer_qi=0u; layer_qi<32u; layer_qi+=1u) {\nlet layer_q2=layer_qi & 15u; let layer_qfirst=layer_q2<8u; let layer_qprof=layer_qi>=16u; let layer_qf=(f32(layer_q2 & 7u)+0.5)*0.125;\nlet layer_qcrit=sqrt(max(0.0,1.0-1.0/(layer_oe*layer_oe))); let layer_qlow=max(0.0,1.0-layer_oe*layer_oe);\nlet layer_qcq=select(sqrt(max(0.0,1.0-(1.0-(layer_qlow+(1.0-layer_qlow)*layer_qf))/(layer_oe*layer_oe))),layer_qcrit*sqrt(layer_qf),layer_qfirst && !layer_qprof);\nlet layer_qc=select(layer_qcq,(f32(layer_q2)+0.5)*0.0625,layer_qprof);\nlet layer_qw=select(select((1.0-layer_qlow)/(8.0*layer_oe*layer_oe),select(0.0,layer_qcrit*layer_qcrit*0.125,layer_oe>1.0),layer_qfirst),0.0,layer_qprof);\n");
+    if any_scatter {
+        // Collapsed single scatter: the transmitted share decays with the total
+        // extinction while the scattered share is folded back into the
+        // straight-through lobe by its isotropic (Lambertian) equivalent.
+        out.push_str("let layer_qd=(layer_oa+vec3<f32>(layer_os))*layer_ot;\nlet layer_qat1=prism_layer_medium_beam(layer_oa,layer_os,layer_ot,layer_qc);\nlet layer_qat2=prism_layer_medium_beam_twice(layer_oa,layer_os,layer_ot,layer_qc);\n");
+    } else {
+        out.push_str("let layer_qd=layer_oa*layer_ot;\nlet layer_qat1=select(vec3<f32>(1.0),exp(-layer_qd/max(layer_qc,1.0e-6)),layer_qd>vec3<f32>(0.0));\nlet layer_qat2=select(vec3<f32>(1.0),exp(-2.0*layer_qd/max(layer_qc,1.0e-6)),layer_qd>vec3<f32>(0.0));\n");
+    }
     out.push_str(&reflectance_wgsl("layer_qc", "q", any_rough));
     out.push_str("if(layer_qprof) { layer_ol_p[layer_oi*16u+layer_q2]=vec3<f32>(layer_refq)*layer_qat2; } else { layer_ol_e0=layer_ol_e0+layer_qw*layer_refq; layer_ol_rfv=layer_ol_rfv+vec3<f32>(layer_qw*layer_refq)*layer_qat2; layer_ol_escv=layer_ol_escv+vec3<f32>(layer_qw*(1.0-layer_refq))*layer_qat1; }\n}\n");
     out.push_str("layer_ol_rf[layer_oi]=clamp(layer_ol_rfv,vec3<f32>(0.0),vec3<f32>(0.999));\nlayer_ol_esc[layer_oi]=clamp(layer_ol_escv,vec3<f32>(0.0),vec3<f32>(1.0));\nlayer_ol_df[layer_oi]=clamp(1.0-layer_oe*layer_oe*(1.0-layer_ol_e0),0.0,1.0);\n}\n");
@@ -274,6 +309,12 @@ struct LayerInfo {
     /// legacy bytes: a glinted interface is the only one that pays for the
     /// narrowed second sub-lobe.
     glint: Option<InterfaceGlint>,
+    /// The layer's medium carries a single-scattering coefficient. A scattering
+    /// medium swaps the `absorption, thickness` argument pair for
+    /// `absorption, scattering, thickness` and the absorption-only helpers for
+    /// their `_scatter` siblings; a purely absorbing medium (the historic case)
+    /// keeps the legacy bytes.
+    scattering: bool,
 }
 
 /// View-side value of one `(source, scope)` transport node: emission and the
@@ -363,17 +404,25 @@ fn resolve_layers(
             } else {
                 None
             };
+            // Scattering is immutable medium metadata, filtered down to the
+            // non-zero entries by the optical IR, so one boolean decides the
+            // emitted helper family for every occurrence of this medium.
+            let medium_index = indices[&medium];
+            let scattering = program
+                .medium_scattering(program.nodes()[medium_index].id)
+                .is_some();
             layers.push(LayerInfo {
                 node: i,
                 top: indices[&top],
                 interface: indices[&interface],
-                medium: indices[&medium],
+                medium: medium_index,
                 bottom: indices[&bottom],
                 rough_capable,
                 branches,
                 anisotropy,
                 film,
                 glint,
+                scattering,
             });
         }
     }
@@ -447,6 +496,7 @@ fn emit_dag_transport(
                 interface: layer.interface,
                 medium: layer.medium,
                 rough_capable: layer.rough_capable,
+                scattering: layer.scattering,
             })
             .collect();
         emit_optics_block(out, &optics, any_rough);
@@ -588,20 +638,39 @@ impl<'a> DagEmitter<'a> {
     /// WGSL mapping helper of one interface: the film family when the interface
     /// carries a film, and the spectral film family when the body was compiled
     /// in spectral mode.
-    fn map_helper(&self, film: bool) -> &'static str {
-        match (film, self.spectrum.is_spectral()) {
-            (false, _) => "prism_layer_map_interface",
-            (true, false) => "prism_layer_map_interface_film",
-            (true, true) => "prism_layer_map_interface_film_spectral",
+    fn map_helper(&self, film: bool, scattering: bool) -> &'static str {
+        match (film, self.spectrum.is_spectral(), scattering) {
+            (false, _, false) => "prism_layer_map_interface",
+            (false, _, true) => "prism_layer_map_interface_scatter",
+            (true, false, false) => "prism_layer_map_interface_film",
+            (true, true, false) => "prism_layer_map_interface_film_spectral",
+            (true, false, true) => "prism_layer_map_interface_film_scatter",
+            (true, true, true) => "prism_layer_map_interface_film_spectral_scatter",
         }
     }
 
     /// WGSL branch-weight helper of one interface, mirroring [`Self::map_helper`].
-    fn weight_helper(&self, film: bool) -> &'static str {
-        match (film, self.spectrum.is_spectral()) {
-            (false, _) => "prism_layer_branch_weight",
-            (true, false) => "prism_layer_branch_weight_film",
-            (true, true) => "prism_layer_branch_weight_film_spectral",
+    fn weight_helper(&self, film: bool, scattering: bool) -> &'static str {
+        match (film, self.spectrum.is_spectral(), scattering) {
+            (false, _, false) => "prism_layer_branch_weight",
+            (false, _, true) => "prism_layer_branch_weight_scatter",
+            (true, false, false) => "prism_layer_branch_weight_film",
+            (true, true, false) => "prism_layer_branch_weight_film_spectral",
+            (true, false, true) => "prism_layer_branch_weight_film_scatter",
+            (true, true, true) => "prism_layer_branch_weight_film_spectral_scatter",
+        }
+    }
+
+    /// Emitted medium argument list of one layer: `absorption, scattering,
+    /// thickness` for a scattering medium and `absorption, thickness` for a
+    /// purely absorbing one, which is what keeps every absorption-only stack
+    /// byte-identical.
+    fn medium_args(&self, layer: &LayerInfo) -> String {
+        let m = layer.medium;
+        if layer.scattering {
+            format!("layer_abs{m},layer_sct{m},layer_thickness{m}")
+        } else {
+            format!("layer_abs{m},layer_thickness{m}")
         }
     }
 
@@ -832,7 +901,8 @@ impl<'a> DagEmitter<'a> {
         child: usize,
         layer: &LayerInfo,
     ) {
-        let (n, j, m) = (layer.top, layer.interface, layer.medium);
+        let (n, j, _m) = (layer.top, layer.interface, layer.medium);
+        let medium = self.medium_args(layer);
         let parent_ray = self.view_ray(parent);
         let parent_open = self.view_open(parent);
         let roughness = if layer.rough_capable {
@@ -845,12 +915,12 @@ impl<'a> DagEmitter<'a> {
         // baked film literals; the film-free names and empty extra arguments keep
         // every existing stack byte-identical, and the spectral family only
         // appears when the body was compiled in spectral mode.
-        let map = self.map_helper(layer.film);
-        let weight = self.weight_helper(layer.film);
+        let map = self.map_helper(layer.film, layer.scattering);
+        let weight = self.weight_helper(layer.film, layer.scattering);
         let extra = self.film_extra(layer.film, j);
         if layer.branches <= 1 {
-            out.push_str(&format!("let layer_vm{child}={map}({parent_ray},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
-            out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_n{n},layer_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_so{child}=layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n"));
+            out.push_str(&format!("let layer_vm{child}={map}({parent_ray},layer_n{n},layer_eta{j},{medium}{extra}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
+            out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_n{n},layer_vm{child},layer_eta{j},{roughness},{medium},true{extra}); let layer_so{child}=layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n"));
         } else {
             let node = layer.node;
             let local = format!("layer_loc{child}");
@@ -916,8 +986,8 @@ impl<'a> DagEmitter<'a> {
             // azimuth table stays the shared bit-reversed sequence.
             let u1 = self.lobe_u1(&layer, &format!("layer_b{child}"));
             out.push_str(&format!("let layer_u1{child}={u1}; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_fr{j}>1.0e-6) {{ {lobe} layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
-            out.push_str(&format!("let layer_vm{child}={map}({parent_ray},layer_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
-            out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},{weight_roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
+            out.push_str(&format!("let layer_vm{child}={map}({parent_ray},layer_hn{child},layer_eta{j},{medium}{extra}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
+            out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},{weight_roughness},{medium},true{extra}); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
     }
 
@@ -1153,7 +1223,8 @@ impl<'a> DagEmitter<'a> {
         child: usize,
         layer: &LayerInfo,
     ) {
-        let (n, j, m) = (layer.top, layer.interface, layer.medium);
+        let (n, j, _m) = (layer.top, layer.interface, layer.medium);
+        let medium = self.medium_args(layer);
         let parent_view = self.light_view(parent);
         let parent_view_open = self.light_view_open(parent);
         let parent_ray = self.light_ray(parent);
@@ -1177,12 +1248,12 @@ impl<'a> DagEmitter<'a> {
         // Exactly like the view pass: the film helper family and its extra
         // absolute-index/film arguments replace the Fresnel ones only when the
         // interface actually carries a film.
-        let map = self.map_helper(layer.film);
-        let weight = self.weight_helper(layer.film);
+        let map = self.map_helper(layer.film, layer.scattering);
+        let weight = self.weight_helper(layer.film, layer.scattering);
         let extra = self.film_extra(layer.film, j);
         if layer.branches <= 1 {
-            out.push_str(&format!("let layer_l_vm{child}={map}({parent_view},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}={map}({parent_ray}.direction,layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
-            out.push_str(&format!("let layer_l_wv{child}={weight}({parent_view},layer_n{n},layer_n{n},layer_l_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_l_wl{child}={weight}({parent_ray}.direction,layer_n{n},layer_n{n},layer_l_lm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},false{extra}); let layer_l_so{child}=layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n"));
+            out.push_str(&format!("let layer_l_vm{child}={map}({parent_view},layer_n{n},layer_eta{j},{medium}{extra}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}={map}({parent_ray}.direction,layer_n{n},layer_eta{j},{medium}{extra}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
+            out.push_str(&format!("let layer_l_wv{child}={weight}({parent_view},layer_n{n},layer_n{n},layer_l_vm{child},layer_eta{j},{roughness},{medium},true{extra}); let layer_l_wl{child}={weight}({parent_ray}.direction,layer_n{n},layer_n{n},layer_l_lm{child},layer_eta{j},{roughness},{medium},false{extra}); let layer_l_so{child}=layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n"));
         } else {
             let node = layer.node;
             let local = format!("layer_l_loc{child}");
@@ -1228,8 +1299,8 @@ impl<'a> DagEmitter<'a> {
             // light branch with the same index sample the same half vector.
             let u1 = self.lobe_u1(layer, &format!("layer_lb{child}"));
             out.push_str(&format!("let layer_l_u{child}={u1}; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_fr{j}>1.0e-6) {{ {lobe} let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
-            out.push_str(&format!("let layer_l_vm{child}={map}({parent_view},layer_l_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}={map}({parent_ray}.direction,layer_hln{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
-            out.push_str(&format!("let layer_l_wv{child}={weight}({parent_view},layer_n{n},layer_l_hn{child},layer_l_vm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_l_wl{child}={weight}({parent_ray}.direction,layer_n{n},layer_hln{child},layer_l_lm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},false{extra}); let layer_l_so{child}={}*layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n", self.branch_weight_name(child)));
+            out.push_str(&format!("let layer_l_vm{child}={map}({parent_view},layer_l_hn{child},layer_eta{j},{medium}{extra}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}={map}({parent_ray}.direction,layer_hln{child},layer_eta{j},{medium}{extra}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
+            out.push_str(&format!("let layer_l_wv{child}={weight}({parent_view},layer_n{n},layer_l_hn{child},layer_l_vm{child},layer_eta{j},{view_weight_roughness},{medium},true{extra}); let layer_l_wl{child}={weight}({parent_ray}.direction,layer_n{n},layer_hln{child},layer_l_lm{child},layer_eta{j},{view_weight_roughness},{medium},false{extra}); let layer_l_so{child}={}*layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
     }
 }

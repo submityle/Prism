@@ -10,6 +10,7 @@ use prism_render_architecture::reference_pt::Vec3;
 use prism_render_material::medium_stack::{
     MediumLayer, MediumStack, MediumSubstrate, MAX_MEDIUM_STACK_LAYERS,
 };
+use prism_render_material::optical::MediumModel;
 use prism_render_material::{
     directional_parameters::DirectionalParameterBlock, ClosureSchemaId, ExteriorMedium,
     OpticalNodeId, OpticalProgram, EXTERIOR_IOR_TOLERANCE,
@@ -383,24 +384,29 @@ fn transmissive_and_opaque_substrates_close_the_chain_differently() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn scattering_is_rejected_exactly_and_only_above_zero() {
+fn isotropic_scattering_lowers_instead_of_being_rejected() {
+    // A scattering medium now lowers. The runtime medium IR carries one scalar
+    // isotropic coefficient per layer, so a chromatic `sigma_s` collapses to its
+    // channel mean; the capability tier records that the stack needs the
+    // single-scatter medium model.
     let mut scattering = MediumStack::new("smoke", exterior(1.0), MediumSubstrate::Transmissive)
         .expect("valid stack");
-    let layer = MediumLayer::new(1.0, [0.1; 3], [0.0, 1.0e-30, 0.0], 0.5).expect("layer");
+    let layer = MediumLayer::new(1.0, [0.1; 3], [0.0, 3.0, 0.0], 0.5).expect("layer");
     assert!(!layer.is_non_scattering());
     scattering.push(layer).expect("appended");
-    let error = lower_medium_stack(&scattering, &surfaces(1)).expect_err("scattering");
-    assert_eq!(
-        error,
-        MediumStackLoweringError::ScatteringUnsupported {
-            layer: 0,
-            sigma_s: [0.0, 1.0e-30, 0.0],
-        }
-    );
-    assert!(error.to_string().contains("scatters"));
+    let lowered = lower_medium_stack(&scattering, &surfaces(1)).expect("scattering lowers");
+    assert_eq!(lowered.medium_model(), MediumModel::SingleScatter);
+    let medium_layer = &lowered.layer_stack().layers()[0];
+    assert_eq!(medium_layer.medium(), ([0.1; 3], 0.5));
+    let carried = medium_layer.medium_scattering().expect("scattering carried");
+    assert_eq!(carried.sigma_s(), 1.0);
+    assert_eq!(carried.g(), 0.0, "the runtime model is isotropic");
+    // The lowered stack is byte-identical in every other respect: the interface
+    // accounting is untouched.
+    assert_eq!(lowered.interfaces()[0].interface(), (1.0, 1.0));
 
-    // Exactly zero in every channel is the accepted identity, so an
-    // absorption-only stack still lowers.
+    // Exactly zero in every channel stays absorption-only, keeps the legacy
+    // medium node and reports the legacy capability tier.
     let mut absorbing = MediumStack::new("glass", exterior(1.0), MediumSubstrate::Transmissive)
         .expect("valid stack");
     let layer = MediumLayer::new(1.5, [0.2; 3], [0.0; 3], 0.01).expect("layer");
@@ -408,23 +414,34 @@ fn scattering_is_rejected_exactly_and_only_above_zero() {
     absorbing.push(layer).expect("appended");
     let lowered = lower_medium_stack(&absorbing, &surfaces(1)).expect("lowered");
     assert_eq!(lowered.layer_stack().layer_count(), 2);
+    assert_eq!(lowered.medium_model(), MediumModel::AbsorptionOnly);
+    assert!(lowered.layer_stack().layers()[0]
+        .medium_scattering()
+        .is_none());
 
-    // A scattering layer deeper in the stack reports its own index.
+    // A scattering layer deeper in the stack carries its own coefficient and no
+    // other layer gains one.
     let mut deep = MediumStack::new("skin", exterior(1.0), MediumSubstrate::Transmissive)
         .expect("valid stack");
     deep.push(MediumLayer::new(1.4, [0.1; 3], [0.0; 3], 0.01).expect("layer"))
         .expect("appended");
     deep.push(MediumLayer::new(1.3, [0.1; 3], [0.5, 0.0, 0.0], 0.01).expect("layer"))
         .expect("appended");
+    let lowered = lower_medium_stack(&deep, &surfaces(2)).expect("lowered");
+    assert_eq!(lowered.medium_model(), MediumModel::SingleScatter);
+    assert!(lowered.layer_stack().layers()[0]
+        .medium_scattering()
+        .is_none());
     assert_eq!(
-        lower_medium_stack(&deep, &surfaces(2)).expect_err("scattering"),
-        MediumStackLoweringError::ScatteringUnsupported {
-            layer: 1,
-            sigma_s: [0.5, 0.0, 0.0],
-        }
+        lowered.layer_stack().layers()[1]
+            .medium_scattering()
+            .expect("carried")
+            .sigma_s(),
+        0.5 / 3.0
     );
 
-    // The reference slab agrees about what is analytic.
+    // The reference slab still refuses to call scattering analytic: the runtime
+    // model is an approximation, not an analytic reference.
     assert!(SlabMedium::new(SlabMediumConfig {
         sigma_a: Vec3::new(0.1, 0.1, 0.1),
         sigma_s: Vec3::new(0.0, 1.0e-30, 0.0),

@@ -611,6 +611,122 @@ impl Default for InterfaceGlint {
     }
 }
 
+/// Isotropic single-scattering metadata of a homogeneous medium.
+///
+/// A medium node is otherwise a pure absorber: it attenuates the transported
+/// radiance by `exp(-sigma_a * d / cos)` and never re-emits. Scattering adds a
+/// scalar scattering coefficient on top of the per-channel absorption, which
+/// turns the medium into a *single-scatter* participant. This is a real-time
+/// approximation, not a stochastic random walk: see
+/// [`MediumModel`] and the layered transport for the exact energy model and its
+/// validity bounds.
+///
+/// Only isotropic scattering is representable in this revision. `g` is stored
+/// (and hashed) so a future anisotropic model cannot silently reuse a program
+/// hash, but [`Self::new`] rejects anything but `g == 0` with
+/// [`InvalidValueReason::UnsupportedScatteringAnisotropy`]: the emitted
+/// transport has no phase function to steer, so accepting `g != 0` would be a
+/// silent approximation of a different model.
+///
+/// Scattering is compile-time program metadata, not a runtime override: every
+/// medium parameter word is already in use. It only participates in the
+/// program hash when `sigma_s > 0` (marker `0xF6`, see [`hash_program`]), so
+/// purely absorbing programs stay byte-identical.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediumScattering {
+    sigma_s: f32,
+    g: f32,
+}
+
+impl MediumScattering {
+    /// No scattering: the historical absorption-only medium.
+    pub const NONE: Self = Self { sigma_s: 0.0, g: 0.0 };
+
+    /// Creates validated isotropic scattering.
+    ///
+    /// `sigma_s` must be finite and non-negative. `g` must be finite and zero;
+    /// anisotropic scattering is rejected rather than approximated.
+    pub fn new(sigma_s: f32, g: f32) -> Result<Self, InvalidValueReason> {
+        if !sigma_s.is_finite() || !g.is_finite() {
+            return Err(InvalidValueReason::NonFinite);
+        }
+        if sigma_s < 0.0 {
+            return Err(InvalidValueReason::Negative);
+        }
+        if g != 0.0 {
+            return Err(InvalidValueReason::UnsupportedScatteringAnisotropy);
+        }
+        Ok(Self { sigma_s, g })
+    }
+
+    /// Creates validated isotropic scattering from a scalar coefficient.
+    pub fn isotropic(sigma_s: f32) -> Result<Self, InvalidValueReason> {
+        Self::new(sigma_s, 0.0)
+    }
+
+    /// Returns the scalar scattering coefficient `sigma_s`.
+    pub const fn sigma_s(self) -> f32 {
+        self.sigma_s
+    }
+
+    /// Returns the Henyey-Greenstein anisotropy, always `0` in this revision.
+    pub const fn g(self) -> f32 {
+        self.g
+    }
+
+    /// Returns whether this metadata names the absorption-only medium exactly.
+    ///
+    /// `sigma_s == 0` is the historical medium: it is never stored, so such a
+    /// program keeps the exact byte stream (and hash) it had before scattering
+    /// existed.
+    pub fn is_none(self) -> bool {
+        self.sigma_s == 0.0
+    }
+}
+
+impl Default for MediumScattering {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+/// Which transport model a medium node is compiled with.
+///
+/// This is the host-side capability tier of a medium: it is queryable so a
+/// caller (budget negotiation, layer-stack preview, diagnostic) can tell a
+/// purely absorbing medium from one that carries the single-scatter
+/// approximation without inspecting the generated source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MediumModel {
+    /// `sigma_s == 0`: Beer-Lambert attenuation of the direct transmission.
+    AbsorptionOnly,
+    /// `sigma_s > 0`: the direct beam is attenuated by `sigma_a + sigma_s` and
+    /// the single-scattered fraction is re-emitted isotropically into the
+    /// transmission lobe.
+    SingleScatter,
+}
+
+impl MediumModel {
+    /// Classifies a medium by its authored scattering metadata.
+    pub fn of(scattering: Option<MediumScattering>) -> Self {
+        match scattering {
+            Some(scattering) if !scattering.is_none() => Self::SingleScatter,
+            _ => Self::AbsorptionOnly,
+        }
+    }
+
+    /// Returns `true` for [`Self::SingleScatter`].
+    pub const fn is_single_scatter(self) -> bool {
+        matches!(self, Self::SingleScatter)
+    }
+}
+
+impl Default for MediumModel {
+    fn default() -> Self {
+        Self::AbsorptionOnly
+    }
+}
+
 /// Wraps a finite rotation into `(-PI, PI]`.
 ///
 /// A zero-anisotropy interface never stores a rotation, so wrapping can never
@@ -637,6 +753,7 @@ pub struct OpticalGraph {
     interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
+    medium_scattering: BTreeMap<OpticalNodeId, MediumScattering>,
     exterior: Option<ExteriorMedium>,
 }
 
@@ -647,6 +764,7 @@ impl OpticalGraph {
         Self::new_with_metadata(
             nodes,
             root,
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
@@ -667,6 +785,7 @@ impl OpticalGraph {
             program.interface_anisotropy.clone(),
             program.interface_glint.clone(),
             program.interface_film.clone(),
+            program.medium_scattering.clone(),
             program.exterior,
         )
     }
@@ -679,6 +798,7 @@ impl OpticalGraph {
         interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
         interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
         interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
+        medium_scattering: BTreeMap<OpticalNodeId, MediumScattering>,
         exterior: Option<ExteriorMedium>,
     ) -> Result<Self, OpticalError> {
         if nodes.is_empty() {
@@ -727,6 +847,24 @@ impl OpticalGraph {
             InterfaceGlint::new(glint.scale, glint.density)
                 .map_err(|reason| invalid(*id, "glint", reason))?;
         }
+        // Scattering is metadata of a *medium* node: it re-emits the energy that
+        // the slab attenuates, so it has no meaning on any other operation.
+        // Values are re-validated here because this is the only door into an
+        // admitted program; anisotropic scattering is rejected explicitly.
+        for (id, scattering) in &medium_scattering {
+            let Some(index) = ids.get(id) else {
+                return Err(OpticalError::MissingRoot(*id));
+            };
+            if !matches!(&nodes[*index].op, OpticalOp::Medium { .. }) {
+                return Err(invalid(
+                    *id,
+                    "scattering",
+                    InvalidValueReason::ScatteringRequiresMedium,
+                ));
+            }
+            MediumScattering::new(scattering.sigma_s, scattering.g)
+                .map_err(|reason| invalid(*id, "scattering", reason))?;
+        }
         // Both attributes name their identity default by *absence*: the builder
         // never stores a zero anisotropy or an identity mixture, and the
         // topology hash writes each of them behind its own marker only when the
@@ -741,6 +879,12 @@ impl OpticalGraph {
             .into_iter()
             .filter(|(_, glint)| !glint.is_identity())
             .collect();
+        // Zero scattering names the absorption-only medium by absence, for the
+        // same reason: `sigma_s == 0` must reproduce the historical hash.
+        let medium_scattering = medium_scattering
+            .into_iter()
+            .filter(|(_, scattering)| !scattering.is_none())
+            .collect();
         Ok(Self {
             nodes,
             root,
@@ -749,6 +893,7 @@ impl OpticalGraph {
             interface_anisotropy,
             interface_glint,
             interface_film,
+            medium_scattering,
             exterior,
         })
     }
@@ -763,6 +908,20 @@ impl OpticalGraph {
     /// zero-thickness film.
     pub fn interface_film(&self, interface: OpticalNodeId) -> Option<ThinFilm> {
         self.interface_film.get(&interface).copied()
+    }
+
+    /// Returns the authored isotropic scattering metadata of a medium node.
+    ///
+    /// `None` means the medium is purely absorbing: the historical
+    /// Beer-Lambert model. A `sigma_s == 0` metadata value is never stored, so
+    /// it is indistinguishable from `None` here as well as in the hash.
+    pub fn medium_scattering(&self, medium: OpticalNodeId) -> Option<MediumScattering> {
+        self.medium_scattering.get(&medium).copied()
+    }
+
+    /// Returns which transport model a medium node is compiled with.
+    pub fn medium_model(&self, medium: OpticalNodeId) -> MediumModel {
+        MediumModel::of(self.medium_scattering(medium))
     }
 
     /// Returns the authored geometric normal variance of a rough-capable
@@ -906,6 +1065,7 @@ impl OpticalGraph {
             &self.interface_anisotropy,
             &self.interface_glint,
             &self.interface_film,
+            &self.medium_scattering,
             self.exterior,
         )?;
         let nodes = topo
@@ -923,6 +1083,7 @@ impl OpticalGraph {
             interface_anisotropy: self.interface_anisotropy.clone(),
             interface_glint: self.interface_glint.clone(),
             interface_film: self.interface_film.clone(),
+            medium_scattering: self.medium_scattering.clone(),
             exterior: self.exterior,
         })
     }
@@ -948,6 +1109,7 @@ pub struct OpticalProgram {
     interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
+    medium_scattering: BTreeMap<OpticalNodeId, MediumScattering>,
     exterior: Option<ExteriorMedium>,
 }
 
@@ -1050,6 +1212,35 @@ impl OpticalProgram {
         self.interface_film.get(&interface).copied()
     }
 
+    /// Returns the authored isotropic scattering of a medium node, or `None`
+    /// when the medium is purely absorbing.
+    ///
+    /// Scattering is a compile-time constant of the program: it is authored by
+    /// [`OpticalGraphBuilder::medium_with_scattering`] and is not overridable by
+    /// runtime optical inputs, because a medium's runtime parameter words carry
+    /// absorption and thickness only.
+    pub fn medium_scattering(&self, medium: OpticalNodeId) -> Option<MediumScattering> {
+        self.medium_scattering.get(&medium).copied()
+    }
+
+    /// Returns which transport model a medium node is compiled with.
+    ///
+    /// This is the host-side capability tier of the medium: [`MediumModel`]
+    /// is what a budget negotiation or a layer-stack preview reads instead of
+    /// inspecting the generated source.
+    pub fn medium_model(&self, medium: OpticalNodeId) -> MediumModel {
+        MediumModel::of(self.medium_scattering(medium))
+    }
+
+    /// Returns whether any medium of this program carries scattering.
+    ///
+    /// The absorption-only fast path is the default and must stay byte
+    /// identical, so code generation asks this once instead of probing every
+    /// node.
+    pub fn has_scattering(&self) -> bool {
+        !self.medium_scattering.is_empty()
+    }
+
     /// Returns the declared exterior medium, if any.
     ///
     /// `None` means the program was authored without an exterior medium and
@@ -1071,6 +1262,7 @@ pub struct OpticalGraphBuilder {
     interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
+    medium_scattering: BTreeMap<OpticalNodeId, MediumScattering>,
     exterior: Option<ExteriorMedium>,
 }
 
@@ -1085,6 +1277,7 @@ impl OpticalGraphBuilder {
             interface_anisotropy: BTreeMap::new(),
             interface_glint: BTreeMap::new(),
             interface_film: BTreeMap::new(),
+            medium_scattering: BTreeMap::new(),
             exterior: None,
         }
     }
@@ -1471,16 +1664,45 @@ impl OpticalGraphBuilder {
     }
 
     /// Adds a homogeneous absorbing medium.
+    ///
+    /// This is the historical absorption-only medium: `sigma_s == 0` stores no
+    /// scattering metadata, so the topology hash and the generated source stay
+    /// bit-identical to every earlier revision. Use
+    /// [`Self::medium_with_scattering`] for a participating medium.
     pub fn medium(
         &mut self,
         absorption: [f32; 3],
         thickness: f32,
+    ) -> Result<MediumPort, OpticalError> {
+        self.medium_with_scattering(absorption, thickness, None)
+    }
+
+    /// Adds a homogeneous participating medium with optional isotropic
+    /// single scattering.
+    ///
+    /// `sigma_s` is a scalar because this revision supports isotropic
+    /// scattering only; absorption stays per channel. Passing
+    /// `Some(MediumScattering::NONE)` is the same as passing `None`: a zero
+    /// scattering coefficient names the absorption-only medium by absence, so
+    /// the two authoring paths land on one hash.
+    pub fn medium_with_scattering(
+        &mut self,
+        absorption: [f32; 3],
+        thickness: f32,
+        scattering: Option<MediumScattering>,
     ) -> Result<MediumPort, OpticalError> {
         let id = self.reserve_id()?;
         for (index, value) in absorption.into_iter().enumerate() {
             validate_non_negative(id, COMPONENT_FIELDS[index], value)?;
         }
         validate_non_negative(id, "thickness", thickness)?;
+        if let Some(scattering) = scattering {
+            MediumScattering::new(scattering.sigma_s, scattering.g)
+                .map_err(|reason| invalid(id, "scattering", reason))?;
+            if !scattering.is_none() {
+                self.medium_scattering.insert(id, scattering);
+            }
+        }
         self.nodes.push(OpticalNode::new(
             id,
             OpticalOp::Medium {
@@ -1604,6 +1826,7 @@ impl OpticalGraphBuilder {
             self.interface_anisotropy,
             self.interface_glint,
             self.interface_film,
+            self.medium_scattering,
             self.exterior,
         )?
         .admit(budget)
@@ -1673,6 +1896,12 @@ pub enum InvalidValueReason {
     AnisotropyRequiresRoughness,
     /// Interface glint was authored on an interface that is not rough-capable.
     GlintRequiresRoughness,
+    /// Anisotropic scattering (`g != 0`) was authored. This revision emits an
+    /// isotropic single-scatter transport only and refuses to approximate a
+    /// phase function it cannot represent.
+    UnsupportedScatteringAnisotropy,
+    /// Medium scattering metadata was attached to a node that is not a medium.
+    ScatteringRequiresMedium,
 }
 
 /// A homogeneous, lossless dielectric film on the incident side of an
@@ -2062,6 +2291,7 @@ fn hash_program(
     interface_anisotropy: &BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_glint: &BTreeMap<OpticalNodeId, InterfaceGlint>,
     interface_film: &BTreeMap<OpticalNodeId, ThinFilm>,
+    medium_scattering: &BTreeMap<OpticalNodeId, MediumScattering>,
     exterior: Option<ExteriorMedium>,
 ) -> Result<OpticalGraphHash, OpticalError> {
     let mut hash = Fnv64::new();
@@ -2157,6 +2387,18 @@ fn hash_program(
                     hash.write_f32(*component);
                 }
                 hash.write_f32(*thickness);
+                // Scattering is written only when non-zero, behind its own
+                // marker, so every purely absorbing program keeps the exact
+                // byte stream (and hash) it had before scattering existed.
+                // `g` is validated to zero in this revision; it is hashed
+                // anyway so a future anisotropic model cannot collide with an
+                // isotropic program.
+                if let Some(scattering) = medium_scattering.get(&id) {
+                    debug_assert!(!scattering.is_none());
+                    hash.write_u8(0xF6);
+                    hash.write_f32(scattering.sigma_s);
+                    hash.write_f32(scattering.g);
+                }
             }
             OpticalOp::ParameterBlend { a, b, weight } => {
                 hash.write_u8(7);
@@ -3167,6 +3409,7 @@ mod tests {
             anisotropy,
             BTreeMap::new(),
             program.interface_film.clone(),
+            program.medium_scattering.clone(),
             program.exterior_medium(),
         )
         .unwrap_err();
@@ -3347,6 +3590,7 @@ mod tests {
             BTreeMap::new(),
             glint,
             program.interface_film.clone(),
+            program.medium_scattering.clone(),
             program.exterior_medium(),
         )
         .unwrap_err();
@@ -3402,6 +3646,7 @@ mod tests {
             anisotropy,
             glint,
             plain.interface_film.clone(),
+            plain.medium_scattering.clone(),
             plain.exterior_medium(),
         )
         .unwrap();
@@ -3429,6 +3674,7 @@ mod tests {
             anisotropy,
             glint,
             plain.interface_film.clone(),
+            plain.medium_scattering.clone(),
             plain.exterior_medium(),
         )
         .unwrap();
@@ -3474,6 +3720,132 @@ mod tests {
         let root = builder.layer(top, bottom, interface, medium).unwrap();
         let plain = builder.finish(root, OpticalBudget::default()).unwrap();
         assert_ne!(program.hash().get(), plain.hash().get());
+    }
+
+    /// Builds the canonical single-layer program, optionally with an explicit
+    /// scattering payload on its medium.
+    fn scattering_program(scattering: Option<MediumScattering>) -> OpticalProgram {
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let interface = builder.rough_interface(1.0, 1.5, 0.2).unwrap();
+        let medium = builder
+            .medium_with_scattering([0.1, 0.2, 0.3], 0.05, scattering)
+            .unwrap();
+        let root = builder.layer(top, bottom, interface, medium).unwrap();
+        builder.finish(root, OpticalBudget::default()).unwrap()
+    }
+
+    #[test]
+    fn zero_scattering_is_the_legacy_program_bit_for_bit() {
+        // The historical builder and the scattering-aware one carrying an
+        // explicit zero must produce one program: same hash, no new metadata,
+        // no new capability tier. This is the pin that keeps every existing
+        // cache entry and every existing emitted shader byte-identical.
+        let legacy = scattering_program(None);
+        let explicit_none = scattering_program(Some(MediumScattering::NONE));
+        let explicit_zero = scattering_program(Some(MediumScattering::isotropic(0.0).unwrap()));
+        assert_eq!(legacy.hash().get(), explicit_none.hash().get());
+        assert_eq!(legacy.hash().get(), explicit_zero.hash().get());
+        assert!(!legacy.has_scattering());
+        assert!(!explicit_none.has_scattering());
+        let medium = medium_of_program(&legacy);
+        assert_eq!(legacy.medium_scattering(medium), None);
+        assert_eq!(legacy.medium_model(medium), MediumModel::AbsorptionOnly);
+    }
+
+    #[test]
+    fn nonzero_scattering_enters_the_hash_and_the_model_tier() {
+        let legacy = scattering_program(None);
+        let scattering = scattering_program(Some(MediumScattering::isotropic(0.4).unwrap()));
+        assert!(scattering.has_scattering());
+        let medium = medium_of_program(&scattering);
+        let carried = scattering.medium_scattering(medium).expect("carried");
+        assert_eq!(carried.sigma_s(), 0.4);
+        assert_eq!(carried.g(), 0.0);
+        assert_eq!(
+            scattering.medium_model(medium),
+            MediumModel::SingleScatter
+        );
+        // `0xF6` is the only new hash command, so any change to sigma_s changes
+        // the hash even when the medium's absorption is untouched.
+        assert_ne!(legacy.hash().get(), scattering.hash().get());
+        assert!(!MediumModel::AbsorptionOnly.is_single_scatter());
+        assert!(MediumModel::SingleScatter.is_single_scatter());
+        assert_eq!(
+            MediumModel::of(Some(MediumScattering::NONE)),
+            MediumModel::AbsorptionOnly
+        );
+    }
+
+    #[test]
+    fn scattering_rejects_non_finite_negative_and_anisotropic_values() {
+        assert!(matches!(
+            MediumScattering::new(f32::NAN, 0.0),
+            Err(InvalidValueReason::NonFinite)
+        ));
+        assert!(matches!(
+            MediumScattering::new(f32::INFINITY, 0.0),
+            Err(InvalidValueReason::NonFinite)
+        ));
+        assert!(matches!(
+            MediumScattering::new(1.0, f32::NAN),
+            Err(InvalidValueReason::NonFinite)
+        ));
+        assert!(matches!(
+            MediumScattering::new(-1.0e-6, 0.0),
+            Err(InvalidValueReason::Negative)
+        ));
+        // Only isotropic scattering is in contract this round; a forward-peaked
+        // phase function is refused instead of being silently collapsed.
+        for g in [0.1, -0.1, 0.9] {
+            assert!(matches!(
+                MediumScattering::new(1.0, g),
+                Err(InvalidValueReason::UnsupportedScatteringAnisotropy)
+            ));
+        }
+        assert!(matches!(
+            MediumScattering::isotropic(f32::NAN),
+            Err(InvalidValueReason::NonFinite)
+        ));
+        assert_eq!(MediumScattering::NONE.is_none(), true);
+        assert!(!MediumScattering::isotropic(1.0e-30).unwrap().is_none());
+
+        // Attaching scattering to a node that is not a medium is a contract
+        // violation, not silently ignored metadata.
+        let program = scattering_program(None);
+        let mut scattering = BTreeMap::new();
+        scattering.insert(
+            interface_of_program(&program),
+            MediumScattering::isotropic(0.5).unwrap(),
+        );
+        let error = OpticalGraph::new_with_metadata(
+            program.nodes().to_vec(),
+            program.root(),
+            program.interface_roughness.clone(),
+            program.interface_normal_variance.clone(),
+            program.interface_anisotropy.clone(),
+            program.interface_glint.clone(),
+            program.interface_film.clone(),
+            scattering,
+            program.exterior_medium(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            OpticalError::InvalidValue {
+                reason: InvalidValueReason::ScatteringRequiresMedium,
+                ..
+            }
+        ));
+    }
+
+    fn medium_of_program(program: &OpticalProgram) -> OpticalNodeId {
+        program
+            .nodes()
+            .iter()
+            .find_map(|node| matches!(node.op, OpticalOp::Medium { .. }).then_some(node.id))
+            .unwrap()
     }
 
     fn interface_of_program(program: &OpticalProgram) -> OpticalNodeId {

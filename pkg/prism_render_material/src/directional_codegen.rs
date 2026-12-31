@@ -286,6 +286,18 @@ fn compile_directional(
                     program.interface_film(node.id),
                     kind,
                 );
+                // Scattering is immutable medium metadata rather than a
+                // parameter word, so the bound body declares it as a constant
+                // exactly like the static path. Only a scattering medium emits
+                // the register, so absorption-only bound bodies keep their
+                // bytes and every consumer that never reads it is unaffected.
+                if let Some(scattering) = program.medium_scattering(node.id) {
+                    source.push_str(&format!(
+                        "let layer_sct{i} = {:?};
+",
+                        scattering.sigma_s()
+                    ));
+                }
                 continue;
             }
             if matches!(
@@ -378,10 +390,21 @@ fn compile_directional(
             OpticalOp::Medium {
                 absorption,
                 thickness,
-            } => source.push_str(&format!(
-                "let layer_abs{i} = {}; let layer_thickness{i} = {thickness:?};\n",
-                v3(absorption)
-            )),
+            } => {
+                source.push_str(&format!(
+                    "let layer_abs{i} = {}; let layer_thickness{i} = {thickness:?};\n",
+                    v3(absorption)
+                ));
+                // The scattering register is emitted only for a scattering
+                // medium, so every absorption-only program keeps its exact
+                // bytes (and its program hash already excluded the term).
+                if let Some(scattering) = program.medium_scattering(node.id) {
+                    source.push_str(&format!(
+                        "let layer_sct{i} = {:?};\n",
+                        scattering.sigma_s()
+                    ));
+                }
+            }
             OpticalOp::SurfaceClosure { .. } => {}
             OpticalOp::ParameterBlend { a, b, weight } => {
                 if layout.is_some() {

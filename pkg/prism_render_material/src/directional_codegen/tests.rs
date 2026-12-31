@@ -425,6 +425,79 @@ fn prism_layer_branch_weight_film_spectral(direction: vec3<f32>, macro_normal: v
 // `profile` and `table` are the shared 64-entry per-layer storage; this layer
 // occupies `base .. base+16`. Mirrors `lobe_average`/`lobe_table` in
 // `pkg/prism_render_shading/src/layered.rs`.
+fn prism_layer_medium_beam(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32) -> vec3<f32> {
+    let layer_sig = vec3<f32>(max(scattering, 0.0));
+    let layer_st = absorption + layer_sig;
+    let layer_tau = layer_st * thickness;
+    let layer_tr = select(vec3<f32>(1.0), exp(-layer_tau / max(cosine, 1.0e-6)), layer_tau > vec3<f32>(0.0));
+    let layer_alb = select(vec3<f32>(0.0), layer_sig / layer_st, layer_st > vec3<f32>(0.0));
+    return layer_tr + layer_alb * (vec3<f32>(1.0) - layer_tr);
+}
+fn prism_layer_medium_beam_twice(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32) -> vec3<f32> {
+    let layer_sig = vec3<f32>(max(scattering, 0.0));
+    let layer_st = absorption + layer_sig;
+    let layer_tau = layer_st * thickness;
+    let layer_tr = select(vec3<f32>(1.0), exp(-2.0 * layer_tau / max(cosine, 1.0e-6)), layer_tau > vec3<f32>(0.0));
+    let layer_alb = select(vec3<f32>(0.0), layer_sig / layer_st, layer_st > vec3<f32>(0.0));
+    return layer_tr + layer_alb * (vec3<f32>(1.0) - layer_tr);
+}
+fn prism_layer_interface_beam_scatter(cosine: f32, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32) -> vec3<f32> {
+    if cosine <= 0.0 { return vec3<f32>(0.0); }
+    let cos_i = min(cosine, 1.0);
+    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if sin2_t >= 1.0 { return vec3<f32>(0.0); }
+    let cos_t = sqrt(max(1.0 - sin2_t, 0.0));
+    return prism_layer_interface_beam(cosine, eta, vec3<f32>(0.0), 0.0) * prism_layer_medium_beam(absorption, scattering, thickness, cos_t);
+}
+fn prism_layer_map_interface_scatter(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, vec3<f32>(0.0), 0.0);
+    if !result.open { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    result.beam = prism_layer_interface_beam_scatter(cosine, eta, absorption, scattering, thickness);
+    return result;
+}
+fn prism_layer_film_beam_scatter(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, cos_t: f32) -> vec3<f32> {
+    let film = prism_layer_film(incident_ior, exit_ior, film_ior, thickness_nm, cosine);
+    return film.transmittance * prism_layer_medium_beam(absorption, scattering, thickness, cos_t);
+}
+fn prism_layer_map_interface_film_scatter(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, incident_ior: f32, film_ior: f32, film_thickness_nm: f32) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, vec3<f32>(0.0), 0.0);
+    if !result.open || !(result.angular_ratio > 0.0) { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    let cos_t = cosine / result.angular_ratio;
+    if !(cos_t > 0.0) { result.beam = vec3<f32>(0.0); return result; }
+    result.beam = prism_layer_film_beam_scatter(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, cosine, absorption, scattering, thickness, cos_t);
+    return result;
+}
+fn prism_layer_branch_weight_scatter(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, view: bool) -> vec4<f32> {
+    let cos_t = dot(mapped.direction, macro_normal);
+    let lossless = prism_layer_branch_weight(direction, macro_normal, interface_normal, mapped, eta, roughness, vec3<f32>(0.0), 0.0, view);
+    return lossless * vec4<f32>(prism_layer_medium_beam(absorption, scattering, thickness, cos_t), 1.0);
+}
+fn prism_layer_film_beam_spectral_scatter(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, cos_t: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec3<f32> {
+    let film = prism_layer_film_spectral(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths, weight_r, weight_g, weight_b);
+    return film.transmittance * prism_layer_medium_beam(absorption, scattering, thickness, cos_t);
+}
+fn prism_layer_map_interface_film_spectral_scatter(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, incident_ior: f32, film_ior: f32, film_thickness_nm: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, vec3<f32>(0.0), 0.0);
+    if !result.open || !(result.angular_ratio > 0.0) { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    let cos_t = cosine / result.angular_ratio;
+    if !(cos_t > 0.0) { result.beam = vec3<f32>(0.0); return result; }
+    result.beam = prism_layer_film_beam_spectral_scatter(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, cosine, absorption, scattering, thickness, cos_t, wavelengths, weight_r, weight_g, weight_b);
+    return result;
+}
+fn prism_layer_branch_weight_film_scatter(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, view: bool, incident_ior: f32, film_ior: f32, film_thickness_nm: f32) -> vec4<f32> {
+    let cos_t = dot(mapped.direction, macro_normal);
+    let lossless = prism_layer_branch_weight_film(direction, macro_normal, interface_normal, mapped, eta, roughness, vec3<f32>(0.0), 0.0, view, incident_ior, film_ior, film_thickness_nm);
+    return lossless * vec4<f32>(prism_layer_medium_beam(absorption, scattering, thickness, cos_t), 1.0);
+}
+fn prism_layer_branch_weight_film_spectral_scatter(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, scattering: f32, thickness: f32, view: bool, incident_ior: f32, film_ior: f32, film_thickness_nm: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec4<f32> {
+    let cos_t = dot(mapped.direction, macro_normal);
+    let lossless = prism_layer_branch_weight_film_spectral(direction, macro_normal, interface_normal, mapped, eta, roughness, vec3<f32>(0.0), 0.0, view, incident_ior, film_ior, film_thickness_nm, wavelengths, weight_r, weight_g, weight_b);
+    return lossless * vec4<f32>(prism_layer_medium_beam(absorption, scattering, thickness, cos_t), 1.0);
+}
+
 fn prism_layer_lobe_table(profile: ptr<function, array<vec3<f32>, 64>>, table: ptr<function, array<vec3<f32>, 64>>, base: u32, roughness: f32) {
     let alpha = clamp(roughness, 0.0, 1.0);
     let alpha_sq = alpha * alpha;
@@ -522,6 +595,17 @@ fn layered_primitives_filter_helper_matches_the_codegen_stub() {
         "prism_layer_film_beam_spectral",
         "prism_layer_map_interface_film_spectral",
         "prism_layer_branch_weight_film_spectral",
+        "prism_layer_medium_beam",
+        "prism_layer_medium_beam_twice",
+        "prism_layer_interface_beam_scatter",
+        "prism_layer_map_interface_scatter",
+        "prism_layer_film_beam_scatter",
+        "prism_layer_map_interface_film_scatter",
+        "prism_layer_branch_weight_scatter",
+        "prism_layer_film_beam_spectral_scatter",
+        "prism_layer_map_interface_film_spectral_scatter",
+        "prism_layer_branch_weight_film_scatter",
+        "prism_layer_branch_weight_film_spectral_scatter",
     ] {
         let production = normalized_wgsl_function(LAYERED_PRIMITIVES_SRC, name);
         let stub = normalized_wgsl_function(LAYER_TEST_PREAMBLE, name);
@@ -2621,6 +2705,185 @@ fn source_hash(source: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// A `layers`-deep stack whose k-th medium scatters isotropically by
+/// `sigma_s[k]` (absent entries are absorbing only).
+fn scattering_stack_program(layers: usize, sigma_s: &[f32]) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+    for index in 0..layers {
+        let top = b
+            .surface_with_content_hash(schema, (index + 2) as u64)
+            .unwrap();
+        let eta_a = 1.0 + 0.1 * index as f32;
+        let eta_b = 1.0 + 0.1 * (index + 1) as f32;
+        let interface = b.rough_interface(eta_a, eta_b, 0.25).unwrap();
+        let medium = match sigma_s.get(index).copied().unwrap_or(0.0) {
+            0.0 => b.medium([0.1, 0.2, 0.3], 0.4).unwrap(),
+            value => b
+                .medium_with_scattering(
+                    [0.1, 0.2, 0.3],
+                    0.4,
+                    Some(crate::optical::MediumScattering::isotropic(value).unwrap()),
+                )
+                .unwrap(),
+        };
+        root = b.layer(top, root, interface, medium).unwrap();
+    }
+    b.finish(root, Default::default()).unwrap()
+}
+
+/// The full static WGSL program around one generated response body, validated
+/// with naga. Mirrors what the renderer assembles before submission.
+fn validate_static_source(body: &str, entry: &str) {
+    let source = format!(
+        "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn {entry}(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData) -> RegisteredOpticalResponse {{\n{body}\n}}\n",
+        crate::response_source::RESPONSE_FUNCTION_ABI,
+        crate::OPTICAL_RESPONSE_ABI,
+        crate::SURFACE_MAX_WORDS,
+        LAYER_TEST_PREAMBLE,
+    );
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
+        panic!(
+            "{entry} WGSL parse failed: {}",
+            e.emit_to_string(&source)
+        )
+    });
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{entry} WGSL validation failed: {e:?}"));
+}
+
+fn validate_bound_source(program: &OpticalProgram) -> String {
+    let layout =
+        crate::directional_parameters::DirectionalParameterLayout::compile(program).unwrap();
+    let body = compile_bound_directional_response_body(program, &layout).unwrap();
+    validate_static_source(&body, "validate_bound_scattering");
+    body
+}
+
+#[test]
+fn scatter_free_media_are_byte_identical_to_the_legacy_constructor() {
+    // The absorption-only constructor and the scattering-aware one carrying an
+    // explicit `MediumScattering::NONE` must emit one program: same hash, same
+    // transport bytes, same bound body, and no scattering register at all.
+    for layers in [2usize, 3, 4] {
+        let legacy = scattering_stack_program(layers, &[]);
+        let explicit: OpticalProgram = {
+            // Rebuild the identical topology with an explicit zero payload.
+            let mut b = OpticalGraphBuilder::new();
+            let schema = crate::ClosureSchemaId::new(1);
+            let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+            for index in 0..layers {
+                let top = b
+                    .surface_with_content_hash(schema, (index + 2) as u64)
+                    .unwrap();
+                let eta_a = 1.0 + 0.1 * index as f32;
+                let eta_b = 1.0 + 0.1 * (index + 1) as f32;
+                let interface = b.rough_interface(eta_a, eta_b, 0.25).unwrap();
+                let medium = b
+                    .medium_with_scattering(
+                        [0.1, 0.2, 0.3],
+                        0.4,
+                        Some(crate::optical::MediumScattering::NONE),
+                    )
+                    .unwrap();
+                root = b.layer(top, root, interface, medium).unwrap();
+            }
+            b.finish(root, Default::default()).unwrap()
+        };
+        assert_eq!(legacy.hash().get(), explicit.hash().get());
+        assert!(!legacy.has_scattering());
+        let options = super::DirectionalCodegenOptions::default();
+        let legacy_source = transport_source_with_options(&legacy, options);
+        let explicit_source = transport_source_with_options(&explicit, options);
+        assert_eq!(
+            legacy_source, explicit_source,
+            "an explicit zero scattering payload moved the {layers}-layer source"
+        );
+        eprintln!(
+            "[scatter-pin] {layers} layers: program hash={} source={}B source hash={}",
+            legacy.hash().get(),
+            legacy_source.len(),
+            source_hash(&legacy_source)
+        );
+        assert!(!legacy_source.contains("layer_sct"));
+        assert!(!legacy_source.contains("prism_layer_medium_beam"));
+        assert!(!legacy_source.contains("_scatter"));
+        let layout =
+            crate::directional_parameters::DirectionalParameterLayout::compile(&legacy).unwrap();
+        assert_eq!(
+            compile_bound_directional_response_body(&legacy, &layout).unwrap(),
+            compile_bound_directional_response_body(&explicit, &layout).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn scattering_register_is_emitted_only_for_scattering_layers() {
+    let mixed = scattering_stack_program(3, &[0.0, 0.5, 0.0]);
+    assert!(mixed.has_scattering());
+    let source = transport_source_with_options(&mixed, super::DirectionalCodegenOptions::default());
+    let layout =
+        crate::directional_parameters::DirectionalParameterLayout::compile(&mixed).unwrap();
+    let body = compile_bound_directional_response_body(&mixed, &layout).unwrap();
+    assert_eq!(
+        body.matches("let layer_sct").count(),
+        1,
+        "only the scattering medium may declare a scattering register"
+    );
+    assert!(source.contains("layer_ol_s="), "the optics table must carry sigma_s");
+    assert!(source.contains("prism_layer_medium_beam("));
+    assert!(source.contains("prism_layer_map_interface_scatter("));
+    assert!(source.contains("prism_layer_branch_weight_scatter("));
+    // The film variants are only emitted for filmed interfaces.
+    assert!(!source.contains("_film_scatter"));
+
+    let all = scattering_stack_program(3, &[0.5, 0.5, 0.5]);
+    let all_layout =
+        crate::directional_parameters::DirectionalParameterLayout::compile(&all).unwrap();
+    let all_body = compile_bound_directional_response_body(&all, &all_layout).unwrap();
+    assert_eq!(all_body.matches("let layer_sct").count(), 3);
+    assert_ne!(all_body, body);
+}
+
+#[test]
+fn scattering_sources_parse_and_validate_for_two_three_and_four_layers() {
+    for layers in [2usize, 3, 4] {
+        let sigma_s: Vec<f32> = (0..layers).map(|index| 0.2 + 0.1 * index as f32).collect();
+        let program = scattering_stack_program(layers, &sigma_s);
+        assert!(program.has_scattering());
+        // The executable source budget still admits the stack.
+        crate::directional_transport::DirectionalTransportPlan::compile(&program, 64 * 1024)
+            .unwrap_or_else(|error| panic!("{layers}-layer budget: {error:?}"));
+        let source =
+            transport_source_with_options(&program, super::DirectionalCodegenOptions::default());
+        assert!(
+            source.len() < 64 * 1024,
+            "{layers}-layer transport source is {} B",
+            source.len()
+        );
+        let body = compile_directional_optical_response_body(&program, &|_, _| Some(terminal()))
+            .unwrap();
+        assert_eq!(body.matches('{').count(), body.matches('}').count());
+        assert!(
+            body.len() < 64 * 1024,
+            "{layers}-layer static body is {} B",
+            body.len()
+        );
+        validate_static_source(&body, "validate_static_scattering");
+        let bound = validate_bound_source(&program);
+        assert!(
+            bound.len() < 64 * 1024,
+            "{layers}-layer bound body is {} B",
+            bound.len()
+        );
+    }
 }
 
 #[test]
