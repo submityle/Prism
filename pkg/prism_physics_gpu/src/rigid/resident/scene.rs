@@ -603,6 +603,23 @@ pub struct ResidentWorldConfig {
     /// The default is [`ResidentJointDamping::ZERO`], which makes the damping row
     /// identically zero and therefore leaves every existing scene bit-identical.
     pub joint_damping: ResidentJointDamping,
+    /// Scene rows the world publishes instance transforms into, with `0` — the
+    /// default — meaning the world has no publish pass at all.
+    ///
+    /// A non-zero value gives the world a table of `instance_capacity` rows of
+    /// [`INSTANCE_ROW_BYTES`](super::INSTANCE_ROW_BYTES) bytes each, laid out
+    /// exactly like the renderer's instance transform table, plus one device pass
+    /// per frame that writes the mapped rows. Nothing inside the simulation reads
+    /// it, so the capacity cannot change a body's trajectory; it only costs the
+    /// table itself, plus a read-back staging buffer that the first
+    /// [`read_instances`](super::GpuResidentRigidWorld::read_instances) allocates
+    /// and a frame never touches.
+    ///
+    /// Publishing requires a map from bodies to rows, authored with
+    /// [`author_instance_rows`](super::GpuResidentRigidWorld::author_instance_rows).
+    /// A world with capacity but no map allocates the table and records no
+    /// dispatch, so it is a stricter form of "off" that still reserves the rows.
+    pub instance_capacity: u32,
 }
 
 /// The default per-body Coulomb friction coefficient.
@@ -686,6 +703,7 @@ impl Default for ResidentWorldConfig {
             pair_capacity: None,
             joint_capacity: 0,
             joint_damping: ResidentJointDamping::ZERO,
+            instance_capacity: 0,
         }
     }
 }

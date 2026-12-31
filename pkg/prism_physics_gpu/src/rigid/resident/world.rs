@@ -67,6 +67,10 @@ use crate::context::{GpuContext, GpuFault};
 use crate::xpbd::SoftParams;
 
 use super::error::{LatchedFailure, ResidentRigidError};
+use super::instance::{
+    validate_instance_mappings, ResidentInstanceBuffer, ResidentInstanceMapping,
+    ResidentInstanceRow, INSTANCE_LAYOUT_VERSION, INSTANCE_ROW_BYTES, INSTANCE_ROW_NONE,
+};
 use super::joint::{
     articulation_lists, check_body_range, pack_joint_from_poses, pack_joints,
     validate_joint_geometry, ResidentJoint, ResidentJointDamping, ResidentJointHandle,
@@ -204,6 +208,22 @@ const COUNTER_MOVED: usize = 5;
 
 /// Counter lane holding whether this frame reused the previous pair set.
 const COUNTER_SKIPPED: usize = 6;
+
+/// Counter lane holding the number of publish passes the device has completed.
+///
+/// Lane 7 is the one lane the `reset_scratch` kernel does not clear — it zeroes
+/// lanes `0..7` — so this counter only ever counts up and a host can read "how
+/// many frames have been published" without a per-frame write.
+const COUNTER_PUBLISHED: usize = 7;
+
+/// Uniform parameters of the publish pass, mirroring `InstanceParams` in
+/// `resident_rigid_instance.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct InstanceParams {
+    /// `x` body count, `yzw` reserved.
+    counts: [u32; 4],
+}
 
 /// Uniform parameters of one scan dispatch, mirroring `Params` in `scan.wgsl`.
 #[repr(C)]
@@ -404,6 +424,15 @@ pub struct ResidentMetrics {
     /// at all — not one of its passes launched a workgroup — which is the
     /// device-side statement that a settled articulated scene is free.
     pub joint_workgroups: [u32; 3],
+    /// Number of instance-transform publish passes the device has completed.
+    ///
+    /// Zero until the first frame, then advancing by exactly one per frame for a
+    /// world that has an instance map authored. It is monotonic across the
+    /// world's lifetime — the lane it is copied from is the one lane the frame's
+    /// reset does not clear — so a renderer can tell "the table I sampled is
+    /// newer than the one I drew last frame" without asking, and without a
+    /// readback.
+    pub published_revision: u32,
     /// Index of the frame these counters describe.
     pub frame_index: u64,
 }
@@ -653,6 +682,9 @@ struct Pipelines {
     /// Kept alive so the articulation pipelines it produced stay valid.
     #[expect(dead_code, reason = "kept alive so its pipelines stay valid")]
     articulation_module: ShaderModule,
+    /// Kept alive so the publish pipeline it produced stays valid.
+    #[expect(dead_code, reason = "kept alive so its pipeline stays valid")]
+    instance_module: ShaderModule,
 
     reset_scratch: ComputePipeline,
     capture_frame_pose: ComputePipeline,
@@ -701,6 +733,8 @@ struct Pipelines {
     build_joint_args: ComputePipeline,
     /// Records, after the solve, whether any body left its frame-start pose.
     motion_probe: ComputePipeline,
+    /// Mirrors each mapped body's final pose into the renderer's transform table.
+    publish_instances: ComputePipeline,
 }
 
 /// A device-resident rigid-body world.
@@ -793,6 +827,14 @@ pub struct GpuResidentRigidWorld {
     leaf_count: u32,
     /// Number of interior hierarchy nodes.
     num_internal: u32,
+    /// Host mirror of [`Self::instance_row_table`]: one lane per body, holding the
+    /// scene row that body publishes into or [`INSTANCE_ROW_NONE`].
+    instance_rows: Vec<u32>,
+    /// Number of lanes of [`Self::instance_rows`] that name a row.
+    ///
+    /// The publish pass is skipped entirely while this is zero, so a world that
+    /// configured a table but never authored a map records no dispatch at all.
+    instance_mapped: u32,
 
     /// The resident parameter block, written once.
     params: Buffer,
@@ -863,6 +905,17 @@ pub struct GpuResidentRigidWorld {
     args_joint: Buffer,
     /// Staging buffer for [`Self::read_bodies`].
     body_staging: Buffer,
+    /// The published instance-transform table, `None` when the world publishes
+    /// nothing — the default, and the only state that costs no device storage.
+    instances: Option<Buffer>,
+    /// The `body -> scene row` map the publish pass reads, `None` when the world
+    /// publishes nothing.
+    instance_row_table: Option<Buffer>,
+    /// The publish pass's parameter block.
+    instance_params: Option<Buffer>,
+    /// Staging buffer for [`Self::read_instances`], `None` when the world
+    /// publishes nothing.
+    instance_staging: Option<Buffer>,
 
     /// The hierarchy the refit maintains.
     tree: GpuResidentLbvh,
@@ -890,6 +943,9 @@ pub struct GpuResidentRigidWorld {
     bg_joint: BindGroup,
     /// Bind group over the articulation stage's sleep state and connectivity.
     bg_articulation: BindGroup,
+    /// Bind group over the publish pass's parameters, body array, map, table and
+    /// counters, `None` when the world publishes nothing.
+    bg_instance: Option<BindGroup>,
 
     /// The per-leaf pair histogram scan.
     leaf_scan: ScanChain,
@@ -1022,6 +1078,30 @@ impl GpuResidentRigidWorld {
                 reason: "pair capacity is too large to size the incidence slab",
             });
         };
+
+        // The published instance table is bound whole by the publish pass, so its
+        // extent has to fit both the device's largest buffer and its largest
+        // storage binding. Checked here, before the first allocation, rather than
+        // letting `create_bind_group` reject it: a rejected allocation makes
+        // `wgpu` raise an uncaptured error, which is not a typed scene rejection.
+        let instance_capacity = config.instance_capacity;
+        if instance_capacity > 0 {
+            let bytes = u64::from(instance_capacity) * INSTANCE_ROW_BYTES;
+            let limits = device.limits();
+            if bytes > limits.max_buffer_size {
+                return Err(ResidentRigidError::InvalidInput {
+                    what: "instance capacity",
+                    reason: "the instance-transform table would exceed the device's buffer limit",
+                });
+            }
+            if bytes > limits.max_storage_buffer_binding_size {
+                return Err(ResidentRigidError::InvalidInput {
+                    what: "instance capacity",
+                    reason: "the instance-transform table would exceed the device's storage \
+                             binding limit",
+                });
+            }
+        }
 
         // Build the hierarchy once. It sorts the leaves internally, so all later
         // per-body arrays stay in original (body) order.
@@ -1299,6 +1379,39 @@ impl GpuResidentRigidWorld {
             "resident-rigid-body-staging",
             u64::from(body_count) * BODY_BYTES,
         );
+        // ---- published instance table --------------------------------------
+        // Only allocated when the scene asked to publish: `None` is the default
+        // and costs not one byte, so a world built before this feature existed is
+        // bit-identical to one built now with `instance_capacity: 0`.
+        let instance_bytes = u64::from(instance_capacity) * INSTANCE_ROW_BYTES;
+        let publish = instance_capacity > 0;
+        let instances = publish.then(|| {
+            buffer::storage_rw_zeroed(&device, "resident-rigid-instances", instance_bytes)
+        });
+        let instance_row_table = publish.then(|| {
+            // One lane per body, zeroed to `0` — but the sentinel is `u32::MAX`, so
+            // the host mirror is authoritative until the first authoring call and
+            // the pass is never dispatched before one.
+            buffer::storage_rw_zeroed(
+                &device,
+                "resident-rigid-instance-rows",
+                u64::from(body_count) * 4,
+            )
+        });
+        let instance_params = publish.then(|| {
+            writable_uniform(
+                &device,
+                &queue,
+                "resident-rigid-instance-params",
+                &InstanceParams {
+                    counts: [body_count, 0, 0, 0],
+                },
+            )
+        });
+        // The read-back staging buffer is *not* allocated here: a production frame
+        // never reads the table, so a scene should not pay a second copy of it in
+        // host-visible memory for a path only tests and diagnostics take. It is
+        // created on the first `read_instances`.
 
         // ---- layouts -------------------------------------------------------
         let sim_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -1366,6 +1479,16 @@ impl GpuResidentRigidWorld {
             ],
         });
         let scan_bind_layout = scan_layout(&device, "resident-rigid-scan-layout");
+        let instance_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("resident-rigid-instance-layout"),
+            entries: &[
+                buffer_entry(0, BufferBindingType::Uniform),
+                buffer_entry(1, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(2, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(3, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(4, BufferBindingType::Storage { read_only: false }),
+            ],
+        });
 
         // ---- pipeline layouts ---------------------------------------------
         let sim_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -1404,6 +1527,11 @@ impl GpuResidentRigidWorld {
         let articulation_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("resident-rigid-articulation-pipeline-layout"),
             bind_group_layouts: &[Some(&articulation_bind_layout)],
+            immediate_size: 0,
+        });
+        let instance_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("resident-rigid-instance-pipeline-layout"),
+            bind_group_layouts: &[Some(&instance_layout)],
             immediate_size: 0,
         });
 
@@ -1456,6 +1584,12 @@ impl GpuResidentRigidWorld {
                 include_str!("../../shaders/resident_rigid_articulation.wgsl").into(),
             ),
         });
+        let instance_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("prism_resident_rigid_instance"),
+            source: ShaderSource::Wgsl(
+                include_str!("../../shaders/resident_rigid_instance.wgsl").into(),
+            ),
+        });
 
         // ---- pipelines -----------------------------------------------------
         let pipelines = Pipelines {
@@ -1494,6 +1628,14 @@ impl GpuResidentRigidWorld {
                 "resident-motion-probe",
                 "motion_probe",
             ),
+            publish_instances: compile(
+                &device,
+                &instance_module,
+                &instance_pl_layout,
+                "resident-publish-instances",
+                "publish_instances",
+            ),
+            instance_module,
             update_aabb: compile(
                 &device,
                 &resident_module,
@@ -1958,6 +2100,22 @@ impl GpuResidentRigidWorld {
                 entry(7, &wake_flags),
             ],
         });
+        let bg_instance = match (&instance_params, &instance_row_table, &instances) {
+            (Some(params), Some(row_table), Some(table)) => {
+                Some(device.create_bind_group(&BindGroupDescriptor {
+                    label: Some("resident-rigid-instance-bind"),
+                    layout: &instance_layout,
+                    entries: &[
+                        entry(0, params),
+                        entry(1, &bodies_buf),
+                        entry(2, row_table),
+                        entry(3, table),
+                        entry(4, &counters),
+                    ],
+                }))
+            }
+            _ => None,
+        };
 
         // ---- scans ---------------------------------------------------------
         let leaf_scan = ScanChain::new(
@@ -2023,6 +2181,8 @@ impl GpuResidentRigidWorld {
             joint_generations: vec![0; joint_slots as usize],
             leaf_count,
             num_internal,
+            instance_rows: vec![INSTANCE_ROW_NONE; body_count as usize],
+            instance_mapped: 0,
             params,
             bodies: bodies_buf,
             wake_flags,
@@ -2054,6 +2214,10 @@ impl GpuResidentRigidWorld {
             args_motion,
             args_joint,
             body_staging,
+            instances,
+            instance_row_table,
+            instance_params,
+            instance_staging: None,
             tree,
             pipelines,
             bg_sim,
@@ -2066,6 +2230,7 @@ impl GpuResidentRigidWorld {
             bg_bbox,
             bg_joint,
             bg_articulation,
+            bg_instance,
             leaf_scan,
             body_scan,
             joint_row_scan,
@@ -2100,6 +2265,178 @@ impl GpuResidentRigidWorld {
     #[must_use]
     pub fn incidence_capacity(&self) -> u32 {
         self.incidence_capacity
+    }
+
+    /// The number of instance-transform rows this world can publish into.
+    ///
+    /// Zero — the default — means the world has no publish pass and allocated
+    /// nothing for one. See
+    /// [`ResidentWorldConfig::instance_capacity`](super::ResidentWorldConfig::instance_capacity).
+    #[must_use]
+    pub fn instance_capacity(&self) -> u32 {
+        self.config.instance_capacity
+    }
+
+    /// The published instance-transform table, if the scene configured one.
+    ///
+    /// Hands back the world's own buffer together with the layout contract a
+    /// renderer needs to bind it where its current-transform table lives:
+    /// [`INSTANCE_ROW_BYTES`] bytes per row, row-major affine 3×4 with the
+    /// translation in the fourth column, [`INSTANCE_LAYOUT_VERSION`] as the format
+    /// version, and the newest published revision. `None` means the world publishes
+    /// nothing, which is the only state that costs no device storage at all.
+    ///
+    /// This is a handle, not a copy: nothing is read back and
+    /// [`Self::host_sync_count`] does not move.
+    #[must_use]
+    pub fn instance_buffer(&self) -> Option<ResidentInstanceBuffer<'_>> {
+        let buffer = self.instances.as_ref()?;
+        Some(ResidentInstanceBuffer {
+            buffer,
+            capacity: self.config.instance_capacity,
+            row_bytes: INSTANCE_ROW_BYTES,
+            layout_version: INSTANCE_LAYOUT_VERSION,
+            revision: self.latest.map_or(0, |metrics| metrics.published_revision),
+        })
+    }
+
+    /// The scene row `body` publishes into, or `None` when it publishes nothing.
+    #[must_use]
+    pub fn instance_row_of(&self, body: u32) -> Option<u32> {
+        self.instance_rows
+            .get(body as usize)
+            .copied()
+            .filter(|row| *row != INSTANCE_ROW_NONE)
+    }
+
+    /// Replaces the whole `body -> scene row` map the publish pass reads.
+    ///
+    /// # Why a whole table rather than one assignment at a time
+    ///
+    /// This is the hardest-to-misuse shape the API can take, for three reasons:
+    ///
+    /// * It is a *replacement*, not an edit: the map is exactly the last argument,
+    ///   so there is no half-authored state and no way for a stale assignment to
+    ///   survive a scene change. Dropping a body out of the slice unmaps it, which
+    ///   is the only rule that composes when a scene rebuilds its instance table.
+    /// * The pair is a struct with named fields
+    ///   ([`ResidentInstanceMapping`]), so `body` and `scene_row` cannot be
+    ///   swapped positionally at the call site — the mistake that would otherwise
+    ///   produce a plausible-looking table in which every body draws another
+    ///   body's transform.
+    /// * Both directions are validated *before* anything is written: a body mapped
+    ///   twice, or a row claimed by two bodies, is rejected rather than resolved by
+    ///   iteration order. A row with two writers is a device-side race, and that is
+    ///   the one failure mode this API exists to make impossible.
+    ///
+    /// A rejected call leaves the previous map in force, so a caller can keep
+    /// stepping after a mistake.
+    ///
+    /// Authoring never clears the table itself: a row that leaves the map keeps
+    /// whatever the last publish pass wrote into it, so a renderer must not assume
+    /// an unmapped row is the identity.
+    ///
+    /// # Errors
+    ///
+    /// [`ResidentRigidError::InvalidInput`] when the world was built with
+    /// `instance_capacity` `0`, when a `body` or a `scene_row` is outside its
+    /// domain, or when the request maps a body or a row twice.
+    /// [`ResidentRigidError::WorldPoisoned`] for a world that latched a run-time
+    /// fault.
+    pub fn author_instance_rows(
+        &mut self,
+        mappings: &[ResidentInstanceMapping],
+    ) -> Result<(), ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+        let table =
+            validate_instance_mappings(mappings, self.body_count, self.config.instance_capacity)?;
+        let (Some(row_table), Some(_)) = (&self.instance_row_table, &self.instances) else {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "instance mapping",
+                reason: "the world has no instance-transform table",
+            });
+        };
+        // One upload of the whole map, ordered before the next frame's submit on
+        // the same queue: the device therefore sees the new map from the next
+        // step on, and never a mixture of two authoring calls.
+        self.queue
+            .write_buffer(row_table, 0, bytemuck::cast_slice(&table));
+        let mapped = table
+            .iter()
+            .filter(|row| **row != INSTANCE_ROW_NONE)
+            .count();
+        self.instance_mapped = u32::try_from(mapped).unwrap_or(u32::MAX);
+        self.instance_rows = table;
+        Ok(())
+    }
+
+    /// Clears the map, so every body stops publishing.
+    ///
+    /// The table's contents are left exactly as the last publish pass left them:
+    /// this is the "unmapped rows keep their contents" contract, and it is what
+    /// lets a scene stop publishing without a full-table write or a stall.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::author_instance_rows`]. On a world with no table this is
+    /// *not* an error only if it is already empty — a call on a world built with
+    /// `instance_capacity: 0` is rejected like any other authoring call.
+    pub fn clear_instance_rows(&mut self) -> Result<(), ResidentRigidError> {
+        self.author_instance_rows(&[])
+    }
+
+    /// Copies the published instance-transform table back to the host.
+    ///
+    /// Diagnosis and testing only. This is a host synchronisation point — it
+    /// submits a copy and waits for it, then counts itself in
+    /// [`Self::host_sync_count`] — so it is deliberately *not* on the step path and
+    /// a renderer must never call it per frame. A world with no table returns an
+    /// empty vector and performs no sync.
+    ///
+    /// # Errors
+    ///
+    /// [`ResidentRigidError::WorldPoisoned`] for a poisoned world, and
+    /// [`ResidentRigidError::DeviceFault`] if the copy or the map fails.
+    pub fn read_instances(&mut self) -> Result<Vec<ResidentInstanceRow>, ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+        let Some(instances) = self.instances.clone() else {
+            return Ok(Vec::new());
+        };
+        let rows = self.config.instance_capacity;
+        // Allocated on first use: a frame never reads the table, so the world's
+        // steady-state footprint is the table alone.
+        let staging = if let Some(staging) = self.instance_staging.clone() {
+            staging
+        } else {
+            let staging = buffer::staging(
+                &self.device,
+                "resident-rigid-instance-staging",
+                u64::from(rows) * INSTANCE_ROW_BYTES,
+            );
+            self.instance_staging = Some(staging.clone());
+            staging
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("resident-rigid-read-instances"),
+            });
+        buffer::copy(
+            &mut encoder,
+            &instances,
+            &staging,
+            u64::from(rows) * INSTANCE_ROW_BYTES,
+        );
+        self.queue.submit([encoder.finish()]);
+
+        self.host_syncs += 1;
+        let packed = buffer::try_read_back::<ResidentInstanceRow>(
+            &self.ctx,
+            &staging,
+            "resident-rigid.read_instances",
+        )
+        .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
+        Ok(packed.into_iter().take(rows as usize).collect())
     }
 
     /// The number of joints this world was built with.
@@ -2211,6 +2548,19 @@ impl GpuResidentRigidWorld {
         .map(Buffer::size)
         .sum::<u64>();
 
+        // Only present when the scene publishes instance transforms; absent is
+        // exactly zero bytes, which is what makes `instance_capacity: 0` free.
+        let published = [
+            &self.instances,
+            &self.instance_row_table,
+            &self.instance_params,
+            &self.instance_staging,
+        ]
+        .into_iter()
+        .flatten()
+        .map(Buffer::size)
+        .sum::<u64>();
+
         let scans = [&self.leaf_scan, &self.body_scan, &self.joint_row_scan]
             .into_iter()
             .map(|chain| {
@@ -2243,7 +2593,7 @@ impl GpuResidentRigidWorld {
             .map(|slot| slot.staging.size())
             .sum::<u64>();
 
-        world + scans + tree + metrics
+        world + published + scans + tree + metrics
     }
 
     /// The most recent metrics snapshot that has landed, if any.
@@ -2316,6 +2666,7 @@ impl GpuResidentRigidWorld {
                 unsupported: lanes[COUNTER_UNSUPPORTED],
                 skipped: lanes[COUNTER_SKIPPED],
                 joint_workgroups,
+                published_revision: lanes[COUNTER_PUBLISHED],
                 frame_index: slot.frame,
             });
         }
@@ -2756,6 +3107,31 @@ impl GpuResidentRigidWorld {
                 "sleep-update",
                 body_count,
                 parity,
+            );
+        }
+
+        // Zero-copy publish: the frame's final poses are now fixed, so mirror the
+        // mapped ones into the renderer's instance-transform table. This is the
+        // last thing that reads a pose and the only pass a renderer consumes
+        // directly; it runs inside this frame's encoder and submission, so the
+        // table is never sampled between a solve and its copy, and it writes
+        // nothing back to the host.
+        //
+        // It is deliberately not gated by the movement flag: a settled scene's
+        // poses do not change, but the revision still has to advance once per
+        // frame, and a renderer uses that "the table I sampled is this frame's" to
+        // decide whether it must re-upload anything. The cost is one dispatch per
+        // frame while a map is authored — and zero dispatches, not a cheap one,
+        // when it is not.
+        if self.instance_mapped > 0
+            && let Some(bg_instance) = &self.bg_instance
+        {
+            self.dispatch_single(
+                &mut encoder,
+                &self.pipelines.publish_instances,
+                "publish-instances",
+                bg_instance,
+                body_count.div_ceil(WORKGROUP),
             );
         }
         self.dispatch_single(

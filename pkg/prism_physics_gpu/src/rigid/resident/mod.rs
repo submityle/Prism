@@ -49,6 +49,8 @@
 //! articulation_tick        quiet timers, joint-aware criterion (only when joints exist)
 //! articulation_promote     sleep a whole quiet island (only when joints exist)
 //! sleep_update             the same two steps for a world with no joints
+//! publish_instances        mapped poses -> the renderer's instance table (only
+//!                          when a map is authored; skipped, not gated, otherwise)
 //! clear_bounds/build_bounds  incremental hierarchy refit
 //! counters -> staging       metrics, asynchronous and non-blocking
 //! ```
@@ -152,6 +154,46 @@
 //! `measure_joint_damping_against_sleep_latency` in `tests/resident_rigid_ragdoll.rs`
 //! reproduces the table.
 //!
+//! ## Instance publication
+//!
+//! The publish pass measured on the same ten-thousand-body grids, under three
+//! configurations of one scene: no instance capacity, the capacity with no map
+//! authored (the pass is skipped, not launched), and every body mapped to its own
+//! row (the most work the pass can ever do). Each frame is followed by a device
+//! poll, as above.
+//!
+//! | scene   | configuration    | mean    | P50   | P95     |
+//! | ------- | ---------------- | ------- | ----- | ------- |
+//! | resting | no instances     | 61.6 ms | 47.4  | 143.0   |
+//! | resting | capacity, no map | 47.5 ms | 40.6  | 77.7    |
+//! | resting | capacity, mapped | 63.7 ms | 55.2  | 119.3   |
+//! | awake   | no instances     | 64.9 ms | 53.2  | 123.2   |
+//! | awake   | capacity, no map | 66.8 ms | 53.7  | 139.8   |
+//! | awake   | capacity, mapped | 65.3 ms | 59.6  | 100.6   |
+//!
+//! Those columns do not measure the pass, and saying so is the honest reading: a
+//! repeat run of the identical `resting / no instances` configuration moved its P50
+//! from 144.6 ms to 47.4 ms, because this machine was compiling and running other
+//! work throughout. Mapped versus unmapped differed by 16 ms one way in one run and
+//! 3 ms the other — both inside that spread. The cost of the pass is therefore
+//! bounded by its traffic rather than measured with a stopwatch: ten thousand bodies
+//! is 1.76 MB of pose reads and 480 KB of row writes per frame in one dispatch of
+//! 157 workgroups, which at a conservative 100 GB/s of unified bandwidth is about
+//! 20 µs — three orders of magnitude below the frame and below this machine's
+//! timing noise. `ten_thousand_bodies_publish_cost` in
+//! `tests/resident_rigid_instance_publish.rs` reproduces the table and prints the
+//! run-to-run spread as its caveat.
+//!
+//! The storage side is exact. `instance_capacity` rows cost 48 bytes each, plus one
+//! `u32` per body for the map and a 16-byte parameter block: at ten thousand bodies
+//! and rows that is 520,020 bytes, against a world that already holds about 139 MB.
+//! The read-back staging buffer is created on the first
+//! [`GpuResidentRigidWorld::read_instances`] and never on the frame path, so a
+//! production scene does not pay host-visible memory for a debug path it never
+//! takes. `instance_capacity: 0` — the default — costs exactly zero bytes and zero
+//! dispatches, and builds a world bit-identical to one built before this feature
+//! existed.
+//!
 //! # Parity with the CPU reference
 //!
 //! `tests/resident_rigid_parity.rs` steps the same scene through this world and
@@ -161,6 +203,124 @@
 //! decoupled contacts, and 1 cm for a five-body sphere column, where a Jacobi
 //! gather converges measurably differently from a sequential sweep. Sleeping is
 //! disabled in that comparison because it is a device-only optimisation.
+//!
+//! # Instances
+//!
+//! A renderer draws an instanced scene by binding a per-instance transform table
+//! that the host uploads once per frame. For a resident world that upload is the
+//! only remaining host round trip in an otherwise device-side pipeline: the bodies
+//! are already on the device, and the transforms were about to be copied off it and
+//! straight back. `# Instances` is the zero-copy replacement — the world writes what
+//! the renderer binds, in the renderer's own layout, on the device, in the frame it
+//! integrates.
+//!
+//! ## The layout contract
+//!
+//! The table is `instance_capacity` rows of [`INSTANCE_ROW_BYTES`] = 48 bytes each.
+//! A row is [`ResidentInstanceRow`], a byte-for-byte mirror of the renderer's
+//! `GpuSceneTransform { rows: [[f32; 4]; 3] }` in
+//! `pkg/prism_render_architecture/src/gpu_scene/upload.rs`:
+//!
+//! ```text
+//! row = [ m00 m01 m02 tx ]   // rows[0]
+//!       [ m10 m11 m12 ty ]   // rows[1]
+//!       [ m20 m21 m22 tz ]   // rows[2]
+//! ```
+//!
+//! Row-major affine 3×4, rotation in the leading 3×3, translation in the fourth
+//! column — the same convention as the scene transform it replaces, and the same
+//! one [`ResidentInstanceRow::from_pose`] produces on the host. This crate does not
+//! depend on the render crate and must not start: the layout is replicated here and
+//! pinned by hand-written unit tests in `instance.rs` (identity, translation,
+//! quarter turn, composition) plus a device test in
+//! `tests/resident_rigid_instance_publish.rs`. **If the render struct ever changes,
+//! that test fails and this section is what it points at** — the two 48s are one
+//! contract in two crates, not two coincidences.
+//!
+//! Bodies carry a position and an orientation and no per-body scale, so
+//! `world = translation(position) * rotation(orientation)` is the *complete*
+//! transform: nothing a body owns is dropped on the way to the renderer. The
+//! renderer's struct has no scale slot either, which is why this is a mirror rather
+//! than a subset.
+//!
+//! ## The mapping contract
+//!
+//! The map from body to scene row is authored, not implied. `instance_capacity > 0`
+//! allocates the table ([`GpuResidentRigidWorld::instance_buffer`]), and
+//! [`GpuResidentRigidWorld::author_instance_rows`] sets the whole map at once as
+//! `(body, scene_row)` pairs; [`GpuResidentRigidWorld::instance_row_of`] reads it
+//! back on the host. Rules:
+//!
+//! * **Unmapped bodies write nothing.** A body that is not in the map does not
+//!   appear in the pass at all, and its row keeps whatever the last publish left
+//!   there. The table is never cleared by physics — a scene that stops drawing an
+//!   instance leaves a stale row, and that is the renderer's stale row to overwrite
+//!   or ignore, because clearing it here would be a device write to memory nobody
+//!   asked for.
+//! * **Authoring replaces, never edits.** The map is exactly the last call's slice,
+//!   so rebuilding a scene cannot leave a stale assignment behind. A rejected call
+//!   (duplicate body, duplicate row, out-of-range body or row, or no table at all —
+//!   all [`ResidentRigidError::InvalidInput`]) leaves the previous map in force.
+//! * **One writer per row.** Two bodies on one row is rejected rather than resolved
+//!   by iteration order: it would be a device-side race, and a renderer would draw
+//!   whichever lane landed last. This is the reason the API takes a whole table and
+//!   validates both directions before writing a byte.
+//! * **Authoring is host-side and free.** It uploads one `u32` per body and counts
+//!   no host sync; it must be called between frames, like any other mutation.
+//!
+//! ## Revision semantics
+//!
+//! The pass increments one counter lane per frame, surfaced as
+//! [`ResidentMetrics::published_revision`]: monotonic across the world's lifetime,
+//! advancing by exactly one per frame *while a map is authored*, and staying at zero
+//! when it is not, because then the pass does not launch. The lane is the one lane
+//! the frame's `reset_scratch` does not clear, which is what makes it monotonic
+//! without any host write.
+//!
+//! Two properties fall out of that. First, "the table is newer than the one I drew
+//! last frame" is answerable from the metrics the world already publishes
+//! asynchronously — no readback, no fence, no stall. Second, the revision advances
+//! on frames where nothing moved, because a settled scene's rows are still the
+//! rows the renderer must bind *this* frame; the pass sits outside the movement
+//! gate on purpose. It is skipped entirely — zero dispatches, not a cheap one —
+//! when the map is empty.
+//!
+//! ## What the render side still has to do
+//!
+//! This crate delivers the table and its handle; it does not deliver the binding.
+//! To complete the zero-copy path, a renderer must:
+//!
+//! * **Bind this buffer where its instance table lives.** That is, construct its
+//!   instance bind group from
+//!   [`GpuResidentRigidWorld::instance_buffer`]`().buffer` instead of its own upload
+//!   buffer, and stop uploading per-instance transforms for the mapped bodies. The
+//!   buffer is created for `STORAGE | COPY_SRC`. Binding it as read-only storage
+//!   from the vertex stage needs the adapter's storage-buffer-in-vertex-stage
+//!   support; where that is missing, the renderer can copy it into its vertex buffer
+//!   on the device — one copy command, still zero host traffic.
+//! * **Keep its instance order equal to the rows it authored.** `scene_row` is the
+//!   renderer's own index; if the scene graph reorders its instances, it must
+//!   re-author. Sort the renderer's instances by row and the two orders cannot
+//!   disagree.
+//! * **Handle the device generation.** A world belongs to one device and one
+//!   context; the buffer handle is valid exactly as long as that world is. A
+//!   device-lost event invalidates the table with the world, not separately.
+//!
+//! ## What cannot be delivered here
+//!
+//! * **Render-side binding and the draw itself.** Out of scope by design (this
+//!   crate does not link a renderer).
+//! * **`previous_transforms` for temporal reprojection.** A TAA-style pass needs
+//!   last frame's table as well as this frame's, and this buffer is overwritten in
+//!   place: after the publish pass there is no device-side copy of the previous
+//!   frame. Physics can offer a second table and write both, but *which* history
+//!   depth a renderer needs (one frame, or one per in-flight frame with its own
+//!   row) is a render-side decision, and paying for a second 48 B × capacity buffer
+//!   in every physics world would tax scenes that do not reproject. The
+//!   recommended composition is a renderer-owned copy of this buffer at the top of
+//!   its frame (`copy_buffer_to_buffer`, on the device, one command) — the table is
+//!   then exactly as consistent as the renderer's own history, and physics keeps
+//!   publishing one buffer.
 //!
 //! # Joints
 //!
@@ -222,6 +382,12 @@
 //!   static-pair check are facts about where the world *is*, which only the device
 //!   knows. It counts in `host_sync_count()`. `remove_joint` reads nothing. Both are
 //!   documented in the method that spends it.
+//! * **The instance map follows the same rules.** It is authored by replacing the
+//!   whole table ([`GpuResidentRigidWorld::author_instance_rows`]), never by
+//!   editing one entry, and it is subject to the same "between frames, same
+//!   thread" rule as a joint mutation: the table it uploads is read by the next
+//!   frame's publish pass, and authoring costs no host sync because the map is
+//!   entirely a host-side decision. See `# Instances`.
 //! * **Forbidden mid-step.** Mutations must be called between frames: while no
 //!   `step` is outstanding, before the next one, in the same thread that owns the
 //!   world. They rewrite one joint slot, the articulation tables and the joint
@@ -453,6 +619,7 @@
 
 mod capsule_twin;
 mod error;
+mod instance;
 mod joint;
 mod layout;
 mod scene;
@@ -460,6 +627,10 @@ mod world;
 
 pub use capsule_twin::{capsule_axis_of, resident_manifold, ResidentManifold};
 pub use error::{LatchedFailure, ResidentRigidError};
+pub use instance::{
+    ResidentInstanceBuffer, ResidentInstanceMapping, ResidentInstanceRow, INSTANCE_LAYOUT_VERSION,
+    INSTANCE_ROW_BYTES, INSTANCE_ROW_NONE,
+};
 pub use joint::{
     ResidentJoint, ResidentJointDamping, ResidentJointHandle, ResidentJointKind,
     ResidentJointMotor, ResidentJointSnapshot,
