@@ -98,6 +98,7 @@ pub mod persistence_codec;
 pub mod picking;
 pub mod plan;
 pub mod plan_codec;
+pub mod prefab_chain;
 pub mod prefab_override;
 #[cfg(feature = "materialize")]
 pub mod property_apply;
@@ -221,6 +222,10 @@ pub use plan_codec::{
     decode_plan, decode_plan_view, encode_plan, ArchetypeGroupView, ColumnView, PlanCodecError,
     PlanDecodeLimits, PlanView,
 };
+pub use prefab_chain::{
+    ChainInstance, FieldOrigin, PrefabChain, PrefabChainBudgets, PrefabChainError, PrefabId,
+    PrefabNode, ResolvedField, ResolvedFields, INSTANCE_DEPTH,
+};
 pub use prefab_override::{
     decode_override_layers, encode_override_layers, merge_override_layers,
     override_layers_encoded_size, retain_across_plans, retain_override_set,
@@ -333,6 +338,10 @@ pub mod prelude {
     pub use crate::plan_codec::{
         decode_plan, decode_plan_view, encode_plan, ArchetypeGroupView, ColumnView, PlanCodecError,
         PlanDecodeLimits, PlanView,
+    };
+    pub use crate::prefab_chain::{
+        ChainInstance, FieldOrigin, PrefabChain, PrefabChainBudgets, PrefabChainError, PrefabId,
+        PrefabNode, ResolvedFields, INSTANCE_DEPTH,
     };
     pub use crate::prefab_override::{
         merge_override_layers, retain_across_plans, retain_override_set, retain_override_set_with,
@@ -478,6 +487,10 @@ mod plan_codec_tests;
 #[cfg(test)]
 #[path = "../text/unit/prefab_override.rs"]
 mod prefab_override_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/prefab_chain.rs"]
+mod prefab_chain_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/property_apply.rs"]
