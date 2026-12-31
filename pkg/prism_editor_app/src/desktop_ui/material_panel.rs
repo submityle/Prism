@@ -3438,8 +3438,14 @@ pub fn read_published_package(dir: &Path) -> Result<MaterialPublishedPackage, St
     let manifest_path = dir.join(PUBLISH_MANIFEST_FILE);
     let manifest = std::fs::read_to_string(&manifest_path)
         .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+    let fields = parse_manifest_fields(&manifest)
+        .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
     let field = |key: &str| -> Result<&str, String> {
-        let mut values: Vec<&str> = manifest_field(&manifest, key).collect();
+        let mut values: Vec<&str> = fields
+            .iter()
+            .filter(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+            .collect();
         match values.len() {
             0 => Err(format!(
                 "{} is missing the \"{key}\" field",
@@ -3502,24 +3508,164 @@ pub fn read_published_package(dir: &Path) -> Result<MaterialPublishedPackage, St
     })
 }
 
-/// Every `"key": value` line of the flat part of a publish manifest.
+/// Scalar fields of a publish manifest, in file order.
 ///
-/// The writer emits one field per line and never nests a scalar under another
-/// key, so a line scan cannot confuse `layered_costs` entries (which carry the
-/// resource labels as keys, not these field names) with the fields above. The
-/// reader still returns *every* match instead of the first: a hand-edited
-/// manifest that names a field twice is ambiguous, and picking one of the two
-/// would silently choose which hash to trust.
-fn manifest_field<'a>(
-    manifest: &'a str,
-    key: &str,
-) -> impl Iterator<Item = &'a str> + 'a {
-    let needle = format!("\"{key}\":");
-    manifest.lines().filter_map(move |line| {
-        let rest = line.trim().strip_prefix(needle.as_str())?;
-        let rest = rest.trim().trim_end_matches(',').trim();
-        Some(rest.trim_matches('"'))
-    })
+/// The crate has no JSON dependency, so this is a deliberately small reader for
+/// the one shape a manifest has: a top-level object whose values are strings,
+/// numbers, `null`, or nested objects/arrays whose contents are ignored. It
+/// tracks nesting instead of scanning lines, because a package can be copied
+/// from anywhere and a manifest re-serialised onto one line must still parse.
+///
+/// Nested members are skipped rather than flattened: `layered_costs` carries
+/// per-resource keys, and a cost label that happened to match a top-level field
+/// name must never shadow the real field.
+fn parse_manifest_fields(text: &str) -> Result<Vec<(String, String)>, String> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut fields: Vec<(String, String)> = Vec::new();
+    skip_json_space(bytes, &mut index);
+    expect_json_byte(bytes, &mut index, b'{', "a JSON object")?;
+    loop {
+        skip_json_space(bytes, &mut index);
+        match bytes.get(index) {
+            Some(b'}') => {
+                index += 1;
+                break;
+            }
+            Some(b',') => {
+                index += 1;
+                continue;
+            }
+            Some(b'"') => {}
+            Some(other) => {
+                return Err(format!(
+                    "expected a field name at byte {index}, found '{}'",
+                    *other as char
+                ));
+            }
+            None => return Err("the object is not closed".to_owned()),
+        }
+        let key = read_json_string(bytes, &mut index)?;
+        skip_json_space(bytes, &mut index);
+        expect_json_byte(bytes, &mut index, b':', "a field separator")?;
+        skip_json_space(bytes, &mut index);
+        match bytes.get(index) {
+            Some(b'{') => skip_json_nested(bytes, &mut index, b'{', b'}')?,
+            Some(b'[') => skip_json_nested(bytes, &mut index, b'[', b']')?,
+            Some(b'"') => {
+                let value = read_json_string(bytes, &mut index)?;
+                fields.push((key, value));
+            }
+            Some(_) => {
+                let start = index;
+                while let Some(byte) = bytes.get(index) {
+                    if matches!(byte, b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r') {
+                        break;
+                    }
+                    index += 1;
+                }
+                fields.push((key, text[start..index].to_owned()));
+            }
+            None => return Err("a field value is missing".to_owned()),
+        }
+    }
+    skip_json_space(bytes, &mut index);
+    if index != bytes.len() {
+        return Err(format!("trailing content after the object at byte {index}"));
+    }
+    Ok(fields)
+}
+
+fn skip_json_space(bytes: &[u8], index: &mut usize) {
+    while matches!(bytes.get(*index), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        *index += 1;
+    }
+}
+
+fn expect_json_byte(
+    bytes: &[u8],
+    index: &mut usize,
+    expected: u8,
+    what: &str,
+) -> Result<(), String> {
+    match bytes.get(*index) {
+        Some(byte) if *byte == expected => {
+            *index += 1;
+            Ok(())
+        }
+        Some(byte) => Err(format!(
+            "expected {what} at byte {index}, found '{}'",
+            *byte as char
+        )),
+        None => Err(format!("expected {what} at the end of the manifest")),
+    }
+}
+
+/// Reads a JSON string, resolving the escapes the writer emits (`\\`, `\"`,
+/// `\n`, `\r`, `\t`). Other escapes are refused rather than guessed.
+fn read_json_string(bytes: &[u8], index: &mut usize) -> Result<String, String> {
+    expect_json_byte(bytes, index, b'"', "a string")?;
+    let mut out = String::new();
+    loop {
+        match bytes.get(*index) {
+            Some(b'"') => {
+                *index += 1;
+                return Ok(out);
+            }
+            Some(b'\\') => {
+                *index += 1;
+                match bytes.get(*index) {
+                    Some(b'"') => out.push('"'),
+                    Some(b'\\') => out.push('\\'),
+                    Some(b'n') => out.push('\n'),
+                    Some(b'r') => out.push('\r'),
+                    Some(b't') => out.push('\t'),
+                    Some(other) => {
+                        return Err(format!(
+                            "unsupported escape '\\{}' at byte {index}",
+                            *other as char
+                        ));
+                    }
+                    None => return Err("an escape ends the manifest".to_owned()),
+                }
+                *index += 1;
+            }
+            Some(byte) => {
+                out.push(*byte as char);
+                *index += 1;
+            }
+            None => return Err("an unterminated string ends the manifest".to_owned()),
+        }
+    }
+}
+
+fn skip_json_nested(
+    bytes: &[u8],
+    index: &mut usize,
+    open: u8,
+    close: u8,
+) -> Result<(), String> {
+    let mut depth = 0usize;
+    loop {
+        match bytes.get(*index) {
+            Some(byte) if *byte == b'"' => {
+                let _ = read_json_string(bytes, index)?;
+            }
+            Some(byte) if *byte == open => {
+                depth += 1;
+                *index += 1;
+            }
+            Some(byte) if *byte == close => {
+                depth = depth.saturating_sub(1);
+                *index += 1;
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+            Some(_) => *index += 1,
+            None => return Err("a nested value is not closed".to_owned()),
+        }
+    }
 }
 
 fn publish_manifest(

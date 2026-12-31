@@ -3420,3 +3420,50 @@ fn material_panel_rejects_a_package_that_does_not_match_its_manifest() {
         "the reader must name the refused version, got: {error}"
     );
 }
+
+#[test]
+fn material_panel_reads_a_reformatted_manifest_without_trusting_layout() {
+    let dir = Directory::new("open-layout");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    assert!(matches!(
+        panel.publish(),
+        MaterialPublishOutcome::Published { .. }
+    ));
+    let package = dir.path().join("smooth");
+    let manifest_path = package.join(PUBLISH_MANIFEST_FILE);
+    let baseline = read_published_package(&package).expect("read the published package");
+
+    // A manifest re-serialised onto one line must still parse: the reader
+    // tracks nesting, it does not rely on the writer's line breaks.
+    let compact = read_file(&manifest_path)
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ");
+    fs::write(&manifest_path, &compact).expect("compact the manifest");
+    let summary = read_published_package(&package).expect("one-line manifest parses");
+    assert_eq!(summary, baseline);
+
+    // A nested member may not shadow a top-level field, even when it reuses the
+    // name: `layered_costs` carries resource labels as keys.
+    let shadowed = compact.replace(
+        "\"layered_costs\": {",
+        "\"layered_costs\": { \"revision\": 7, \"material\": \"shadow\",",
+    );
+    fs::write(&manifest_path, &shadowed).expect("nest a shadowing field");
+    let summary = read_published_package(&package).expect("nested members are skipped");
+    assert_eq!(summary, baseline);
+    assert_eq!(summary.revision, 0);
+    assert_eq!(summary.material, "smooth");
+
+    // A truncated manifest is an error, not a partial package.
+    let truncated = compact.trim_end_matches('}').trim_end_matches(' ').to_owned();
+    fs::write(&manifest_path, &truncated).expect("truncate the manifest");
+    let error = read_published_package(&package).expect_err("truncated manifests are refused");
+    assert!(
+        error.contains("not closed") || error.contains("missing"),
+        "the reader must refuse a truncated manifest, got: {error}"
+    );
+}
