@@ -45,11 +45,38 @@ pub const SHADOW_CASCADE_SLOTS: usize = MAX_SHADOW_DIRECTIONALS * CASCADE_COUNT;
 /// shadowed area lights, so two tiles rarely need the same eight.
 pub const AREA_SHADOW_SLOTS: usize = 8;
 
+/// Maximum number of dedicated spot-light layers in the same atlas.
+///
+/// A spot light is a punctual emitter with a cone, so its map is a perspective
+/// fit from the light itself — the same shape as an area light's fit and a
+/// strict subset of its work. Eight is the same budget the area lights get:
+/// a room lit by a few spots plus one window keeps every shadowed emitter
+/// (the composite shadows up to [`SHADOW_AREA_PIXEL_BUDGET`] of them per
+/// pixel), and the atlas stays a single array texture.
+pub const SHADOW_SPOT_SLOTS: usize = 8;
+
+/// Byte stride of one [`ShadowSpotSlot`] in the uniform block.
+///
+/// Eight `f32`/`u32` words — the same shape as [`ShadowAreaSlot`], so 32 bytes
+/// already satisfies the 16-byte uniform array rule and no padding is needed.
+/// The near plane is *derived* (`point_near_plane(far)`) rather than
+/// stored, exactly like the area slot's, so the two layouts cannot drift.
+pub const SHADOW_SPOT_STRIDE: usize = 32;
+
+/// First array layer a spot light may own.
+///
+/// Spot layers follow the cascade layers and precede the area layers, so the
+/// three groups stay contiguous and each keeps its own budget.
+pub const SHADOW_SPOT_LAYER_BASE: u32 = SHADOW_CASCADE_SLOTS as u32;
+
+/// First array layer an area light may own.
+pub const SHADOW_AREA_LAYER_BASE: u32 = SHADOW_SPOT_LAYER_BASE + SHADOW_SPOT_SLOTS as u32;
+
 /// Total number of array layers the shadow atlas can hold.
 ///
-/// Cascade layers come first, area layers after them; the caster pass and the
-/// composite both walk this many layers.
-pub const SHADOW_TOTAL_SLOTS: usize = SHADOW_CASCADE_SLOTS + AREA_SHADOW_SLOTS;
+/// Cascade layers come first, spot layers after them, area layers last; the
+/// caster pass and the composite both walk this many layers.
+pub const SHADOW_TOTAL_SLOTS: usize = SHADOW_CASCADE_SLOTS + SHADOW_SPOT_SLOTS + AREA_SHADOW_SLOTS;
 
 /// Byte stride of one [`ShadowCascadeSlot`] in the uniform block.
 ///
@@ -65,9 +92,12 @@ pub const SHADOW_AREA_STRIDE: usize = 32;
 
 /// Byte size of the shadow uniform block.
 ///
-/// `16` bytes of header, then the cascade slots, then the area slots.
+/// `16` bytes of header, then the cascade slots, then the spot slots, then the
+/// area slots (1040 bytes).
 pub const SHADOW_UNIFORM_BYTES: usize =
-    16 + SHADOW_CASCADE_SLOTS * SHADOW_CASCADE_STRIDE + AREA_SHADOW_SLOTS * SHADOW_AREA_STRIDE;
+    16 + SHADOW_CASCADE_SLOTS * SHADOW_CASCADE_STRIDE
+        + SHADOW_SPOT_SLOTS * SHADOW_SPOT_STRIDE
+        + AREA_SHADOW_SLOTS * SHADOW_AREA_STRIDE;
 
 /// Number of `mat4x4<f32>` matrices in the storage buffer.
 ///
@@ -96,6 +126,57 @@ pub const SHADOW_AREA_COUNT_SHIFT: u32 = 8;
 
 /// Mask of the area-slot count inside `flags`.
 pub const SHADOW_AREA_COUNT_MASK: u32 = 0xf << SHADOW_AREA_COUNT_SHIFT;
+
+/// `flags` bit shift of the spot-slot count.
+///
+/// The area count owns bits 8..12; the spot count takes the next four. Both fit
+/// in the 16-byte header for the same reason (see
+/// [`SHADOW_AREA_COUNT_SHIFT`]), and [`SHADOW_SPOT_SLOTS`] is 8, so four bits
+/// are exactly enough.
+pub const SHADOW_SPOT_COUNT_SHIFT: u32 = 12;
+
+/// Mask of the spot-slot count inside `flags`.
+pub const SHADOW_SPOT_COUNT_MASK: u32 = 0xf << SHADOW_SPOT_COUNT_SHIFT;
+
+/// Depth ratio between the spot map's near and far planes.
+///
+/// The spot map is fit to the light's own cone, so its far plane is the light's
+/// range and its near plane is this much closer
+/// ([`prism_render_architecture::lighting::shadow_point::POINT_SHADOW_NEAR_RATIO`],
+/// shared with the point-light cube). A spot light fits two orders of magnitude
+/// of depth in a single 32-bit depth buffer; half precision would need a bigger
+/// ratio. The shader mirrors it as its own `SHADOW_SPOT_DEPTH_RATIO`.
+pub const SHADOW_SPOT_DEPTH_RATIO: f32 = 64.0;
+
+/// Widest aperture one spot layer may fit, as a field of view.
+///
+/// A cone whose half-angle approaches 90 degrees cannot be covered by a single
+/// perspective layer, so a light beyond this aperture is **not fitted at all**
+/// (it keeps the scalar `visibility`, i.e. it stays unshadowed) rather than being
+/// rendered into a map that covers less than the light and leaks light outside
+/// it. Negative `cos_outer` — a cone wider than a hemisphere half-angle — is
+/// legitimate up to this cap and is deliberately not clamped to a positive
+/// cosine: clamping would silently narrow a 120 degree spot into a 90 degree
+/// one.
+pub const SHADOW_SPOT_MAX_FOV_RADIANS: f32 = 170.0 * core::f32::consts::PI / 180.0;
+
+/// Radius of the spot map's 3x3 PCF neighbourhood, in texels.
+///
+/// One texel: the map is a perspective fit whose texel size grows with depth
+/// exactly like a cascade's, so a radius-1 cross-plus-centre square covers the
+/// same footprint the cascade filter does.
+pub const SHADOW_SPOT_PCF_RADIUS: i32 = 1;
+
+/// Shadow taps one spot light spends per pixel.
+pub const SHADOW_SPOT_PCF_TAPS: usize = ((SHADOW_SPOT_PCF_RADIUS * 2 + 1) * (SHADOW_SPOT_PCF_RADIUS * 2 + 1)) as usize;
+
+/// Total spot shadow taps a fully shadowed pixel may spend.
+///
+/// Every spot light the composite visits costs its own 3x3 PCF, and the loop has
+/// no per-pixel budget of its own: a punctual light is shadowed iff it owns a
+/// layer, so the worst case is every [`SHADOW_SPOT_SLOTS`] layer, each sampled by
+/// a pixel that all of them reach.
+pub const SHADOW_SPOT_TAP_BUDGET: usize = SHADOW_SPOT_SLOTS * SHADOW_SPOT_PCF_TAPS;
 
 /// Golden-ratio fraction used by both the blocker search and the area PCF.
 ///
@@ -287,6 +368,63 @@ impl ShadowAreaSlot {
     }
 }
 
+/// One spot light's dedicated atlas layer, as the shader sees it.
+///
+/// A spot light is fitted from the light's own position down its own cone, so
+/// unlike [`ShadowAreaSlot`] its map is a *perspective* depth map: the shader
+/// reconstructs the receiver's light-space distance through
+/// `near * far / (far - depth * (far - near))` rather than multiplying by a
+/// span. `near` is derived from `far` by
+/// [`prism_render_architecture::lighting::shadow_point::point_near_plane`], so
+/// the slot does not store it and a spot and a point at the same range cannot
+/// disagree about their depth range.
+///
+/// The emitter geometry — position, cone axis and the two cone widths — is *not*
+/// duplicated here: the shader already holds the light's own table entry when it
+/// asks for the shadow, so it passes it in and the cone test cannot read a
+/// neighbouring light's axis. What the slot does duplicate is the decoded
+/// `cos_outer`, because the CPU fit needs the same number and decoding it twice
+/// from `spot_scale`/`spot_offset` is how the two sides drift apart.
+///
+/// The layout is asserted by `uniform_layout_matches_the_shader_contract`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct ShadowSpotSlot {
+    /// Index into the composite's punctual table (`lights.punctuals[i]`) that
+    /// owns this layer, or `u32::MAX` when the slot is unused.
+    pub light_index: u32,
+    /// Array layer holding this light's depth map.
+    pub layer: u32,
+    /// `1.0` when the layer was rendered this frame, `0.0` otherwise.
+    pub enabled: f32,
+    /// Cosine of the cone's outer half-angle, the fit's field-of-view limit.
+    pub cos_outer: f32,
+    /// Far plane of the fit, which is the light's range (or
+    /// [`prism_render_architecture::lighting::shadow_point::punctual_far_plane`]'s
+    /// default when the light has none), in world units.
+    pub far: f32,
+    /// World size of one texel, for the normal-offset bias.
+    pub texel_world_size: f32,
+    /// Normalised depth bias at slope one; the shader scales it by the slope.
+    pub depth_bias: f32,
+    /// World-space normal-offset distance.
+    pub normal_bias: f32,
+}
+
+impl ShadowSpotSlot {
+    /// Near plane of this slot's fit, in world units.
+    #[must_use]
+    pub fn near(&self) -> f32 {
+        prism_render_architecture::lighting::shadow_point::point_near_plane(self.far)
+    }
+
+    /// Whether this slot is the one `light_index` owns.
+    #[must_use]
+    pub const fn is_owned_by(&self, light_index: u32) -> bool {
+        self.light_index == light_index
+    }
+}
+
 /// The uniform block bound at `@group(3) @binding(0)` of the composite.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -302,6 +440,9 @@ pub struct ShadowUniforms {
     pub flags: u32,
     /// Cascade slots, `set * CASCADE_COUNT + cascade`.
     pub cascades: [ShadowCascadeSlot; SHADOW_CASCADE_SLOTS],
+    /// Spot-light slots, packed in importance order; slot `i`'s matrix and
+    /// layer are named by the slot itself.
+    pub spots: [ShadowSpotSlot; SHADOW_SPOT_SLOTS],
     /// Area-light slots, packed in importance order; slot `i`'s matrix and
     /// layer are named by the slot itself.
     pub areas: [ShadowAreaSlot; AREA_SHADOW_SLOTS],
@@ -315,6 +456,7 @@ impl Default for ShadowUniforms {
             resolution: 0,
             flags: 0,
             cascades: [ShadowCascadeSlot::default(); SHADOW_CASCADE_SLOTS],
+            spots: [ShadowSpotSlot::default(); SHADOW_SPOT_SLOTS],
             areas: [ShadowAreaSlot::default(); AREA_SHADOW_SLOTS],
         }
     }
@@ -339,6 +481,16 @@ impl ShadowUniforms {
                 layer_base: 0.0,
                 _pad: 0.0,
             }; SHADOW_CASCADE_SLOTS],
+            spots: [ShadowSpotSlot {
+                light_index: u32::MAX,
+                layer: 0,
+                enabled: 0.0,
+                cos_outer: 0.0,
+                far: 0.0,
+                texel_world_size: 0.0,
+                depth_bias: 0.0,
+                normal_bias: 0.0,
+            }; SHADOW_SPOT_SLOTS],
             areas: [ShadowAreaSlot {
                 light_index: u32::MAX,
                 layer: 0,
@@ -379,6 +531,39 @@ impl ShadowUniforms {
         debug_assert!(count as usize <= AREA_SHADOW_SLOTS);
         self.flags = (self.flags & !SHADOW_AREA_COUNT_MASK)
             | ((count << SHADOW_AREA_COUNT_SHIFT) & SHADOW_AREA_COUNT_MASK);
+    }
+
+    /// The spot slot for `index`, if it holds a rendered layer.
+    #[must_use]
+    pub fn spot_slot(&self, index: u32) -> Option<&ShadowSpotSlot> {
+        let slot = self.spots.get(index as usize)?;
+        (slot.enabled > 0.5).then_some(slot)
+    }
+
+    /// The spot slot that `light_index` owns, if any.
+    ///
+    /// The scan mirrors the shader's own (`shadow_spot_slot_index`): eight
+    /// uniform words, no texture read, so a light that owns no layer costs
+    /// nothing at the sampling site.
+    #[must_use]
+    pub fn spot_slot_of(&self, light_index: u32) -> Option<&ShadowSpotSlot> {
+        self.spots
+            .iter()
+            .take(self.spot_slot_count() as usize)
+            .find(|slot| slot.enabled > 0.5 && slot.is_owned_by(light_index))
+    }
+
+    /// Number of spot layers this frame filled.
+    #[must_use]
+    pub const fn spot_slot_count(&self) -> u32 {
+        (self.flags & SHADOW_SPOT_COUNT_MASK) >> SHADOW_SPOT_COUNT_SHIFT
+    }
+
+    /// Store the spot-layer count in the spare bits of `flags`.
+    pub fn set_spot_slot_count(&mut self, count: u32) {
+        debug_assert!(count as usize <= SHADOW_SPOT_SLOTS);
+        self.flags = (self.flags & !SHADOW_SPOT_COUNT_MASK)
+            | ((count << SHADOW_SPOT_COUNT_SHIFT) & SHADOW_SPOT_COUNT_MASK);
     }
 }
 
@@ -782,6 +967,203 @@ fn area_stable_up(forward: Vec3) -> Vec3 {
     }
 }
 
+/// One spot light as the planner sees it.
+///
+/// The geometry the map is fitted from. `cos_outer` is decoded once, by
+/// [`Self::new`], from the shader's own cone encoding, so the CPU and the GPU
+/// cannot disagree about where the cone ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSpotLight {
+    /// Emitter position in world space (`lights.punctuals[i].position_range.xyz`).
+    pub position: Vec3,
+    /// Cone axis, pointing **from the emitter into the scene**.
+    pub axis: Vec3,
+    /// Cosine of the cone's outer half-angle, in `(0, 1)`.
+    pub cos_outer: f32,
+    /// Influence radius in world units; `0` means "no range window".
+    pub range: f32,
+    /// Higher wins when more lights ask for a layer than the atlas has room for.
+    pub importance: f32,
+    /// Whether this light asked for a shadow map.
+    pub cast_shadows: bool,
+}
+
+impl ShadowSpotLight {
+    /// A light that owns no layer.
+    ///
+    /// The planner is fed one of these for every *punctual* light so its
+    /// position in the slice stays the composite's table index: a point light
+    /// and a spot light that cannot be fitted both take the identity slot with
+    /// `cast_shadows == false` instead of shortening the list and shifting every
+    /// later light's index.
+    #[must_use]
+    pub const fn inactive() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            axis: Vec3::NEG_Z,
+            cos_outer: 1.0,
+            range: 0.0,
+            importance: 0.0,
+            cast_shadows: false,
+        }
+    }
+
+    /// A spot light from the shader's cone encoding.
+    ///
+    /// # The encoding, and why the axis convention matters
+    ///
+    /// The composite attenuates a spot with
+    ///
+    ///     let cone = clamp(dot(light.direction_spot_offset.xyz, -direction)
+    ///         * light.intensity_spot_scale.w + light.direction_spot_offset.w, 0.0, 1.0);
+    ///
+    /// where `direction = normalize(light_position - pixel)` points **from the
+    /// receiver back to the light**. Inverting the scene builder's encoding
+    /// (`spot_scale = 1 / (cos_inner - cos_outer)`,
+    /// `spot_offset = -cos_outer / (cos_inner - cos_outer)`):
+    ///
+    ///     cone = dot(axis, -direction) * spot_scale + spot_offset
+    ///          = (cos(theta) - cos_outer) / (cos_inner - cos_outer)
+    ///
+    /// so the cone is *open* (`cone > 0`) exactly when `cos(theta) > cos_outer`,
+    /// i.e. when the receiver is within the outer half-angle of the axis that
+    /// `dot(axis, -direction)` measures — the emitter to scene direction. That
+    /// is the convention [`ShadowSpotLight::axis`] uses, and the fit's
+    /// projection looks along it, so "inside the cone" and "inside the map" are
+    /// the same test.
+    ///
+    /// Returns `None` — a light with no cone to fit — when `spot_scale` is zero
+    /// (a point light), when either coefficient is non-finite, or when the
+    /// decoded angle collapses onto the axis or onto the horizon.
+    #[must_use]
+    pub fn new(
+        position: Vec3,
+        axis: Vec3,
+        spot_scale: f32,
+        spot_offset: f32,
+        range: f32,
+        importance: f32,
+    ) -> Option<Self> {
+        let cos_outer = spot_cos_outer(spot_scale, spot_offset)?;
+        Some(Self {
+            position,
+            axis,
+            cos_outer,
+            range,
+            importance,
+            cast_shadows: true,
+        })
+    }
+}
+
+/// Decodes the shader's `spot_scale`/`spot_offset` pair into `cos_outer`.
+///
+/// Delegates to [`prism_render_architecture::lighting::shadow_point::spot_cone_cosines`],
+/// which inverts the same linear ramp the direct-light shader evaluates
+/// (`cone = dot(axis, -direction) * spot_scale + spot_offset`, clamped to
+/// `[0, 1]`): `cos_outer = -spot_offset / spot_scale`. One decoder serves the
+/// point-light cube map and this one, so the two paths cannot disagree about
+/// where a cone ends.
+///
+/// A negative `cos_outer` is a cone wider than a hemisphere half-angle and is
+/// allowed here; whether it can be *fitted* is [`fit_spot`]'s decision
+/// ([`SHADOW_SPOT_MAX_FOV_RADIANS`]). Returns `None` for a point light
+/// (`spot_scale <= 0`), a non-finite coefficient pair, or a cone with no cutoff.
+#[must_use]
+pub fn spot_cos_outer(spot_scale: f32, spot_offset: f32) -> Option<f32> {
+    let (cos_inner, cos_outer) =
+        prism_render_architecture::lighting::shadow_point::spot_cone_cosines(
+            spot_scale,
+            spot_offset,
+        )?;
+    debug_assert!(cos_inner > cos_outer);
+    Some(cos_outer)
+}
+
+/// One spot light's fitted map, before it is packed into the plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpotFit {
+    view_proj: Mat4,
+    /// Texel size at the far plane of the perspective map.
+    texel_world_size: f32,
+    depth_bias: f32,
+    normal_bias: f32,
+    /// Far plane, i.e. the light's range (or the unbounded reach).
+    far: f32,
+    /// Near plane (`point_near_plane(far)`).
+    near: f32,
+    /// The decoded cone width the fit was built for.
+    cos_outer: f32,
+}
+
+/// Fits one spot light's perspective depth map.
+///
+/// The view sits at the **light's own position** looking down its cone axis, and
+/// the projection's field of view is the cone's own aperture
+/// (`2 * acos(cos_outer)`), so the map's uv square and the cone are aligned: a
+/// receiver inside the cone projects inside `[0, 1]`, and one outside it is
+/// either rejected by the cone test or lands outside the square. The near plane
+/// is `point_near_plane(far)` so the map keeps its precision in the near field,
+/// where the light's own falloff is brightest.
+///
+/// Returns `None` when the fit cannot be built: zero resolution, a degenerate
+/// axis, a non-finite range, or a matrix that came out non-finite.
+fn fit_spot(light: &ShadowSpotLight, resolution: u32) -> Option<SpotFit> {
+    if resolution == 0 {
+        return None;
+    }
+    let axis_length_squared = light.axis.length_squared();
+    if !axis_length_squared.is_finite() || axis_length_squared <= 1.0e-12 {
+        return None;
+    }
+    let axis = light.axis / axis_length_squared.sqrt();
+    if !light.cos_outer.is_finite() {
+        return None;
+    }
+    let cos_outer = light.cos_outer;
+    // `cos_outer` is the cosine of the *half* angle, so the aperture is twice
+    // its arc cosine. A cone wider than [`SHADOW_SPOT_MAX_FOV_RADIANS`] needs
+    // more than one perspective layer, so it is refused here — the planner then
+    // leaves the light unshadowed instead of rendering a map that covers less
+    // than the light.
+    let half_angle = cos_outer.acos();
+    let field_of_view = 2.0 * half_angle;
+    if !field_of_view.is_finite() || field_of_view <= 0.0 {
+        return None;
+    }
+    if field_of_view >= SHADOW_SPOT_MAX_FOV_RADIANS {
+        return None;
+    }
+    // The far and near planes are the point-light cube's own, so a spot and a
+    // point at the same range share a depth range instead of drifting apart.
+    let far = prism_render_architecture::lighting::shadow_point::punctual_far_plane(light.range);
+    let near = prism_render_architecture::lighting::shadow_point::point_near_plane(far);
+    if !near.is_finite() || near <= 0.0 || near >= far {
+        return None;
+    }
+    // World size of a texel at the far plane: the frustum is
+    // `2 * far * tan(fov / 2)` wide there, and `tan(acos(c)) = sqrt(1 - c^2)/c`.
+    let texel_world_size = 2.0 * far * half_angle.tan() / resolution as f32;
+    if !texel_world_size.is_finite() || texel_world_size <= 0.0 {
+        return None;
+    }
+    let view = prism_math::look_to_rh(light.position, axis, area_stable_up(axis));
+    let projection = prism_math::perspective_rh(field_of_view, 1.0, near, far);
+    let view_proj = projection * view;
+    if !view_proj.to_cols_array().iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    Some(SpotFit {
+        view_proj,
+        texel_world_size,
+        depth_bias: cascade_depth_bias(texel_world_size, far),
+        normal_bias: cascade_normal_bias(texel_world_size),
+        far,
+        near,
+        cos_outer,
+    })
+}
+
 /// What the caster pass must render and the composite must sample.
 ///
 /// The matrices are column-major `[f32; 16]` blocks so the storage buffer is a
@@ -816,6 +1198,12 @@ pub struct ShadowFramePlan {
     /// because "this light is unshadowed" is a decision the artist should be
     /// able to see in `explain`.
     pub area_candidates: u32,
+    /// Spot lights that asked for a shadow this frame, before the top-k cap.
+    ///
+    /// The difference against the spot-slot count is the number of spot lights
+    /// that fell back to the scalar `visibility` term, reported for the same
+    /// reason as [`Self::area_candidates`].
+    pub spot_candidates: u32,
     /// One bit per occupied array layer, indexed by layer.
     ///
     /// A layer is occupied when a cascade or an area light was fitted into it;
@@ -837,6 +1225,7 @@ impl ShadowFramePlan {
             layer_count: 0,
             layer_mask: 0,
             area_candidates: 0,
+            spot_candidates: 0,
         }
     }
 
@@ -876,6 +1265,7 @@ impl ShadowFramePlan {
     #[must_use]
     pub fn is_active(&self) -> bool {
         (self.uniforms.directional_count > 0 && self.uniforms.cascade_count > 0)
+            || self.uniforms.spot_slot_count() > 0
             || self.uniforms.area_slot_count() > 0
     }
 
@@ -928,25 +1318,53 @@ impl ShadowFramePolicy {
     /// empty slice.
     #[must_use]
     pub fn plan(&self, camera_position: Vec3, directionals: &[ShadowDirectional]) -> ShadowFramePlan {
-        self.plan_with_areas(camera_position, directionals, &[])
+        self.plan_with_areas_and_spots(camera_position, directionals, &[], &[])
     }
 
-    /// Fits every shadow-casting directional light and packs the result.
+    /// Fits every shadow-casting directional and area light and packs the
+    /// result.
+    ///
+    /// Kept as the entry point for callers with no spot lights; see
+    /// [`Self::plan_with_areas_and_spots`].
+    #[must_use]
+    pub fn plan_with_areas(
+        &self,
+        camera_position: Vec3,
+        directionals: &[ShadowDirectional],
+        areas: &[ShadowAreaLight],
+    ) -> ShadowFramePlan {
+        self.plan_with_areas_and_spots(camera_position, directionals, &[], areas)
+    }
+
+    /// Fits every shadow-casting directional, spot and area light and packs the
+    /// result.
     ///
     /// Set slots stay 1:1 with the directional light index the composite
     /// already uses, so a light that fails to fit leaves its own slot disabled
     /// instead of shifting every later light onto the wrong cascade layers. The
     /// cost of that choice is at most `CASCADE_COUNT` unused layers.
     ///
+    /// `spots` is 1:1 with the composite's punctual table, so `index` names
+    /// both `lights.punctuals[index]` and the light the shader will ask about;
+    /// a point light passes [`ShadowSpotLight::inactive`] and takes the slot
+    /// without owning a layer.
+    ///
+    /// Spot lights come after the cascade layers and before the area lights,
+    /// each group with its own budget (see [`SHADOW_SPOT_LAYER_BASE`] and
+    /// [`SHADOW_AREA_LAYER_BASE`]): a frame with four cascades, one spot and no
+    /// area light occupies layers `0..4` and `16`, which is what lets the caster
+    /// pass clear exactly the layers the plan names.
+    ///
     /// Area lights come after the cascade layers and are allotted at most
     /// [`AREA_SHADOW_SLOTS`] of them, most important first; a light that loses
     /// the lottery keeps its scalar `visibility` and no shadow, which is the
     /// documented degradation rather than a wrong shadow.
     #[must_use]
-    pub fn plan_with_areas(
+    pub fn plan_with_areas_and_spots(
         &self,
         camera_position: Vec3,
         directionals: &[ShadowDirectional],
+        spots: &[ShadowSpotLight],
         areas: &[ShadowAreaLight],
     ) -> ShadowFramePlan {
         if self.config.resolution == 0 {
@@ -1010,12 +1428,71 @@ impl ShadowFramePolicy {
         }
         uniforms.directional_count = set_count;
         uniforms.cascade_count = cascade_count;
-        // Area layers start at the reserved cascade reserve, never right after
-        // the last fitted cascade: the reserve is what keeps an area light on
-        // the same layer when the number of shadow-casting directionals
-        // changes between frames, and the caster pass clears what it uses.
+        // Spot layers start at the reserved cascade reserve too, and the area
+        // layers start above the spot reserve: the fixed bases are what keep a
+        // light on the same layer when the composition of the frame changes, and
+        // the caster pass clears what it uses.
         let cascade_layers = set_count * cascade_count;
         debug_assert!(cascade_layers as usize <= SHADOW_CASCADE_SLOTS);
+        // Spot lights: the same top-k by importance the area lights use, over
+        // their own budget. A spot that loses the lottery, or that cannot be
+        // fitted, keeps its scalar `visibility` only.
+        let mut spot_top_index = [0_usize; SHADOW_SPOT_SLOTS];
+        let mut spot_top_importance = [f32::NEG_INFINITY; SHADOW_SPOT_SLOTS];
+        let mut spot_top_count = 0_usize;
+        let mut spot_candidates = 0u32;
+        for (index, light) in spots.iter().enumerate() {
+            if !light.cast_shadows {
+                continue;
+            }
+            spot_candidates = spot_candidates.saturating_add(1);
+            let importance = if light.importance.is_finite() {
+                light.importance
+            } else {
+                f32::NEG_INFINITY
+            };
+            let mut position = spot_top_count.min(SHADOW_SPOT_SLOTS);
+            while position > 0 && spot_top_importance[position - 1] < importance {
+                if position < SHADOW_SPOT_SLOTS {
+                    spot_top_importance[position] = spot_top_importance[position - 1];
+                    spot_top_index[position] = spot_top_index[position - 1];
+                }
+                position -= 1;
+            }
+            if position < SHADOW_SPOT_SLOTS {
+                spot_top_importance[position] = importance;
+                spot_top_index[position] = index;
+                spot_top_count = (spot_top_count + 1).min(SHADOW_SPOT_SLOTS);
+            }
+        }
+        let mut spot_slot_count = 0_usize;
+        for index in spot_top_index[..spot_top_count].iter().copied() {
+            let Some(fit) = fit_spot(&spots[index], self.config.resolution) else {
+                // Same rule as the area lights: a light that cannot be fitted
+                // leaves its layer unused instead of handing it to a light that
+                // did not win it.
+                continue;
+            };
+            let layer = SHADOW_SPOT_LAYER_BASE + spot_slot_count as u32;
+            if layer as usize >= SHADOW_AREA_LAYER_BASE as usize {
+                break;
+            }
+            uniforms.spots[spot_slot_count] = ShadowSpotSlot {
+                light_index: index as u32,
+                layer,
+                enabled: 1.0,
+                cos_outer: fit.cos_outer,
+                far: fit.far,
+                texel_world_size: fit.texel_world_size,
+                depth_bias: fit.depth_bias,
+                normal_bias: fit.normal_bias,
+            };
+            matrices[layer as usize * 16..layer as usize * 16 + 16]
+                .copy_from_slice(&fit.view_proj.to_cols_array());
+            layer_mask |= 1 << layer;
+            spot_slot_count += 1;
+        }
+        uniforms.set_spot_slot_count(spot_slot_count as u32);
         // Top-k by importance, without an allocation: at most
         // `AREA_SHADOW_SLOTS` entries, insertion-sorted descending. A tie keeps
         // the earlier light, so the choice is stable frame to frame.
@@ -1057,7 +1534,7 @@ impl ShadowFramePolicy {
                 // degradation anyway.
                 continue;
             };
-            let layer = SHADOW_CASCADE_SLOTS as u32 + area_slot_count as u32;
+            let layer = SHADOW_AREA_LAYER_BASE + area_slot_count as u32;
             if layer as usize >= SHADOW_TOTAL_SLOTS {
                 break;
             }
@@ -1080,18 +1557,23 @@ impl ShadowFramePolicy {
             area_slot_count += 1;
         }
         uniforms.set_area_slot_count(area_slot_count as u32);
-        let fallback = if any_fit || area_slot_count > 0 {
+        let fallback = if any_fit || spot_slot_count > 0 || area_slot_count > 0 {
             ShadowFallback::None
         } else if set_count == 0 {
             ShadowFallback::Disabled
         } else {
             ShadowFallback::FitFailed(last_failure.unwrap_or(CascadeError::DegenerateLightBounds))
         };
-        // The extent has to cover the reserved area layers even when no
+        // The extent has to cover the reserved spot and area layers even when no
         // cascade was fitted; `layer_mask` keeps that from costing empty
         // passes.
+        let spot_extent = if spot_slot_count > 0 {
+            SHADOW_SPOT_LAYER_BASE + spot_slot_count as u32
+        } else {
+            0
+        };
         let area_extent = if area_slot_count > 0 {
-            SHADOW_CASCADE_SLOTS as u32 + area_slot_count as u32
+            SHADOW_AREA_LAYER_BASE + area_slot_count as u32
         } else {
             0
         };
@@ -1101,9 +1583,10 @@ impl ShadowFramePolicy {
             fallback,
             fit_failures: failures,
             last_fit_error: last_failure,
-            layer_count: cascade_layers.max(area_extent),
+            layer_count: cascade_layers.max(spot_extent).max(area_extent),
             layer_mask,
             area_candidates,
+            spot_candidates,
         }
     }
 }
@@ -1181,6 +1664,17 @@ pub struct ShadowDiagnostics {
     /// (`PenumbraKernel::clamped`), because the composite has nowhere to count
     /// it without a new buffer.
     pub area_penumbra_clamp_texels: f32,
+    /// Spot-light layers that hold a rendered map this frame.
+    pub spot_slots: u32,
+    /// Spot lights that asked for a shadow but lost the slot cap, i.e. the
+    /// lights that silently fall back to the scalar `visibility` term.
+    pub spot_refused: u32,
+    /// Taps one pixel may spend on spot shadows ([`SHADOW_SPOT_TAP_BUDGET`]).
+    ///
+    /// Like the area budget, this is the worst case the shader can reach rather
+    /// than a measurement: a pixel reached by every spot layer pays a full 3x3
+    /// per layer, and the loop has no counter to report the actual count.
+    pub spot_taps_per_pixel: u32,
     /// Number of directional lights whose fit failed this frame.
     pub fit_failures: u32,
     /// The last fit failure, if any.
@@ -1207,6 +1701,9 @@ impl Default for ShadowDiagnostics {
             area_transmission_unshadowed: AREA_TRANSMISSION_LOBE_UNSHADOWED,
             area_taps_per_pixel: SHADOW_AREA_TAP_BUDGET,
             area_penumbra_clamp_texels: SHADOW_AREA_MAX_PCF_TEXELS,
+            spot_slots: 0,
+            spot_refused: 0,
+            spot_taps_per_pixel: SHADOW_SPOT_TAP_BUDGET as u32,
             fit_failures: 0,
             last_fit_error: None,
             composite_bound_to_fallback: true,
@@ -1232,6 +1729,10 @@ impl ShadowDiagnostics {
                 .area_candidates
                 .saturating_sub(plan.uniforms.area_slot_count()),
             area_transmission_unshadowed: AREA_TRANSMISSION_LOBE_UNSHADOWED,
+            spot_slots: plan.uniforms.spot_slot_count(),
+            spot_refused: plan
+                .spot_candidates
+                .saturating_sub(plan.uniforms.spot_slot_count()),
             fit_failures: plan.fit_failures,
             last_fit_error: plan.last_fit_error,
             ..Self::default()
@@ -1249,8 +1750,8 @@ impl ShadowDiagnostics {
             summary,
             "shadow fallback={} sets={} cascades={} res={} layers={} passes={} area_slots={} \
              area_refused={} area_transmission_unshadowed={} area_taps={} \
-             area_penumbra_clamp_texels={} fit_failures={} \
-             composite_fallback={} caster_draws={} caster_skipped={}",
+             area_penumbra_clamp_texels={} spot_slots={} spot_refused={} spot_taps={} \
+             fit_failures={} composite_fallback={} caster_draws={} caster_skipped={}",
             self.fallback,
             self.cascade_sets,
             self.cascades,
@@ -1262,6 +1763,9 @@ impl ShadowDiagnostics {
             self.area_transmission_unshadowed,
             self.area_taps_per_pixel,
             self.area_penumbra_clamp_texels,
+            self.spot_slots,
+            self.spot_refused,
+            self.spot_taps_per_pixel,
             self.fit_failures,
             self.composite_bound_to_fallback,
             self.caster_draws,
@@ -1325,12 +1829,36 @@ struct ShadowAreaSlot {
     emitter_radius: f32,
 };
 
+// One spot light's dedicated layer. The map is fitted from the light's own
+// position down its own cone, so it is a *perspective* map like the cascades:
+// `depth_bias` is normalised depth (a fraction of the map's depth range), not a
+// world distance.
+//
+// The emitter geometry is not duplicated here. The composite already holds the
+// light's own table entry when it asks, so it passes it in: the cone test can
+// never read a neighbouring light's axis, which is the failure a slot-held axis
+// would have under a permuted light table. `cos_outer` is stored because it is
+// the *decoded* cone (`-spot_offset / spot_scale`, clamped into the range a
+// perspective fit can represent) and the CPU fit and the shader must agree on
+// exactly one number.
+struct ShadowSpotSlot {
+    light_index: u32,
+    layer: u32,
+    enabled: f32,
+    cos_outer: f32,
+    far: f32,
+    texel_world_size: f32,
+    depth_bias: f32,
+    normal_bias: f32,
+};
+
 struct ShadowUniforms {
     directional_count: u32,
     cascade_count: u32,
     resolution: u32,
     flags: u32,
     cascades: array<ShadowCascadeSlot, 16>,
+    spots: array<ShadowSpotSlot, 8>,
     areas: array<ShadowAreaSlot, 8>,
 };
 
@@ -1339,6 +1867,15 @@ const SHADOW_FLAG_NORMAL_OFFSET: u32 = 2u;
 const SHADOW_PCF_RADIUS: i32 = 1;
 const SHADOW_AREA_COUNT_SHIFT: u32 = 8u;
 const SHADOW_AREA_COUNT_MASK: u32 = 0xfu << SHADOW_AREA_COUNT_SHIFT;
+const SHADOW_SPOT_COUNT_SHIFT: u32 = 12u;
+const SHADOW_SPOT_COUNT_MASK: u32 = 0xfu << SHADOW_SPOT_COUNT_SHIFT;
+// The spot map is a perspective fit from the light, so its depth is projective.
+// The bias stays *normalised* like the cascades' — a fraction of the map's depth
+// range — and the slot's `far` and `texel_world_size` are what the CPU used to
+// derive it.
+const SHADOW_SPOT_PCF_RADIUS: i32 = 1;
+const SHADOW_SPOT_PCF_TAPS: u32 = 9u;
+const SHADOW_SPOT_DEPTH_RATIO: f32 = 64.0;
 const SHADOW_AREA_GOLDEN_ANGLE: f32 = 0.38196602;
 const SHADOW_AREA_BLOCKER_TAPS: u32 = 8u;
 const SHADOW_AREA_PCF_TAPS: u32 = 16u;
@@ -1372,7 +1909,7 @@ const SHADOW_AREA_TAP_DISC: u32 = 1u;
 const SHADOW_AREA_TAP_GRID_ROWS: u32 = 4u;
 
 @group(3) @binding(0) var<uniform> shadow_uniforms: ShadowUniforms;
-@group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 24>;
+@group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 32>;
 @group(3) @binding(2) var shadow_map: texture_depth_2d_array;
 @group(3) @binding(3) var shadow_sampler: sampler_comparison;
 
@@ -1449,7 +1986,101 @@ fn shadow_visibility(
 }
 
 // ---------------------------------------------------------------------------
-// Area-light maps (group 3, the layers after the cascades).
+// Spot-light maps (group 3, the layers between the cascades and the areas).
+//
+// A spot map is fitted from the light's own position down its own cone, so it
+// is the same species of map as a cascade: perspective, compared in normalised
+// depth with the comparison sampler. What differs is *which* pixels may ask.
+// A directional light lights every pixel, so its map is consulted everywhere;
+// a spot light lights only the inside of its cone and its range. Outside both,
+// `punctual_attenuation` is exactly zero, and a zero-illuminance sample must
+// not be able to change a pixel: every one of those cases returns 1.0 *before*
+// the map is touched, so the frame is bit-identical to one with no spot map at
+// all.
+// ---------------------------------------------------------------------------
+fn shadow_spot_slot_index(light_index: u32) -> i32 {
+    let count = (shadow_uniforms.flags & SHADOW_SPOT_COUNT_MASK) >> SHADOW_SPOT_COUNT_SHIFT;
+    var slot = 0u;
+    loop {
+        if (slot >= count) { return -1; }
+        let entry = shadow_uniforms.spots[slot];
+        if (entry.enabled > 0.5 && entry.light_index == light_index) {
+            return i32(slot);
+        }
+        slot = slot + 1u;
+    }
+    return -1;
+}
+
+// Visibility of `world_position` from the spot light `light_index`.
+//
+// `light` is the caller's own table entry (`lights.punctuals[light_index]`), not
+// a second lookup: the cone test then cannot read a neighbouring light's axis if
+// the table ever permutes.
+fn shadow_spot_visibility(
+    light_index: u32,
+    world_position: vec3<f32>,
+    normal: vec3<f32>,
+    light: PunctualLight,
+) -> f32 {
+    if (light.intensity_spot_scale.w == 0.0) {
+        // A point light has no cone to fit and owns no layer.
+        return 1.0;
+    }
+    let slot_index = shadow_spot_slot_index(light_index);
+    if (slot_index < 0) {
+        // This light was not allotted a layer (no caster, or the fit failed).
+        return 1.0;
+    }
+    let slot = shadow_uniforms.spots[u32(slot_index)];
+    let to_light = light.position_range.xyz - world_position;
+    let distance_squared = dot(to_light, to_light);
+    if (!finite(distance_squared) || distance_squared <= 1.0e-8) {
+        return 1.0;
+    }
+    let to_light_direction = to_light * inverseSqrt(distance_squared);
+    // The cone test is the light's own (`punctual_attenuation`), evaluated here
+    // from the decoded `cos_outer` so the CPU fit and the sample cannot disagree:
+    // `dot(axis, -to_light)` is `cos(theta)` about the emitter-to-scene axis, and
+    // `cos(theta) >= cos_outer` is the inside of the outer cone. Outside it the
+    // light delivers exactly zero, so the map must not participate at all.
+    if (dot(light.direction_spot_offset.xyz, -to_light_direction) < slot.cos_outer) {
+        return 1.0;
+    }
+    let range = light.position_range.w;
+    if (range > 0.0 && distance_squared >= range * range) {
+        // Past the range window the attenuation is exactly zero as well.
+        return 1.0;
+    }
+    var offset_position = world_position;
+    if ((shadow_uniforms.flags & SHADOW_FLAG_NORMAL_OFFSET) != 0u) {
+        offset_position = world_position + normal * slot.normal_bias;
+    }
+    let uv_depth = shadow_project(offset_position, shadow_matrices[slot.layer]);
+    if (any(uv_depth < vec3<f32>(0.0)) || any(uv_depth > vec3<f32>(1.0))) {
+        // Outside the fit: behind the near plane, past the far plane, or outside
+        // the cone's uv square. Nothing was rendered there, so nothing is known.
+        return 1.0;
+    }
+    // Slope-scaled depth bias, in normalised depth like the cascades': a
+    // receiver lit at grazing incidence spans more depth per texel.
+    let ndotl = clamp(dot(normal, to_light_direction), 0.0, 1.0);
+    let slope = sqrt(max(1.0 - ndotl * ndotl, 0.0)) / max(ndotl, 0.15);
+    let depth = uv_depth.z - slot.depth_bias * (1.0 + slope);
+    let layer = i32(slot.layer);
+    let texel = 1.0 / f32(max(shadow_uniforms.resolution, 1u));
+    var sum = 0.0;
+    for (var y = -SHADOW_SPOT_PCF_RADIUS; y <= SHADOW_SPOT_PCF_RADIUS; y += 1) {
+        for (var x = -SHADOW_SPOT_PCF_RADIUS; x <= SHADOW_SPOT_PCF_RADIUS; x += 1) {
+            let offset = vec2<f32>(f32(x), f32(y)) * texel;
+            sum = sum + shadow_compare(uv_depth.xy + offset, layer, depth);
+        }
+    }
+    return sum / f32(SHADOW_SPOT_PCF_TAPS);
+}
+
+// ---------------------------------------------------------------------------
+// Area-light maps (group 3, the layers above the spot reserve).
 //
 // An area map is a perspective fit from the emitter's centre, so its texels
 // shrink with distance and a stored depth is a projective depth rather than a
@@ -1815,19 +2446,29 @@ mod tests {
     fn uniform_layout_matches_the_shader_contract() {
         assert_eq!(size_of::<ShadowCascadeSlot>(), SHADOW_CASCADE_STRIDE);
         assert_eq!(align_of::<ShadowCascadeSlot>(), 4);
+        assert_eq!(size_of::<ShadowSpotSlot>(), SHADOW_SPOT_STRIDE);
+        assert_eq!(align_of::<ShadowSpotSlot>(), 4);
         assert_eq!(size_of::<ShadowAreaSlot>(), SHADOW_AREA_STRIDE);
         assert_eq!(align_of::<ShadowAreaSlot>(), 4);
         assert_eq!(size_of::<ShadowUniforms>(), SHADOW_UNIFORM_BYTES);
-        // 16-byte header, 16 cascade slots, 8 area slots. The reported budget
-        // for the whole feature is this number, so it is asserted literally
-        // instead of being recomputed from the same constants it checks.
-        assert_eq!(SHADOW_UNIFORM_BYTES, 16 + 16 * 32 + 8 * 32);
-        assert_eq!(SHADOW_UNIFORM_BYTES, 784);
-        assert_eq!(SHADOW_TOTAL_SLOTS, 24);
+        // 16-byte header, 16 cascade slots, 8 spot slots, 8 area slots. The
+        // reported budget for the whole feature is this number, so it is
+        // asserted literally instead of being recomputed from the same
+        // constants it checks.
+        assert_eq!(SHADOW_UNIFORM_BYTES, 16 + 16 * 32 + 8 * 32 + 8 * 32);
+        assert_eq!(SHADOW_UNIFORM_BYTES, 1040);
+        assert_eq!(SHADOW_TOTAL_SLOTS, 32);
+        assert_eq!(SHADOW_MATRIX_COUNT, SHADOW_TOTAL_SLOTS);
         assert_eq!(SHADOW_MATRIX_STRIDE, 64);
         // The uniform block must stay far below the 64 KiB uniform limit even
         // after the driver rounds it up.
         assert!(SHADOW_UNIFORM_BYTES < 65536);
+        // Spot layers sit in the reserve between the cascades and the areas, so
+        // a spot-only frame stays a 17-layer atlas and the area path's own
+        // layer arithmetic is untouched by it except for its base.
+        assert_eq!(SHADOW_SPOT_LAYER_BASE, SHADOW_CASCADE_SLOTS as u32);
+        assert_eq!(SHADOW_AREA_LAYER_BASE, SHADOW_SPOT_LAYER_BASE + SHADOW_SPOT_SLOTS as u32);
+        assert_eq!(SHADOW_AREA_LAYER_BASE, SHADOW_CASCADE_SLOTS as u32 + 8);
         // Field offsets the shader relies on.
         let uniforms = ShadowUniforms {
             directional_count: 1,
@@ -1835,6 +2476,7 @@ mod tests {
             resolution: 3,
             flags: 4,
             cascades: [ShadowCascadeSlot::default(); SHADOW_CASCADE_SLOTS],
+            spots: [ShadowSpotSlot::default(); SHADOW_SPOT_SLOTS],
             areas: [ShadowAreaSlot::default(); AREA_SHADOW_SLOTS],
         };
         let bytes = bytemuck::bytes_of(&uniforms);
@@ -1843,12 +2485,21 @@ mod tests {
         assert_eq!(&bytes[8..12], &3u32.to_le_bytes());
         assert_eq!(&bytes[12..16], &4u32.to_le_bytes());
         assert_eq!(bytes.len(), SHADOW_UNIFORM_BYTES);
-        // The area slots start right after the last cascade slot, and the
-        // shader's `areas` field must land on that same offset.
-        let areas_at = 16 + SHADOW_CASCADE_SLOTS * SHADOW_CASCADE_STRIDE;
+        // The spot slots start right after the last cascade slot and the area
+        // slots right after the last spot slot; the shader's `spots` and `areas`
+        // fields must land on those same offsets.
+        let spots_at = 16 + SHADOW_CASCADE_SLOTS * SHADOW_CASCADE_STRIDE;
+        let areas_at = spots_at + SHADOW_SPOT_SLOTS * SHADOW_SPOT_STRIDE;
+        assert_eq!(spots_at, 528);
+        assert_eq!(areas_at, 784);
         let mut marked = ShadowUniforms::disabled();
+        marked.spots[0].layer = 6;
         marked.areas[0].layer = 7;
         let marked_bytes = bytemuck::bytes_of(&marked);
+        assert_eq!(
+            &marked_bytes[spots_at + 4..spots_at + 8],
+            &6u32.to_le_bytes()
+        );
         assert_eq!(
             &marked_bytes[areas_at + 4..areas_at + 8],
             &7u32.to_le_bytes()
@@ -1874,6 +2525,43 @@ mod tests {
         uniforms.areas[0].enabled = 1.0;
         assert!(uniforms.area_slot(0).is_some());
         assert!(uniforms.area_slot(AREA_SHADOW_SLOTS as u32).is_none());
+    }
+
+    #[test]
+    fn spot_slot_count_shares_flags_without_disturbing_anything_else() {
+        let mut uniforms = ShadowUniforms::disabled();
+        uniforms.flags = SHADOW_FLAG_PCF | SHADOW_FLAG_NORMAL_OFFSET;
+        assert_eq!(uniforms.spot_slot_count(), 0);
+        for count in 0..=SHADOW_SPOT_SLOTS as u32 {
+            uniforms.set_spot_slot_count(count);
+            assert_eq!(uniforms.spot_slot_count(), count);
+            assert_eq!(
+                uniforms.flags & !SHADOW_SPOT_COUNT_MASK,
+                SHADOW_FLAG_PCF | SHADOW_FLAG_NORMAL_OFFSET,
+                "packing the spot count must not disturb the PCF or bias flags"
+            );
+            // The two counts share the flag word, so one must never read back
+            // the other's bits.
+            uniforms.set_area_slot_count(AREA_SHADOW_SLOTS as u32);
+            assert_eq!(uniforms.spot_slot_count(), count);
+            assert_eq!(uniforms.area_slot_count(), AREA_SHADOW_SLOTS as u32);
+            uniforms.set_area_slot_count(0);
+        }
+        // A slot that was never rendered is not handed to the shader, and a
+        // slot is found by the light it owns rather than by scan order.
+        assert!(uniforms.spot_slot(0).is_none());
+        uniforms.spots[0].enabled = 1.0;
+        uniforms.spots[0].light_index = 5;
+        uniforms.set_spot_slot_count(1);
+        assert!(uniforms.spot_slot(0).is_some());
+        assert_eq!(uniforms.spot_slot_of(5).map(|slot| slot.light_index), Some(5));
+        assert!(uniforms.spot_slot_of(6).is_none());
+        assert!(uniforms.spot_slot(SHADOW_SPOT_SLOTS as u32).is_none());
+        // Nothing is found past the published count, even if a stale slot is
+        // still marked enabled.
+        uniforms.spots[1].enabled = 1.0;
+        uniforms.spots[1].light_index = 6;
+        assert!(uniforms.spot_slot_of(6).is_none());
     }
 
     #[test]
@@ -2039,16 +2727,17 @@ mod tests {
         );
         assert_eq!(plan.uniforms.area_slot_count(), 1);
         // The atlas is an extent: the area layers are reserved above the
-        // cascade reserve, so a single area light alone spans [0, 17).
-        assert_eq!(plan.layer_count, SHADOW_CASCADE_SLOTS as u32 + 1);
+        // cascade *and* spot reserves, so a single area light alone spans
+        // [0, SHADOW_AREA_LAYER_BASE + 1).
+        assert_eq!(plan.layer_count, SHADOW_AREA_LAYER_BASE + 1);
         assert_eq!(plan.occupied_layer_count(), 1, "only the area layer is drawn");
-        assert_eq!(plan.occupied_layer(0), Some(SHADOW_CASCADE_SLOTS as u32));
-        assert!(plan.layer_occupied(SHADOW_CASCADE_SLOTS as u32));
+        assert_eq!(plan.occupied_layer(0), Some(SHADOW_AREA_LAYER_BASE));
+        assert!(plan.layer_occupied(SHADOW_AREA_LAYER_BASE));
         assert!(!plan.layer_occupied(0), "the cascade reserve stays empty");
         let slot = plan.uniforms.area_slot(0).expect("first area slot");
         assert_eq!(slot.light_index, 0);
         assert_eq!(
-            slot.layer, SHADOW_CASCADE_SLOTS as u32,
+            slot.layer, SHADOW_AREA_LAYER_BASE,
             "the area layers stay at the reserved offset even with no cascades"
         );
         let reach = 0.5 * AREA_SHADOW_REACH_SCALE;
@@ -2060,7 +2749,8 @@ mod tests {
         );
         assert!(slot.depth_bias > 0.0 && slot.normal_bias > 0.0);
         // The slot's matrix is the fitted projection, not a leftover zero.
-        let matrix = &plan.matrices[SHADOW_CASCADE_SLOTS * 16..SHADOW_CASCADE_SLOTS * 16 + 16];
+        let matrix = &plan.matrices
+            [SHADOW_AREA_LAYER_BASE as usize * 16..SHADOW_AREA_LAYER_BASE as usize * 16 + 16];
         assert!(matrix.iter().all(|value| value.is_finite()));
         assert!(matrix.iter().any(|value| *value != 0.0));
         let diagnostics = ShadowDiagnostics::from_plan(&plan);
@@ -2088,19 +2778,19 @@ mod tests {
         // the last fitted cascade just because the reserve is partly empty.
         assert_eq!(
             plan.layer_count,
-            (SHADOW_CASCADE_SLOTS as u32 + 2).max(cascade_layers)
+            (SHADOW_AREA_LAYER_BASE + 2).max(cascade_layers)
         );
         assert_eq!(plan.occupied_layer_count(), cascade_layers + 2);
         // Ranked by importance, not by table order.
         let first = plan.uniforms.area_slot(0).expect("slot");
         let second = plan.uniforms.area_slot(1).expect("slot");
         assert_eq!(first.light_index, 1);
-        assert_eq!(first.layer, SHADOW_CASCADE_SLOTS as u32);
+        assert_eq!(first.layer, SHADOW_AREA_LAYER_BASE);
         assert_eq!(second.light_index, 0);
-        assert_eq!(second.layer, SHADOW_CASCADE_SLOTS as u32 + 1);
+        assert_eq!(second.layer, SHADOW_AREA_LAYER_BASE + 1);
         // The area matrices must not have overwritten a cascade matrix.
         let cascade_matrix = &plan.matrices[0..16];
-        let area_start = SHADOW_CASCADE_SLOTS * 16;
+        let area_start = SHADOW_AREA_LAYER_BASE as usize * 16;
         assert!(cascade_matrix.iter().any(|value| *value != 0.0));
         assert_ne!(cascade_matrix, &plan.matrices[area_start..area_start + 16]);
     }
@@ -2187,7 +2877,7 @@ mod tests {
         assert_eq!(plan.uniforms.area_slot(0).expect("slot").light_index, 2);
         assert_eq!(
             plan.uniforms.area_slot(0).expect("slot").layer,
-            SHADOW_CASCADE_SLOTS as u32
+            SHADOW_AREA_LAYER_BASE
         );
         assert_eq!(
             plan.fallback,
@@ -2252,7 +2942,7 @@ mod tests {
     fn wgsl_declares_the_group_three_contract() {
         for binding in [
             "@group(3) @binding(0) var<uniform> shadow_uniforms",
-            "@group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 24>",
+            "@group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 32>",
             "@group(3) @binding(2) var shadow_map: texture_depth_2d_array",
             "@group(3) @binding(3) var shadow_sampler: sampler_comparison",
         ] {
@@ -2263,12 +2953,15 @@ mod tests {
         }
         // Every unavailable path returns the documented unshadowed 1.0: four
         // for the cascades (no cascades, light without a set, past the last
-        // split, outside the texel rectangle) and five for the area layers (no
-        // layer for this light, a non-finite projection, outside the slab, no
-        // blocker in front, and a PCF tap outside the map).
+        // split, outside the texel rectangle), six for the spot layers (a point
+        // light with no cone, no layer for this light, a non-finite projection,
+        // outside the cone, past the range, outside the fitted uv square) and
+        // five for the area layers (no layer for this light, a non-finite
+        // projection, outside the slab, no blocker in front, and a PCF tap
+        // outside the map).
         assert_eq!(
             SHADOW_SAMPLING_WGSL.matches("return 1.0;").count(),
-            9,
+            15,
             "each documented fallback must return 1.0"
         );
         // The area path loads texels instead of using the comparison sampler,
@@ -2294,11 +2987,52 @@ mod tests {
             !visibility.contains("return 0.0;"),
             "no area fallback may return a hard zero"
         );
-        // The uniform array stride the shader assumes must match the Rust side.
+        // The uniform array stride the shader assumes must match the Rust side,
+        // in the same field order as `ShadowUniforms` (that order is what fixes
+        // the byte offsets the layout test pins).
         assert!(SHADOW_SAMPLING_WGSL.contains("array<ShadowCascadeSlot, 16>"));
+        assert!(SHADOW_SAMPLING_WGSL.contains("array<ShadowSpotSlot, 8>"));
         assert!(SHADOW_SAMPLING_WGSL.contains("array<ShadowAreaSlot, 8>"));
         assert_eq!(SHADOW_CASCADE_SLOTS, 16);
+        assert_eq!(SHADOW_SPOT_SLOTS, 8);
         assert_eq!(AREA_SHADOW_SLOTS, 8);
+        assert!(
+            SHADOW_SAMPLING_WGSL
+                .find("spots: array<ShadowSpotSlot, 8>")
+                .expect("the spot array must be declared")
+                < SHADOW_SAMPLING_WGSL
+                    .find("areas: array<ShadowAreaSlot, 8>")
+                    .expect("the area array must be declared"),
+            "the spot array must precede the area array, matching ShadowUniforms"
+        );
+        // The spot entry point must be the perspective, comparison-sampled
+        // sibling of the cascades: 3x3 taps at the cascade texel size, and the
+        // cone test *before* the map is touched, so a pixel outside the cone
+        // cannot observe the depth buffer at all.
+        let spot = SHADOW_SAMPLING_WGSL
+            .split("fn shadow_spot_visibility")
+            .nth(1)
+            .expect("the spot visibility entry point must exist");
+        let spot = &spot[..spot.find("// Area-light maps").unwrap_or(spot.len())];
+        assert!(
+            SHADOW_SAMPLING_WGSL.contains("fn shadow_spot_slot_index"),
+            "the slot lookup must be declared once for the whole snippet"
+        );
+        assert!(
+            spot.contains("shadow_spot_slot_index(light_index)"),
+            "the spot entry point must look its own slot up by light index"
+        );
+        assert!(spot.contains("dot(light.direction_spot_offset.xyz, -to_light_direction) < slot.cos_outer"));
+        assert!(spot.contains("SHADOW_SPOT_PCF_RADIUS"));
+        assert!(spot.contains("shadow_compare(uv_depth.xy + offset, layer, depth)"));
+        assert!(!spot.contains("return 0.0;"), "no spot fallback may return a hard zero");
+        let cone = spot
+            .find("< slot.cos_outer")
+            .expect("the cone test must exist");
+        let project = spot
+            .find("shadow_project(")
+            .expect("the projection must exist");
+        assert!(cone < project, "the cone must be tested before projecting");
     }
 
     #[test]
@@ -2531,7 +3265,7 @@ mod tests {
             assert_eq!(slot.light_index, light_index as u32);
             assert_eq!(
                 slot.layer,
-                SHADOW_CASCADE_SLOTS as u32 + slot_index as u32,
+                SHADOW_AREA_LAYER_BASE + slot_index as u32,
                 "one emitter owns one layer, in ranking order"
             );
             // The slot publishes the *penumbra* radius, which only differs from
@@ -2547,8 +3281,8 @@ mod tests {
         // layers are actually rendered.
         assert_eq!(
             plan.layer_count,
-            (SHADOW_CASCADE_SLOTS + 3) as u32,
-            "the area block starts at the cascade reserve"
+            SHADOW_AREA_LAYER_BASE + 3,
+            "the area block starts above the cascade and spot reserves"
         );
         assert_eq!(plan.occupied_layer_count(), 3);
         // Nine emitters: the atlas holds eight, so the ninth is refused rather
@@ -2585,7 +3319,7 @@ mod tests {
         assert_eq!(
             layers,
             (0..AREA_SHADOW_SLOTS)
-                .map(|index| SHADOW_CASCADE_SLOTS as u32 + index as u32)
+                .map(|index| SHADOW_AREA_LAYER_BASE + index as u32)
                 .collect::<Vec<_>>(),
             "every emitter keeps its own layer, no layer is shared"
         );

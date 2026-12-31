@@ -116,6 +116,13 @@ pub struct RenderFrameStats {
     /// light casts; the CPU mirror counts those clamps
     /// (`PenumbraKernel::clamped`) because the GPU path has nowhere to.
     pub area_shadow_penumbra_clamp_texels: f32,
+    /// Taps one pixel may spend on spot-light shadow maps.
+    ///
+    /// [`crate::shadow::composite::SHADOW_SPOT_TAP_BUDGET`]: a 3x3 PCF for every
+    /// spot layer a pixel reaches. Unlike the area path, a spot light has no
+    /// per-pixel budget — it is shadowed exactly when it owns a layer — so the
+    /// worst case is every spot slot at once, which is what this reports.
+    pub spot_shadow_tap_budget_per_pixel: u32,
     /// Ember graph inputs successfully uploaded during preparation.
     pub ember_graphs_updated: u64,
     /// Ember updates that kept an older valid graph resident.
@@ -256,6 +263,7 @@ impl Default for RenderFrameStats {
             light_cull_area_epsilon: 0.0,
             area_shadow_tap_budget_per_pixel: crate::shadow::composite::SHADOW_AREA_TAP_BUDGET,
             area_shadow_penumbra_clamp_texels: crate::shadow::composite::SHADOW_AREA_MAX_PCF_TEXELS,
+            spot_shadow_tap_budget_per_pixel: crate::shadow::composite::SHADOW_SPOT_TAP_BUDGET as u32,
             ember_graphs_updated: 0,
             ember_graphs_preserved: 0,
             ember_initial_failures: 0,

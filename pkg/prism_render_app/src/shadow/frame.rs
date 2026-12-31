@@ -47,9 +47,9 @@ use super::caster::{
 };
 use super::composite::{
     ShadowAreaLight, ShadowDiagnostics, ShadowDirectional, ShadowFallback, ShadowFramePlan,
-    ShadowFramePolicy,
+    ShadowFramePolicy, ShadowSpotLight,
 };
-use super::composite::{SHADOW_CASCADE_SLOTS, SHADOW_TOTAL_SLOTS};
+use super::composite::{SHADOW_AREA_LAYER_BASE, SHADOW_CASCADE_SLOTS, SHADOW_TOTAL_SLOTS};
 use super::map::ShadowMapPool;
 use crate::draw::MeshRecorder;
 use crate::{RenderPhase, RenderQueues};
@@ -188,6 +188,7 @@ impl ShadowGpuResources {
         generation: u64,
         camera_position: Vec3,
         directionals: &[ShadowDirectional],
+        spots: &[ShadowSpotLight],
         areas: &[ShadowAreaLight],
         policy: &ShadowFramePolicy,
     ) -> ShadowPrepared {
@@ -232,7 +233,8 @@ impl ShadowGpuResources {
             return prepared;
         }
         state.claim = Some((epoch, camera));
-        let mut plan = policy.plan_with_areas(camera_position, directionals, areas);
+        let mut plan =
+            policy.plan_with_areas_and_spots(camera_position, directionals, spots, areas);
 
         // `ensure` recreates the map when the shape changed and releases it when
         // the plan is inactive; either way the buffers stay resident so the
@@ -456,6 +458,7 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
             &directional(),
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(prepared.is_active());
@@ -489,6 +492,7 @@ mod tests {
             7,
             Vec3::new(0.0, 1.0, 0.0),
             &[],
+            &[],
             &[ShadowAreaLight {
                 center: Vec3::new(0.0, 3.0, 0.0),
                 emission_normal: Vec3::NEG_Y,
@@ -504,13 +508,13 @@ mod tests {
         // layer count of one, so the caster pass rendered layer zero and left
         // the reserved area layer uncleared.
         assert_eq!(prepared.pass_count(), 1);
-        assert_eq!(prepared.layer_of(0), Some(SHADOW_CASCADE_SLOTS as u32));
+        assert_eq!(prepared.layer_of(0), Some(SHADOW_AREA_LAYER_BASE));
         assert!(
             prepared.layer_view(0).is_none(),
             "no cascade layer is drawn on an area-only frame"
         );
-        assert!(prepared.layer_view(SHADOW_CASCADE_SLOTS as u32).is_some());
-        assert_eq!(prepared.plan.layer_count, SHADOW_CASCADE_SLOTS as u32 + 1);
+        assert!(prepared.layer_view(SHADOW_AREA_LAYER_BASE).is_some());
+        assert_eq!(prepared.plan.layer_count, SHADOW_AREA_LAYER_BASE + 1);
         assert_eq!(prepared.diagnostics.area_slots, 1);
     }
 
@@ -527,6 +531,7 @@ mod tests {
             Vec3::ZERO,
             &directional(),
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(first.is_active());
@@ -536,6 +541,7 @@ mod tests {
             7,
             Vec3::new(5.0, 1.0, 0.0),
             &directional(),
+            &[],
             &[],
             &ShadowFramePolicy::default(),
         );
@@ -570,6 +576,7 @@ mod tests {
             Vec3::ZERO,
             &directional(),
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         resources.begin_frame(2);
@@ -579,6 +586,7 @@ mod tests {
             7,
             Vec3::new(5.0, 1.0, 0.0),
             &directional(),
+            &[],
             &[],
             &ShadowFramePolicy::default(),
         );
@@ -601,6 +609,7 @@ mod tests {
                 cast_shadows: false,
             }],
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(!prepared.is_active());
@@ -621,6 +630,7 @@ mod tests {
             Vec3::ZERO,
             &directional(),
             &[],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(first.is_active());
@@ -632,6 +642,7 @@ mod tests {
             7,
             Vec3::ZERO,
             &directional(),
+            &[],
             &[],
             &ShadowFramePolicy::default(),
         )
@@ -648,6 +659,7 @@ mod tests {
             8,
             Vec3::ZERO,
             &directional(),
+            &[],
             &[],
             &ShadowFramePolicy::default(),
         );

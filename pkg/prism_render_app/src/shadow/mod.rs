@@ -42,10 +42,12 @@ pub use cascade::{
     MIN_CASCADE_RESOLUTION,
 };
 pub use composite::{
-    AREA_SHADOW_SLOTS, SHADOW_CASCADE_SLOTS, SHADOW_CASCADE_STRIDE, SHADOW_MATRIX_COUNT,
-    SHADOW_MATRIX_STRIDE, SHADOW_TOTAL_SLOTS, SHADOW_UNIFORM_BYTES, ShadowAreaLight,
-    ShadowAreaSlot, ShadowCascadeSlot, ShadowDiagnostics, ShadowDirectional, ShadowFallback,
-    ShadowFramePlan, ShadowFramePolicy, ShadowUniforms,
+    AREA_SHADOW_SLOTS, SHADOW_AREA_LAYER_BASE, SHADOW_CASCADE_SLOTS, SHADOW_CASCADE_STRIDE,
+    SHADOW_MATRIX_COUNT, SHADOW_MATRIX_STRIDE, SHADOW_SPOT_DEPTH_RATIO, SHADOW_SPOT_LAYER_BASE,
+    SHADOW_SPOT_PCF_TAPS, SHADOW_SPOT_SLOTS, SHADOW_SPOT_STRIDE, SHADOW_SPOT_TAP_BUDGET,
+    SHADOW_TOTAL_SLOTS, SHADOW_UNIFORM_BYTES, ShadowAreaLight, ShadowAreaSlot, ShadowCascadeSlot,
+    ShadowDiagnostics, ShadowDirectional, ShadowFallback, ShadowFramePlan, ShadowFramePolicy,
+    ShadowSpotLight, ShadowSpotSlot, ShadowUniforms, spot_cos_outer,
 };
 pub use caster::{ShadowCasterBatch, batch_shadow_casters, record_shadow_caster_batch};
 pub use frame::{ShadowGpuResources, ShadowPrepared};
@@ -64,4 +66,12 @@ mod shadow_gpu {
 #[cfg(test)]
 mod area_mirror {
     include!("../../text/unit/shadow_area_mirror.rs");
+}
+
+// The CPU mirror of the spot path: the cone gate, the range gate, the
+// slope-scaled bias and the 3x3 comparison kernel, with a texel-read counter so
+// "outside the cone touches nothing" is asserted rather than inferred.
+#[cfg(test)]
+mod spot_mirror {
+    include!("../../text/unit/shadow_spot_mirror.rs");
 }

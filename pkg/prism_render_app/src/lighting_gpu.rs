@@ -2520,10 +2520,26 @@ fn composite_evaluate_program(
                 if (finite(distance_squared) && distance_squared > 1.0e-8) {
                     let direction = to_light * inverseSqrt(distance_squared);
                     let attenuation = punctual_attenuation(light, world_position);
+                    // A spot light's own map multiplies the sample's visibility,
+                    // the same way a directional light's does, so both the
+                    // opaque and the transmission lobe follow the shadow. A
+                    // point light, or a spot outside its cone or range, gets
+                    // `1.0` back from the sampler and the frame is unchanged.
+                    let spot_shadow = shadow_spot_visibility(index, world_position, frame.normal, light);
+                    // The AOV shadow plane reports what the frame actually
+                    // shadowed, weighted by the illuminance that reached the
+                    // pixel, exactly like the area lights below and the
+                    // principled arm: a spot the culler dropped, or one whose
+                    // layer this pixel's budget did not reach, contributes
+                    // `1.0` and therefore does not darken the plane.
+                    aov_accumulate_shadow_visibility(
+                        spot_shadow,
+                        light.intensity_spot_scale.xyz * attenuation,
+                    );
                     let sample = composite_make_direct_light(
                         direction,
                         light.intensity_spot_scale.xyz * attenuation,
-                        1.0,
+                        spot_shadow,
                     );
                     let channels = composite_evaluate_builtin_npr(surface, frame, sample, npr_modifiers);
                     if (!channels.valid) { return result; }
@@ -2679,10 +2695,18 @@ fn composite_evaluate_program(
             if (finite(distance_squared) && distance_squared > 1.0e-8) {
                 let direction = to_light * inverseSqrt(distance_squared);
                 let attenuation = punctual_attenuation(light, world_position);
+                // Principled twin of the NPR arm's spot term: the map scales the
+                // sample's visibility, so the direct and the transmission lobe
+                // both follow it, exactly like a directional light.
+                let spot_shadow = shadow_spot_visibility(index, world_position, normal, light);
+                aov_accumulate_shadow_visibility(
+                    spot_shadow,
+                    light.intensity_spot_scale.xyz * attenuation,
+                );
                 let sample = composite_make_direct_light(
                     direction,
                     light.intensity_spot_scale.xyz * attenuation,
-                    1.0,
+                    spot_shadow,
                 );
                 let channels = composite_evaluate_builtin_direct(surface, frame, sample, pre);
                 if (!channels.valid) { return result; }
@@ -9736,7 +9760,44 @@ pub(crate) fn parse_gi_cell_records(
 struct ShadowPlannerInputs {
     epoch: u64,
     directionals: alloc::vec::Vec<crate::shadow::ShadowDirectional>,
+    spots: alloc::vec::Vec<crate::shadow::ShadowSpotLight>,
     areas: alloc::vec::Vec<crate::shadow::ShadowAreaLight>,
+}
+
+/// Maps one composite punctual light into the shadow planner's view of it.
+///
+/// Returns a **placeholder for every punctual light**, not only the spots: the
+/// slice it fills is indexed by the composite's table index
+/// (`lights.punctuals[i]`), so shortening it would shift every later light onto
+/// the wrong slot. A point light, and a spot light whose cone cannot be fitted,
+/// therefore take [`crate::shadow::ShadowSpotLight::inactive`] — same index, no
+/// layer.
+///
+/// The axis is the light's own `direction`, which the scene builder documents as
+/// pointing from the emitter into the scene, and that is exactly the direction
+/// the shader's cone test measures (`dot(axis, -direction_to_receiver)`); see
+/// [`crate::shadow::ShadowSpotLight::new`] for the derivation.
+fn shadow_spot_light_from(
+    light: &crate::lighting::LightingPunctualInput,
+) -> crate::shadow::ShadowSpotLight {
+    let cast_shadows = light.visibility > 0.0;
+    // Both coefficients are read from the *shader's* words, so a light that the
+    // composite would treat as a point light (scale 0) cannot acquire a cone
+    // here.
+    let mut planner = crate::shadow::ShadowSpotLight::new(
+        prism_math::Vec3::new(light.position[0], light.position[1], light.position[2]),
+        prism_math::Vec3::new(light.direction[0], light.direction[1], light.direction[2]),
+        light.spot_scale,
+        light.spot_offset,
+        light.range,
+        // Rank by emitted power, like the area lights: a bright graphical spot
+        // wins its layer over a dim one when the atlas runs out of slots.
+        prism_math::Vec3::new(light.intensity[0], light.intensity[1], light.intensity[2]).length(),
+    );
+    if let Some(light) = planner.as_mut() {
+        light.cast_shadows = cast_shadows;
+    }
+    planner.unwrap_or_else(crate::shadow::ShadowSpotLight::inactive)
 }
 
 /// Maps one composite area light into the shadow planner's view of it.
@@ -11104,6 +11165,17 @@ where
                     .iter()
                     .filter_map(shadow_area_light_from),
             );
+            // And for the punctual table: `mapped`, not `filter_map`, because
+            // slot `n` must name `lights.punctuals[n]`. A point light (or a
+            // spot whose cone cannot be fitted) takes the index with no layer,
+            // which is the same shape the directional planner uses for a light
+            // that failed its cascade fit.
+            planner.spots.clear();
+            planner.spots.extend(
+                inputs.punctuals[..punctual_count]
+                    .iter()
+                    .map(shadow_spot_light_from),
+            );
             planner.epoch = planner.epoch.wrapping_add(1).max(1);
             self.shadow.begin_frame(planner.epoch);
         }
@@ -11832,12 +11904,16 @@ where
         // validated directional table at once. `prepare` never fails: an absent
         // map degrades to the 1x1 fallback group with a named reason, so the
         // composite stays admissible.
-        let (directionals, areas) = {
+        let (directionals, spots, areas) = {
             let planner = self
                 .shadow_inputs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (planner.directionals.clone(), planner.areas.clone())
+            (
+                planner.directionals.clone(),
+                planner.spots.clone(),
+                planner.areas.clone(),
+            )
         };
         let shadow = self.shadow.prepare(
             &*device,
@@ -11849,6 +11925,7 @@ where
                 camera_view_position[2],
             ),
             &directionals,
+            &spots,
             &areas,
             &crate::shadow::ShadowFramePolicy::default(),
         );
