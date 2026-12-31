@@ -2140,30 +2140,48 @@ fn layer_optics(
         return optics;
     }
     let rough = roughness > 1.0e-6;
-    // A smooth film makes the interface reflectance chromatic. The Airy
-    // response is the exact per-channel power reflectance, so the hemisphere
-    // quadrature below carries three channels and the multiple-scattering gain
-    // it feeds is tinted by the film. A rough filmed interface keeps the scalar
-    // internal GGX integral (there is no closed-form per-channel rough film
-    // integral); the GPU emits the same shape, see `layer_ol_*` in
-    // `directional_codegen/transport.rs`.
+    // A film makes the interface reflectance chromatic. For a smooth interface
+    // the Airy response is the exact per-channel power reflectance; for a rough
+    // one the scalar internal GGX integral is tinted by the Airy/bare ratio at
+    // the macro cosine (see the closure below). Either way the hemisphere
+    // quadrature carries three channels and the multiple-scattering gain it
+    // feeds is tinted by the film. The GPU emits the same shape, see
+    // `layer_ol_*` in `directional_codegen/transport.rs`.
     let reflectance = |cosine: f32| -> [f32; 3] {
+        // The quadrature asks for the reflectance seen from *inside* the layer
+        // (the same convention as the bare `1 - interface_beam` below), so the
+        // layer's own index is the incident medium and the historic `1 / eta`
+        // ratio decides the exit index. A lossless film's reflectance is
+        // reciprocal, so evaluating the same stack from this side is exact in
+        // power.
+        let bare = (1.0
+            - interface_beam(cosine.max(1.0e-6), 1.0 / eta, [0.0; 3], 0.0, 0.0)[0])
+        .clamp(0.0, 1.0);
         if let Some(film) = film {
+            let airy =
+                FilmSpectrum::ThreeChannel.reflectance(eta * incident_ior, incident_ior, film, cosine);
             if !rough {
-                // The quadrature asks for the reflectance seen from *inside* the
-                // layer (the same convention as the bare `1 - interface_beam`
-                // below), so the layer's own index is the incident medium and
-                // the historic `1 / eta` ratio decides the exit index. A
-                // lossless film's reflectance is reciprocal, so evaluating the
-                // same stack from this side is exact in power.
-                return FilmSpectrum::ThreeChannel
-                    .reflectance(eta * incident_ior, incident_ior, film, cosine);
+                return airy;
             }
+            // A rough filmed interface has no closed-form per-channel integral,
+            // so the scalar GGX internal integral is tinted by the Airy/bare
+            // reflectance ratio at the macro cosine. The ratio is only taken
+            // while the bare interface actually transmits (`bare > 0.02`);
+            // beyond the critical angle the interface is a mirror and the film
+            // cannot tint it. A zero-thickness film keeps ratio == 1 exactly.
+            let scalar = rough_internal_reflectance(macro_normal, cosine, roughness, eta);
+            if bare > 0.02 {
+                return core::array::from_fn(|channel| {
+                    let tint = (airy[channel] / bare).clamp(0.0, 8.0);
+                    (scalar * tint).clamp(0.0, 1.0)
+                });
+            }
+            return [scalar; 3];
         }
         let scalar = if rough {
             rough_internal_reflectance(macro_normal, cosine, roughness, eta)
         } else {
-            (1.0 - interface_beam(cosine.max(1.0e-6), 1.0 / eta, [0.0; 3], 0.0, 0.0)[0]).clamp(0.0, 1.0)
+            bare
         };
         [scalar; 3]
     };

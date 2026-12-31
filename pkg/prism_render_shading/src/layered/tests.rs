@@ -3763,3 +3763,83 @@ fn filmed_interfaces_tint_the_hemisphere_tables_that_feed_the_gain() {
         assert_eq!(spread(bare.escape), 0.0);
     }
 }
+
+#[test]
+fn rough_filmed_interfaces_tint_the_gain_tables_by_the_airy_ratio() {
+    // A rough interface integrates the internal GGX reflection instead of a
+    // single Fresnel term, so there is no closed-form per-channel film
+    // integral. The layer tables therefore keep the scalar integral and tint it
+    // by the Airy/bare reflectance ratio at the macro cosine.
+    let rough = 0.4f32;
+    let bare = super::layer_optics(
+        [0.0, 0.0, 1.0],
+        1.5,
+        rough,
+        [0.0; 3],
+        0.0,
+        1.0,
+        None,
+        1.0,
+    );
+    assert_eq!(bare.diffuse_reflectance[0].to_bits(), bare.diffuse_reflectance[1].to_bits());
+    assert_eq!(bare.diffuse_reflectance[1].to_bits(), bare.diffuse_reflectance[2].to_bits());
+
+    // A zero-thickness film is analytically the bare interface, so the ratio is
+    // exactly one and the rough tables must not move by a single bit.
+    let zero = super::layer_optics(
+        [0.0, 0.0, 1.0],
+        1.5,
+        rough,
+        [0.0; 3],
+        0.0,
+        1.0,
+        Some(film(1.38, 0.0)),
+        1.0,
+    );
+    assert_eq!(zero.diffuse_reflectance[0].to_bits(), bare.diffuse_reflectance[0].to_bits());
+    assert_eq!(zero.diffuse_reflectance[1].to_bits(), bare.diffuse_reflectance[1].to_bits());
+    assert_eq!(zero.diffuse_reflectance[2].to_bits(), bare.diffuse_reflectance[2].to_bits());
+
+    let spread = |values: [f32; 3]| -> f32 {
+        values.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+            - values.iter().cloned().fold(f32::INFINITY, f32::min)
+    };
+    for (label, ior, thickness_nm) in [("coarse", 1.38f32, 180.0f32), ("strong", 2.35, 700.0)] {
+        let filmed = super::layer_optics(
+            [0.0, 0.0, 1.0],
+            1.5,
+            rough,
+            [0.0; 3],
+            0.0,
+            1.0,
+            Some(film(ior, thickness_nm)),
+            1.0,
+        );
+        // A rough dielectric's hemisphere quadrature already rejects most of
+        // the incident energy, so `diffuse_reflectance` saturates at its zero
+        // clamp for both the bare and the filmed rough interface; the chromatic
+        // signature therefore shows up in the escape share and the internal
+        // return series, not in `diffuse_reflectance`.
+        assert!(
+            spread(filmed.diffuse_reflectance) > 1.0e-3
+                || filmed.diffuse_reflectance.iter().all(|channel| *channel == 0.0),
+            "{label}: a rough filmed diffuse reflectance must be chromatic or clamped to zero, got {:?}",
+            filmed.diffuse_reflectance
+        );
+        assert!(
+            spread(filmed.escape) > 1.0e-3,
+            "{label}: a rough filmed escape share must be chromatic, got {:?}",
+            filmed.escape
+        );
+        assert!(
+            spread(filmed.return_factor) > 1.0e-3,
+            "{label}: a rough filmed internal return must be chromatic, got {:?}",
+            filmed.return_factor
+        );
+        for channel in 0..3 {
+            assert!((0.0..=1.0).contains(&filmed.diffuse_reflectance[channel]));
+            assert!((0.0..=1.0).contains(&filmed.escape[channel]));
+            assert!(filmed.return_factor[channel] < 0.999);
+        }
+    }
+}

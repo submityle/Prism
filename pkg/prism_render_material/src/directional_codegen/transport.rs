@@ -153,6 +153,13 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
     // response. A film-free stack keeps the scalar text (and therefore its
     // bytes) exactly; a filmed stack pays for the per-channel copies.
     let chromatic = layers.iter().any(|l| l.film);
+    // A filmed interface that is also rough cannot use the Airy response
+    // directly: the quadrature integrates the internal GGX reflection, so the
+    // film can only tint that scalar integral by its Airy/bare ratio at the
+    // macro cosine. The extra flag array (and the three-way select below) is
+    // emitted only when such an interface exists, so smooth-filmed and
+    // film-free stacks keep their historic text.
+    let any_rough_film = layers.iter().any(|l| l.film && l.rough_capable);
     let join = |values: Vec<String>| values.join(",");
     let n_list = join(layers.iter().map(|l| format!("layer_n{}", l.top)).collect());
     let e_list = join(
@@ -258,6 +265,21 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
         out.push_str(&format!(
             "let layer_ofin=array<f32,{count}>({fin});\nlet layer_ofior=array<f32,{count}>({fior});\nlet layer_ofnm=array<f32,{count}>({fnm});\nlet layer_olf=array<f32,{count}>({flag});\n"
         ));
+        if any_rough_film {
+            let tint = join(
+                layers
+                    .iter()
+                    .map(|l| {
+                        if l.film && l.rough_capable {
+                            "1.0".to_string()
+                        } else {
+                            "0.0".to_string()
+                        }
+                    })
+                    .collect(),
+            );
+            out.push_str(&format!("let layer_oft=array<f32,{count}>({tint});\n"));
+        }
     }
     let df_type = if chromatic { "vec3<f32>" } else { "f32" };
     out.push_str(&format!(
@@ -295,7 +317,15 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
         // quadrature. The layer flag is `1.0` only for a smooth filmed
         // interface; a rough filmed interface has no closed-form per-channel
         // integral and keeps the scalar value broadcast to three channels.
-        out.push_str("let layer_orfq=prism_layer_film_reflectance(layer_oe*layer_ofin[layer_oi],layer_ofin[layer_oi],layer_ofior[layer_oi],layer_ofnm[layer_oi],layer_qc);\nlet layer_orq=select(vec3<f32>(layer_refq),layer_orfq,layer_olf[layer_oi]>0.5);\n");
+        if any_rough_film {
+            // `layer_ort` is the Airy/bare ratio at the macro cosine. It is only
+            // applied while the bare interface actually transmits; beyond the
+            // critical angle the interface is a mirror and the film cannot tint
+            // it. A zero-thickness film yields ratio == 1 exactly.
+            out.push_str("let layer_orfq=prism_layer_film_reflectance(layer_oe*layer_ofin[layer_oi],layer_ofin[layer_oi],layer_ofior[layer_oi],layer_ofnm[layer_oi],layer_qc);\nlet layer_orb=clamp(1.0-prism_layer_interface_beam(max(layer_qc,1.0e-6),1.0/layer_oe,vec3<f32>(0.0),0.0).x,0.0,1.0);\nlet layer_ort=clamp(layer_orfq/max(vec3<f32>(layer_orb),vec3<f32>(1.0e-6)),vec3<f32>(0.0),vec3<f32>(8.0));\nlet layer_orq=select(select(vec3<f32>(layer_refq),vec3<f32>(layer_refq)*layer_ort,layer_oft[layer_oi]>0.5 && layer_orb>0.02),layer_orfq,layer_olf[layer_oi]>0.5);\n");
+        } else {
+            out.push_str("let layer_orfq=prism_layer_film_reflectance(layer_oe*layer_ofin[layer_oi],layer_ofin[layer_oi],layer_ofior[layer_oi],layer_ofnm[layer_oi],layer_qc);\nlet layer_orq=select(vec3<f32>(layer_refq),layer_orfq,layer_olf[layer_oi]>0.5);\n");
+        }
     }
     if any_scatter {
         if chromatic {

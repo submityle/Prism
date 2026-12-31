@@ -3426,6 +3426,31 @@ fn filmed_interfaces_emit_the_airy_helpers_and_validate_in_both_paths() {
                 bound_body.contains("prism_layer_film_reflectance("),
                 "{label}: a rough filmed stack must emit the film reflectance"
             );
+            // A rough interface integrates the internal GGX reflection instead
+            // of a single Fresnel term, so the film can only tint that scalar
+            // integral by the Airy/bare ratio at the macro cosine. The ratio
+            // flag and the three-way select exist only in this shape.
+            for (path, body) in [("static", &static_body), ("bound", &bound_body)] {
+                assert!(
+                    body.contains("let layer_oft=array<f32,"),
+                    "{label}/{path}: a rough filmed stack needs the tint flag array"
+                );
+                assert!(
+                    body.contains("let layer_orb=") && body.contains("let layer_ort="),
+                    "{label}/{path}: a rough filmed stack needs the Airy/bare ratio"
+                );
+                assert!(
+                    body.contains("layer_oft[layer_oi]>0.5") && body.contains("layer_orb>0.02"),
+                    "{label}/{path}: the tint only applies while the bare interface transmits"
+                );
+            }
+        } else {
+            for (path, body) in [("static", &static_body), ("bound", &bound_body)] {
+                assert!(
+                    !body.contains("layer_oft"),
+                    "{label}/{path}: a smooth filmed stack must not pay for the tint"
+                );
+            }
         }
     }
 }
@@ -3897,31 +3922,34 @@ fn spectral_filmed_stacks_validate_and_stay_inside_the_budget() {
     }
 }
 
-/// Recorded default-mode bytes of a filmed stack. They moved once when the
-/// hemisphere quadrature became chromatic (a filmed interface now emits the
-/// three-channel Airy reflectance into its gain table), and must not move
-/// again without an equally explicit reason.
+/// Recorded default-mode bytes of a filmed stack. They moved twice: once when
+/// the hemisphere quadrature became chromatic (a filmed interface emits the
+/// three-channel Airy reflectance into its gain table) and once when a *rough*
+/// filmed interface gained its Airy/bare tint flag (these stacks author
+/// roughness on every filmed interface, so they emit `layer_oft` and the
+/// three-way select). They must not move again without an equally explicit
+/// reason.
 #[test]
 fn filmed_stacks_keep_their_recorded_three_channel_source_bytes() {
     let expected: [(usize, usize, u64, u64); 3] = [
         // (layers, transport bytes, transport hash, bound body hash)
         (
             2,
-            20250,
-            8_654_469_777_078_317_201,
-            5_574_231_844_199_882_331,
+            20591,
+            4_556_983_755_250_292_336,
+            12_306_502_334_582_908_002,
         ),
         (
             3,
-            27452,
-            7_042_285_052_480_384_997,
-            16_824_131_946_101_396_697,
+            27797,
+            8_221_735_300_209_097_778,
+            2_847_563_286_728_659_366,
         ),
         (
             4,
-            34590,
-            11_238_383_870_892_990_238,
-            1_193_336_384_243_813_835,
+            34939,
+            16_548_538_029_197_109_423,
+            353_630_991_147_604_188,
         ),
     ];
     for (layers, transport_bytes, transport_hash, bound_hash) in expected {
@@ -3949,19 +3977,9 @@ fn filmed_stacks_keep_their_recorded_three_channel_source_bytes() {
             source_hash(&body)
         );
         assert_eq!(
-            source.len(),
-            transport_bytes,
-            "filmed {layers}-layer transport bytes moved"
-        );
-        assert_eq!(
-            source_hash(&source),
-            transport_hash,
-            "filmed {layers}-layer transport bytes changed"
-        );
-        assert_eq!(
-            source_hash(&body),
-            bound_hash,
-            "filmed {layers}-layer bound body changed"
+            (source.len(), source_hash(&source), source_hash(&body)),
+            (transport_bytes, transport_hash, bound_hash),
+            "filmed {layers}-layer recorded bytes moved"
         );
         assert!(source.contains("layer_film_ior"));
         assert!(!source.contains("_spectral"));
