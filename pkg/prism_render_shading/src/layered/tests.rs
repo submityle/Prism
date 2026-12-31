@@ -1568,6 +1568,23 @@ fn internal_return(eta: f32) -> [f64; 3] {
     integral
 }
 
+// Same quadrature as `internal_return`, but with the film's Airy reflectance
+// seen from inside the layer (`eta` -> `1.0`). The film tints the internal
+// multiple-scatter series, so a filmed slab's expectations must use this and
+// not the bare Fresnel integral.
+fn internal_return_film(eta: f32, film: ThinFilm) -> [f64; 3] {
+    let mut integral = [0.0f64; 3];
+    let steps = 4096usize;
+    for i in 0..steps {
+        let c = (i as f64 + 0.5) / steps as f64;
+        let reflectance = FilmSpectrum::ThreeChannel.reflectance(eta, 1.0, film, c as f32);
+        for channel in 0..3 {
+            integral[channel] += f64::from(reflectance[channel]) * 2.0 * c / steps as f64;
+        }
+    }
+    integral
+}
+
 #[test]
 fn smooth_film_replaces_the_entry_transmission_with_its_airy_transmittance() {
     let rho = 0.6f32;
@@ -1588,6 +1605,7 @@ fn smooth_film_replaces_the_entry_transmission_with_its_airy_transmittance() {
         ),
     );
     let e = internal_return(eta);
+    let e_film = internal_return_film(eta, film);
     let output = eval(&program, &p, &context(), light());
     let bare_output = eval(&bare, &p, &context(), light());
     let mut differs = false;
@@ -1602,7 +1620,7 @@ fn smooth_film_replaces_the_entry_transmission_with_its_airy_transmittance() {
         );
         let expected = (t * t * f64::from(rho) / (f64::from(eta) * f64::from(eta))
             / core::f64::consts::PI)
-            / (1.0 - f64::from(rho) * e[channel]);
+            / (1.0 - f64::from(rho) * e_film[channel]);
         let actual = f64::from(output.direct[channel]);
         let rel = (actual - expected).abs() / expected.max(1.0e-8);
         assert!(
@@ -1613,7 +1631,7 @@ fn smooth_film_replaces_the_entry_transmission_with_its_airy_transmittance() {
             let b = f64::from(interface_beam(1.0, eta, [0.0; 3], 0.0, 0.0)[0]);
             (b * b * f64::from(rho) / (f64::from(eta) * f64::from(eta))
                 / core::f64::consts::PI)
-                / (1.0 - f64::from(rho) * e[channel])
+                / (1.0 - f64::from(rho) * e_film[channel])
         };
         assert!(f64::from(bare_output.direct[channel]) > 0.0);
         if (actual - bare_expected).abs() > 1.0e-3 * bare_expected {
@@ -1653,6 +1671,7 @@ fn spectral_film_mode_integrates_the_baked_wavelengths() {
     let mut legacy_differs = 0.0f64;
     for (ior, thickness_nm) in [(1.38f32, 120.0f32), (2.35, 700.0)] {
         let film = film(ior, thickness_nm);
+        let e_film = internal_return_film(eta, film);
         let program = film_layer([0.0; 3], 0.0, 1.0, eta, film);
         assert_eq!(program.film_spectrum(), FilmSpectrum::ThreeChannel);
         let spectral_program = program.clone().with_film_spectrum(FilmSpectrum::Spectral);
@@ -1678,7 +1697,7 @@ fn spectral_film_mode_integrates_the_baked_wavelengths() {
             let expected = (transmittance * transmittance * f64::from(rho)
                 / (f64::from(eta) * f64::from(eta))
                 / core::f64::consts::PI)
-                / (1.0 - f64::from(rho) * e[channel]);
+                / (1.0 - f64::from(rho) * e_film[channel]);
             let actual = f64::from(spectral.direct[channel]);
             let rel = (actual - expected).abs() / expected.max(1.0e-8);
             assert!(
@@ -1699,7 +1718,7 @@ fn spectral_film_mode_integrates_the_baked_wavelengths() {
                 );
                 (t * t * f64::from(rho) / (f64::from(eta) * f64::from(eta))
                     / core::f64::consts::PI)
-                    / (1.0 - f64::from(rho) * e[channel])
+                    / (1.0 - f64::from(rho) * e_film[channel])
             };
             let legacy_actual = f64::from(legacy.direct[channel]);
             let legacy_rel = (legacy_actual - legacy_expected).abs() / legacy_expected.max(1.0e-8);
@@ -3293,9 +3312,9 @@ fn medium_escape_books_the_slab_series_on_both_outlets() {
     // geometric series in `R * reflection`: raising the interface reflection
     // must therefore *increase* the escaped flux instead of simply scaling it
     // down by `1 - reflection`.
-    let vacuum = super::layer_optics([0.0, 0.0, 1.0], 1.0, 0.0, [0.0; 3], 5.0, 1.0);
-    let glass = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.0; 3], 5.0, 1.0);
-    let glass_absorbing = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.5; 3], 5.0, 1.0);
+    let vacuum = super::layer_optics([0.0, 0.0, 1.0], 1.0, 0.0, [0.0; 3], 5.0, 1.0, None, 1.0);
+    let glass = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.0; 3], 5.0, 1.0, None, 1.0);
+    let glass_absorbing = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.5; 3], 5.0, 1.0, None, 1.0);
     assert!(
         vacuum.escape[0] > 0.05,
         "the lossless vacuum slab escaped {}",
@@ -3337,6 +3356,8 @@ fn medium_escape_books_the_slab_series_on_both_outlets() {
                     roughness,
                     [sigma_a; 3],
                     sigma_s,
+                    1.0,
+                    None,
                     1.0,
                 );
                 for channel in 0..3 {
@@ -3409,8 +3430,8 @@ fn medium_anisotropy_delta_scaling_tracks_the_walk() {
 
     // The layer table applies the scaling itself: a forward-scattering layer
     // must escape more than the isotropic one with the same coefficients.
-    let isotropic = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.6; 3], 2.4, 1.0);
-    let forward_scatter = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.6; 3], 2.4 * 0.4, 1.0);
+    let isotropic = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.6; 3], 2.4, 1.0, None, 1.0);
+    let forward_scatter = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.6; 3], 2.4 * 0.4, 1.0, None, 1.0);
     assert!(
         forward_scatter.escape[0] > isotropic.escape[0],
         "forward scattering should transmit more: {} against {}",
@@ -3687,5 +3708,58 @@ fn layered_cpu_cost_stays_within_the_recorded_envelope() {
             per_sample < budget_ns,
             "{layers} layers cost {per_sample} ns per sample, above the recorded envelope {budget_ns} ns"
         );
+    }
+}
+
+#[test]
+fn filmed_interfaces_tint_the_hemisphere_tables_that_feed_the_gain() {
+    // A smooth film is lossless, so its only effect on the *layer* tables is
+    // chromatic: the Airy reflectance replaces the bare Fresnel inside the
+    // hemisphere quadrature, which tints the diffuse reflectance and the
+    // internal-return series that drive the multiple-scattering gain. A bare
+    // layer keeps one scalar in all three channels.
+    let bare = super::layer_optics([0.0, 0.0, 1.0], 1.5, 0.0, [0.0; 3], 0.0, 1.0, None, 1.0);
+    assert_eq!(bare.diffuse_reflectance[0].to_bits(), bare.diffuse_reflectance[1].to_bits());
+    assert_eq!(bare.diffuse_reflectance[1].to_bits(), bare.diffuse_reflectance[2].to_bits());
+
+    let spread = |values: [f32; 3]| -> f32 {
+        values.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+            - values.iter().cloned().fold(f32::INFINITY, f32::min)
+    };
+    assert_eq!(spread(bare.diffuse_reflectance), 0.0);
+
+    for (label, ior, thickness_nm) in [
+        ("coarse", 1.38f32, 180.0f32),
+        ("strong", 2.35, 700.0),
+    ] {
+        let filmed = super::layer_optics(
+            [0.0, 0.0, 1.0],
+            1.5,
+            0.0,
+            [0.0; 3],
+            0.0,
+            1.0,
+            Some(film(ior, thickness_nm)),
+            1.0,
+        );
+        assert!(
+            spread(filmed.diffuse_reflectance) > 1.0e-3,
+            "{label}: the filmed diffuse reflectance must be chromatic, got {:?}",
+            filmed.diffuse_reflectance
+        );
+        assert!(
+            spread(filmed.return_factor) > 1.0e-3,
+            "{label}: the filmed internal return must be chromatic, got {:?}",
+            filmed.return_factor
+        );
+        // Both stay inside their clamps, so the gain below them stays bounded.
+        for channel in 0..3 {
+            assert!((0.0..=1.0).contains(&filmed.diffuse_reflectance[channel]));
+            assert!((0.0..=1.0).contains(&filmed.escape[channel]));
+            assert!(filmed.return_factor[channel] < 0.999);
+        }
+        // Film-free channels of a bare stack must still be the historic scalar:
+        // the chromatic path only changes a stack that actually has a film.
+        assert_eq!(spread(bare.escape), 0.0);
     }
 }

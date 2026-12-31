@@ -21,6 +21,8 @@ struct OpticsLayer {
     interface: usize,
     medium: usize,
     rough_capable: bool,
+    /// Whether this layer's interface carries a thin dielectric film.
+    film: bool,
     /// Whether this layer's medium carries a non-zero scattering coefficient.
     scattering: bool,
 }
@@ -145,6 +147,12 @@ fn emit_lobe_sample_arrays(out: &mut String) {
 /// for rough interfaces (`roughness > 1e-6`).
 fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) {
     let count = layers.len();
+    // A smooth film makes the interface reflectance chromatic, so the whole
+    // quadrature has to carry three channels: the diffuse reflectance, the
+    // internal-return profile and the albedo chain are all tinted by the Airy
+    // response. A film-free stack keeps the scalar text (and therefore its
+    // bytes) exactly; a filmed stack pays for the per-channel copies.
+    let chromatic = layers.iter().any(|l| l.film);
     let join = |values: Vec<String>| values.join(",");
     let n_list = join(layers.iter().map(|l| format!("layer_n{}", l.top)).collect());
     let e_list = join(
@@ -198,8 +206,62 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
             "let layer_ol_s=array<f32,{count}>({s_list});\n"
         ));
     }
+    if chromatic {
+        let fin = join(
+            layers
+                .iter()
+                .map(|l| {
+                    if l.film {
+                        format!("layer_film_in{}", l.interface)
+                    } else {
+                        "1.0".to_string()
+                    }
+                })
+                .collect(),
+        );
+        let fior = join(
+            layers
+                .iter()
+                .map(|l| {
+                    if l.film {
+                        format!("layer_film_ior{}", l.interface)
+                    } else {
+                        "1.0".to_string()
+                    }
+                })
+                .collect(),
+        );
+        let fnm = join(
+            layers
+                .iter()
+                .map(|l| {
+                    if l.film {
+                        format!("layer_film_nm{}", l.interface)
+                    } else {
+                        "0.0".to_string()
+                    }
+                })
+                .collect(),
+        );
+        let flag = join(
+            layers
+                .iter()
+                .map(|l| {
+                    if l.film && !l.rough_capable {
+                        "1.0".to_string()
+                    } else {
+                        "0.0".to_string()
+                    }
+                })
+                .collect(),
+        );
+        out.push_str(&format!(
+            "let layer_ofin=array<f32,{count}>({fin});\nlet layer_ofior=array<f32,{count}>({fior});\nlet layer_ofnm=array<f32,{count}>({fnm});\nlet layer_olf=array<f32,{count}>({flag});\n"
+        ));
+    }
+    let df_type = if chromatic { "vec3<f32>" } else { "f32" };
     out.push_str(&format!(
-        "let layer_ol_n=array<vec3<f32>,{count}>({n_list});\nlet layer_ol_e=array<f32,{count}>({e_list});\nlet layer_ol_r=array<f32,{count}>({r_list});\nlet layer_ol_a=array<vec3<f32>,{count}>({a_list});\nlet layer_ol_t=array<f32,{count}>({t_list});\nvar layer_ol_p=array<vec3<f32>,64>();\nvar layer_ol_rf=array<vec3<f32>,{count}>();\nvar layer_ol_esc=array<vec3<f32>,{count}>();\nvar layer_ol_df=array<f32,{count}>();\nfor(var layer_oi=0u; layer_oi<{count}u; layer_oi+=1u) {{\n",
+        "let layer_ol_n=array<vec3<f32>,{count}>({n_list});\nlet layer_ol_e=array<f32,{count}>({e_list});\nlet layer_ol_r=array<f32,{count}>({r_list});\nlet layer_ol_a=array<vec3<f32>,{count}>({a_list});\nlet layer_ol_t=array<f32,{count}>({t_list});\nvar layer_ol_p=array<vec3<f32>,64>();\nvar layer_ol_rf=array<vec3<f32>,{count}>();\nvar layer_ol_esc=array<vec3<f32>,{count}>();\nvar layer_ol_df=array<{df_type},{count}>();\nfor(var layer_oi=0u; layer_oi<{count}u; layer_oi+=1u) {{\n",
     ));
     out.push_str("let layer_on=layer_ol_n[layer_oi]; let layer_oe=layer_ol_e[layer_oi]; let layer_or=layer_ol_r[layer_oi]; let layer_oa=layer_ol_a[layer_oi]; let layer_ot=layer_ol_t[layer_oi];");
     if any_scatter {
@@ -210,7 +272,10 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
     if any_rough {
         out.push_str("let layer_omt=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_on.z)>=0.999),layer_on)); let layer_omb=cross(layer_on,layer_omt);\nlet layer_osa=clamp(layer_or,0.0,1.0); let layer_osa2=layer_osa*layer_osa; let layer_oma=max(layer_osa2,1.0e-4); let layer_omd=layer_oma*layer_oma-1.0;\n");
     }
-    out.push_str("var layer_ol_e0=0.0; var layer_ol_rfv=vec3<f32>(0.0); var layer_ol_escv=vec3<f32>(0.0);\nfor(var layer_qi=0u; layer_qi<32u; layer_qi+=1u) {\nlet layer_q2=layer_qi & 15u; let layer_qfirst=layer_q2<8u; let layer_qprof=layer_qi>=16u; let layer_qf=(f32(layer_q2 & 7u)+0.5)*0.125;\nlet layer_qcrit=sqrt(max(0.0,1.0-1.0/(layer_oe*layer_oe))); let layer_qlow=max(0.0,1.0-layer_oe*layer_oe);\nlet layer_qcq=select(sqrt(max(0.0,1.0-(1.0-(layer_qlow+(1.0-layer_qlow)*layer_qf))/(layer_oe*layer_oe))),layer_qcrit*sqrt(layer_qf),layer_qfirst && !layer_qprof);\nlet layer_qc=select(layer_qcq,(f32(layer_q2)+0.5)*0.0625,layer_qprof);\nlet layer_qw=select(select((1.0-layer_qlow)/(8.0*layer_oe*layer_oe),select(0.0,layer_qcrit*layer_qcrit*0.125,layer_oe>1.0),layer_qfirst),0.0,layer_qprof);\n");
+    let e0_decl = if chromatic { "vec3<f32>(0.0)" } else { "0.0" };
+    out.push_str("var layer_ol_e0=");
+    out.push_str(e0_decl);
+    out.push_str("; var layer_ol_rfv=vec3<f32>(0.0); var layer_ol_escv=vec3<f32>(0.0);\nfor(var layer_qi=0u; layer_qi<32u; layer_qi+=1u) {\nlet layer_q2=layer_qi & 15u; let layer_qfirst=layer_q2<8u; let layer_qprof=layer_qi>=16u; let layer_qf=(f32(layer_q2 & 7u)+0.5)*0.125;\nlet layer_qcrit=sqrt(max(0.0,1.0-1.0/(layer_oe*layer_oe))); let layer_qlow=max(0.0,1.0-layer_oe*layer_oe);\nlet layer_qcq=select(sqrt(max(0.0,1.0-(1.0-(layer_qlow+(1.0-layer_qlow)*layer_qf))/(layer_oe*layer_oe))),layer_qcrit*sqrt(layer_qf),layer_qfirst && !layer_qprof);\nlet layer_qc=select(layer_qcq,(f32(layer_q2)+0.5)*0.0625,layer_qprof);\nlet layer_qw=select(select((1.0-layer_qlow)/(8.0*layer_oe*layer_oe),select(0.0,layer_qcrit*layer_qcrit*0.125,layer_oe>1.0),layer_qfirst),0.0,layer_qprof);\n");
     if any_scatter {
         // Two-flux slab: `qat1`/`qat2` are the transmitted share over one and
         // two passes and `qar` is the slab reflectance that folds the beam back
@@ -223,12 +288,33 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
         out.push_str("let layer_qd=layer_oa*layer_ot;\nlet layer_qat1=select(vec3<f32>(1.0),exp(-layer_qd/max(layer_qc,1.0e-6)),layer_qd>vec3<f32>(0.0));\nlet layer_qat2=select(vec3<f32>(1.0),exp(-2.0*layer_qd/max(layer_qc,1.0e-6)),layer_qd>vec3<f32>(0.0));\n");
     }
     out.push_str(&reflectance_wgsl("layer_qc", "q", any_rough));
+    if chromatic {
+        // The Airy reflectance of the film on this interface, seen from inside
+        // the layer (`layer_oe` is the relative index, `layer_film_in` the
+        // absolute incident index), replaces the scalar Fresnel inside the
+        // quadrature. The layer flag is `1.0` only for a smooth filmed
+        // interface; a rough filmed interface has no closed-form per-channel
+        // integral and keeps the scalar value broadcast to three channels.
+        out.push_str("let layer_orfq=prism_layer_film_reflectance(layer_oe*layer_ofin[layer_oi],layer_ofin[layer_oi],layer_ofior[layer_oi],layer_ofnm[layer_oi],layer_qc);\nlet layer_orq=select(vec3<f32>(layer_refq),layer_orfq,layer_olf[layer_oi]>0.5);\n");
+    }
     if any_scatter {
-        out.push_str("let layer_qser=max(1.0-min(layer_qar*layer_refq,0.999),1.0e-3);\n");
+        if chromatic {
+            out.push_str("let layer_qser=max(vec3<f32>(1.0)-min(layer_qar*layer_orq,vec3<f32>(0.999)),vec3<f32>(1.0e-3));\n");
+        } else {
+            out.push_str("let layer_qser=max(1.0-min(layer_qar*layer_refq,0.999),1.0e-3);\n");
+        }
     }
     let series = if any_scatter { "/layer_qser" } else { "" };
-    out.push_str(&format!("if(layer_qprof) {{ layer_ol_p[layer_oi*16u+layer_q2]=vec3<f32>(layer_refq)*layer_qat2{series}; }} else {{ layer_ol_e0=layer_ol_e0+layer_qw*layer_refq; layer_ol_rfv=layer_ol_rfv+vec3<f32>(layer_qw*layer_refq)*layer_qat2{series}; layer_ol_escv=layer_ol_escv+vec3<f32>(layer_qw*(1.0-layer_refq))*layer_qat1{series}; }}\n}}\n"));
-    out.push_str("layer_ol_rf[layer_oi]=clamp(layer_ol_rfv,vec3<f32>(0.0),vec3<f32>(0.999));\nlayer_ol_esc[layer_oi]=clamp(layer_ol_escv,vec3<f32>(0.0),vec3<f32>(1.0));\nlayer_ol_df[layer_oi]=clamp(1.0-layer_oe*layer_oe*(1.0-layer_ol_e0),0.0,1.0);\n}\n");
+    if chromatic {
+        out.push_str(&format!("if(layer_qprof) {{ layer_ol_p[layer_oi*16u+layer_q2]=layer_orq*layer_qat2{series}; }} else {{ layer_ol_e0=layer_ol_e0+layer_qw*layer_orq; layer_ol_rfv=layer_ol_rfv+layer_qw*layer_orq*layer_qat2{series}; layer_ol_escv=layer_ol_escv+layer_qw*(vec3<f32>(1.0)-layer_orq)*layer_qat1{series}; }}\n}}\n"));
+    } else {
+        out.push_str(&format!("if(layer_qprof) {{ layer_ol_p[layer_oi*16u+layer_q2]=vec3<f32>(layer_refq)*layer_qat2{series}; }} else {{ layer_ol_e0=layer_ol_e0+layer_qw*layer_refq; layer_ol_rfv=layer_ol_rfv+vec3<f32>(layer_qw*layer_refq)*layer_qat2{series}; layer_ol_escv=layer_ol_escv+vec3<f32>(layer_qw*(1.0-layer_refq))*layer_qat1{series}; }}\n}}\n"));
+    }
+    if chromatic {
+        out.push_str("layer_ol_rf[layer_oi]=clamp(layer_ol_rfv,vec3<f32>(0.0),vec3<f32>(0.999));\nlayer_ol_esc[layer_oi]=clamp(layer_ol_escv,vec3<f32>(0.0),vec3<f32>(1.0));\nlayer_ol_df[layer_oi]=clamp(vec3<f32>(1.0)-vec3<f32>(layer_oe*layer_oe)*(vec3<f32>(1.0)-layer_ol_e0),vec3<f32>(0.0),vec3<f32>(1.0));\n}\n");
+    } else {
+        out.push_str("layer_ol_rf[layer_oi]=clamp(layer_ol_rfv,vec3<f32>(0.0),vec3<f32>(0.999));\nlayer_ol_esc[layer_oi]=clamp(layer_ol_escv,vec3<f32>(0.0),vec3<f32>(1.0));\nlayer_ol_df[layer_oi]=clamp(1.0-layer_oe*layer_oe*(1.0-layer_ol_e0),0.0,1.0);\n}\n");
+    }
 }
 
 /// CPU `layer_optics` reflectance closure. The rough path is the 8-sample
@@ -520,6 +606,7 @@ fn emit_dag_transport(
                 interface: layer.interface,
                 medium: layer.medium,
                 rough_capable: layer.rough_capable,
+                film: layer.film,
                 scattering: layer.scattering,
             })
             .collect();
@@ -531,7 +618,13 @@ fn emit_dag_transport(
             .collect();
         emit_lobe_table(out, layers.len(), &roughness);
     }
-    emit_static_albedo(out, program, indices, &layer_slots)?;
+    emit_static_albedo(
+        out,
+        program,
+        indices,
+        &layer_slots,
+        layers.iter().any(|layer| layer.film),
+    )?;
     // Every branch of one layer shares the macro normal and the runtime
     // roughness read, so the tangent frame and GGX alpha are hoisted out of
     // the branch loop.
@@ -1458,7 +1551,17 @@ fn emit_static_albedo(
     program: &OpticalProgram,
     indices: &BTreeMap<OpticalNodeId, usize>,
     layer_slots: &BTreeMap<usize, usize>,
+    chromatic: bool,
 ) -> Result<(), OpticalCodegenError> {
+    // A filmed stack stores the diffuse reflectance per channel; a film-free
+    // stack keeps the scalar array and the historic text.
+    let df = |slot: usize| {
+        if chromatic {
+            format!("layer_ol_df[{slot}]")
+        } else {
+            format!("vec3<f32>(layer_ol_df[{slot}])")
+        }
+    };
     for node in program.nodes() {
         let i = indices[&node.id];
         match node.op {
@@ -1482,8 +1585,9 @@ fn emit_static_albedo(
             } => {
                 let (b, j) = (indices[&bottom], indices[&interface]);
                 let slot = layer_slots[&i];
+                let df = df(slot);
                 out.push_str(&format!(
-                    "let layer_gain{i}=vec3<f32>(1.0)/max(vec3<f32>(1.0)-clamp(layer_alb{b},vec3<f32>(0.0),vec3<f32>(1.0))*clamp(layer_ol_rf[{slot}],vec3<f32>(0.0),vec3<f32>(0.999)),vec3<f32>(1.0e-3));\nlet layer_alb{i}=clamp(vec3<f32>(layer_ol_df[{slot}])+vec3<f32>(layer_eta{j}*layer_eta{j})*layer_ol_esc[{slot}]*layer_ol_esc[{slot}]*layer_alb{b}*layer_gain{i},vec3<f32>(0.0),vec3<f32>(1.0));\n"
+                    "let layer_gain{i}=vec3<f32>(1.0)/max(vec3<f32>(1.0)-clamp(layer_alb{b},vec3<f32>(0.0),vec3<f32>(1.0))*clamp(layer_ol_rf[{slot}],vec3<f32>(0.0),vec3<f32>(0.999)),vec3<f32>(1.0e-3));\nlet layer_alb{i}=clamp({df}+vec3<f32>(layer_eta{j}*layer_eta{j})*layer_ol_esc[{slot}]*layer_ol_esc[{slot}]*layer_alb{b}*layer_gain{i},vec3<f32>(0.0),vec3<f32>(1.0));\n"
                 ));
             }
             _ => {}

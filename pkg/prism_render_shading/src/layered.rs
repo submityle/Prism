@@ -405,7 +405,11 @@ struct LobeDescriptor {
 struct LayerOptics {
     return_factor: [f32; 3],
     escape: [f32; 3],
-    diffuse_reflectance: f32,
+    /// Exterior hemisphere reflectance of one layer, per channel. A smooth
+    /// dielectric film makes this chromatic (its reflectance is the Airy
+    /// response), which is what tints the multiple-scattering gain below it;
+    /// without a film all three channels carry the same scalar.
+    diffuse_reflectance: [f32; 3],
     profile: [[f32; 3]; PROFILE_NODES],
     lobe_return: [[f32; 3]; PROFILE_NODES],
 }
@@ -415,7 +419,7 @@ impl Default for LayerOptics {
         Self {
             return_factor: [0.0; 3],
             escape: [0.0; 3],
-            diffuse_reflectance: 0.0,
+            diffuse_reflectance: [0.0; 3],
             profile: [[0.0; 3]; PROFILE_NODES],
             lobe_return: [[0.0; 3]; PROFILE_NODES],
         }
@@ -955,6 +959,8 @@ impl CompiledLayeredResponse {
                 absorption,
                 scattering,
                 thickness,
+                film,
+                incident_ior,
                 ..
             } = workspace.ops[index]
             {
@@ -965,6 +971,8 @@ impl CompiledLayeredResponse {
                     absorption,
                     scattering,
                     thickness,
+                    film,
+                    incident_ior,
                 );
             }
         }
@@ -1549,7 +1557,7 @@ impl CompiledLayeredResponse {
                             * bottom.albedo[channel]
                             * diffuse_gain;
                         albedo[channel] = clamp01(
-                            optics.diffuse_reflectance + transmitted,
+                            optics.diffuse_reflectance[channel] + transmitted,
                         );
                     }
                     Value {
@@ -2123,6 +2131,8 @@ fn layer_optics(
     absorption: [f32; 3],
     scattering: f32,
     thickness: f32,
+    film: Option<ThinFilm>,
+    incident_ior: f32,
 ) -> LayerOptics {
     const STEPS: usize = 8;
     let mut optics = LayerOptics::default();
@@ -2130,12 +2140,32 @@ fn layer_optics(
         return optics;
     }
     let rough = roughness > 1.0e-6;
-    let reflectance = |cosine: f32| -> f32 {
-        if rough {
+    // A smooth film makes the interface reflectance chromatic. The Airy
+    // response is the exact per-channel power reflectance, so the hemisphere
+    // quadrature below carries three channels and the multiple-scattering gain
+    // it feeds is tinted by the film. A rough filmed interface keeps the scalar
+    // internal GGX integral (there is no closed-form per-channel rough film
+    // integral); the GPU emits the same shape, see `layer_ol_*` in
+    // `directional_codegen/transport.rs`.
+    let reflectance = |cosine: f32| -> [f32; 3] {
+        if let Some(film) = film {
+            if !rough {
+                // The quadrature asks for the reflectance seen from *inside* the
+                // layer (the same convention as the bare `1 - interface_beam`
+                // below), so the layer's own index is the incident medium and
+                // the historic `1 / eta` ratio decides the exit index. A
+                // lossless film's reflectance is reciprocal, so evaluating the
+                // same stack from this side is exact in power.
+                return FilmSpectrum::ThreeChannel
+                    .reflectance(eta * incident_ior, incident_ior, film, cosine);
+            }
+        }
+        let scalar = if rough {
             rough_internal_reflectance(macro_normal, cosine, roughness, eta)
         } else {
             (1.0 - interface_beam(cosine.max(1.0e-6), 1.0 / eta, [0.0; 3], 0.0, 0.0)[0]).clamp(0.0, 1.0)
-        }
+        };
+        [scalar; 3]
     };
     // Optical depth is the total extinction `sigma_t * thickness`. A scattering
     // layer integrates the two-flux transmittance, matching the `layer_ol_*`
@@ -2182,11 +2212,13 @@ fn layer_optics(
             transmit + albedo[channel] * (1.0 - transmit)
         }
     };
-    let mut accumulate = |cosine: f32, weight: f32, e0: &mut f32| -> f32 {
+    let mut accumulate = |cosine: f32, weight: f32, e0: &mut [f32; 3]| -> [f32; 3] {
         let reflection = reflectance(cosine);
-        *e0 += weight * reflection;
-        let transmission = 1.0 - reflection;
         for channel in 0..3 {
+            e0[channel] += weight * reflection[channel];
+        }
+        for channel in 0..3 {
+            let transmission = 1.0 - reflection[channel];
             // A slab that scatters also answers backwards, so the flux this
             // cell carries towards the interface is not simply `T` times the
             // interface transmission: the back-scattered share `R` folds the
@@ -2201,15 +2233,15 @@ fn layer_optics(
             } else {
                 0.0
             };
-            let series = medium_series(back, reflection);
+            let series = medium_series(back, reflection[channel]);
             optics.return_factor[channel] +=
-                weight * reflection * attenuation(channel, cosine, true) / series;
+                weight * reflection[channel] * attenuation(channel, cosine, true) / series;
             optics.escape[channel] +=
                 weight * transmission * attenuation(channel, cosine, false) / series;
         }
         reflection
     };
-    let mut e0 = 0.0f32;
+    let mut e0 = [0.0f32; 3];
     if eta > 1.0 {
         let critical = (1.0 - 1.0 / (eta * eta)).max(0.0).sqrt();
         let part_weight = critical * critical / STEPS as f32;
@@ -2227,7 +2259,9 @@ fn layer_optics(
         let weight = (1.0 - lower) / (STEPS as f32 * eta * eta);
         accumulate(cosine, weight, &mut e0);
     }
-    optics.diffuse_reflectance = (1.0 - eta * eta * (1.0 - e0)).clamp(0.0, 1.0);
+    optics.diffuse_reflectance = core::array::from_fn(|channel| {
+        (1.0 - eta * eta * (1.0 - e0[channel])).clamp(0.0, 1.0)
+    });
     for channel in 0..3 {
         optics.return_factor[channel] = optics.return_factor[channel].clamp(0.0, 0.999);
         optics.escape[channel] = optics.escape[channel].clamp(0.0, 1.0);
@@ -2241,8 +2275,8 @@ fn layer_optics(
             } else {
                 0.0
             };
-            let series = medium_series(back, reflection);
-            node[channel] = reflection * attenuation(channel, cosine, true) / series;
+            let series = medium_series(back, reflection[channel]);
+            node[channel] = reflection[channel] * attenuation(channel, cosine, true) / series;
         }
     }
     optics

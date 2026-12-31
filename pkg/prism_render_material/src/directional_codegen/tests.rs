@@ -3827,11 +3827,23 @@ fn spectral_filmed_stacks_validate_and_stay_inside_the_budget() {
                     "{label}/{layers}: the spectral body must contain {needed}"
                 );
             }
+            // The transport family (mapping, branch weight, lobe) is fully
+            // spectral, but the hemisphere quadrature deliberately evaluates the
+            // gain tint with the three-channel Airy reflectance: the baked
+            // sampler is a thin-film resonance model and re-integrating it 4× per
+            // quadrature step would multiply the cost of `prepare` for a
+            // second-order colour difference. Pin it to exactly one evaluation
+            // per filmed interface so the exception cannot spread.
+            let quadrature = boosted.matches("prism_layer_film_reflectance(").count();
+            assert!(
+                (1..=layers).contains(&quadrature),
+                "{label}/{layers}: the gain tint must evaluate the three-channel film once per filmed interface, got {quadrature}"
+            );
             assert!(
                 !boosted.contains("prism_layer_map_interface_film(")
                     && !boosted.contains("prism_layer_branch_weight_film(")
-                    && !boosted.contains("prism_layer_film_reflectance("),
-                "{label}/{layers}: spectral mode must not mix in the three-channel family"
+                    && !boosted.contains("prism_layer_film_reflectance_spectral(layer_oe*layer_ofin"),
+                "{label}/{layers}: spectral mode must not mix in the three-channel transport family"
             );
             assert_eq!(
                 boosted.matches("let layer_film_wl=").count(),
@@ -3885,29 +3897,31 @@ fn spectral_filmed_stacks_validate_and_stay_inside_the_budget() {
     }
 }
 
-/// Recorded default-mode bytes of a filmed stack: the three-channel path must
-/// not move when the spectral option was added.
+/// Recorded default-mode bytes of a filmed stack. They moved once when the
+/// hemisphere quadrature became chromatic (a filmed interface now emits the
+/// three-channel Airy reflectance into its gain table), and must not move
+/// again without an equally explicit reason.
 #[test]
 fn filmed_stacks_keep_their_recorded_three_channel_source_bytes() {
     let expected: [(usize, usize, u64, u64); 3] = [
         // (layers, transport bytes, transport hash, bound body hash)
         (
             2,
-            19777,
-            15_525_768_137_625_902_574,
-            16_436_220_361_947_073_852,
+            20250,
+            8_654_469_777_078_317_201,
+            5_574_231_844_199_882_331,
         ),
         (
             3,
-            26937,
-            7_181_341_488_133_130_111,
-            449_847_886_251_464_771,
+            27452,
+            7_042_285_052_480_384_997,
+            16_824_131_946_101_396_697,
         ),
         (
             4,
-            34033,
-            5_967_092_352_134_927_812,
-            14_818_133_803_470_397_759,
+            34590,
+            11_238_383_870_892_990_238,
+            1_193_336_384_243_813_835,
         ),
     ];
     for (layers, transport_bytes, transport_hash, bound_hash) in expected {
