@@ -1,0 +1,20 @@
+[package]
+name = "prism_anim_ecs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+description = "Prism animation engine ECS layer: components, resources, schedule ordering and Transform write-back."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+prism_anim_core = { path = "../prism_anim_core" }
+prism_anim_runtime = { path = "../prism_anim_runtime" }
+prism_anim_ik = { path = "../prism_anim_ik" }
+prism_ecs = { path = "../prism_ecs" }
+prism_app = { path = "../prism_app" }
+prism_transform = { path = "../prism_transform", features = ["ecs"] }
+prism_math = { path = "../prism_math" }
+
+[lints]
+workspace = true

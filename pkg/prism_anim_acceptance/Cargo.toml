@@ -1,0 +1,27 @@
+[package]
+name = "prism_anim_acceptance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+description = "Animation engine acceptance evidence: perf budgets, determinism replay and golden-pose checks."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+prism_anim_core = { path = "../prism_anim_core" }
+prism_anim_runtime = { path = "../prism_anim_runtime" }
+prism_anim_compress = { path = "../prism_anim_compress" }
+prism_anim_motion_matching = { path = "../prism_anim_motion_matching" }
+prism_anim_ik = { path = "../prism_anim_ik" }
+prism_math = { path = "../prism_math" }
+
+[[bin]]
+name = "anim_report"
+path = "src/main.rs"
+
+[lib]
+name = "prism_anim_acceptance"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
