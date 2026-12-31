@@ -10,7 +10,7 @@ use prism_render_material::state_graph::{
     MaterialStateValues,
 };
 use prism_render_material::spectral::FilmSpectrum;
-use prism_render_material::ClosureSchemaId;
+use prism_render_material::{ClosureSchemaId, OpticalOp};
 use prism_render_material_authoring::compile_report::{
     CompileBudgetDecision, CompileBudgetStatus, CompileDecision, CompileObservation, CompileReport,
     CompileReportProfile, CompileResource,
@@ -20,8 +20,8 @@ use prism_render_material_authoring::{
     LayerParameterValue, LayerSpec, LayerStack, LayerStackError, LayerStackPreview,
     LayerStackPublishError, LayerStackPublishRejection, LayerStackValidationIssue,
     LayerStackValidationOptions, LayerStackValidationReport, LayerStackValidationStatus,
-    LayerStackWorkbench, LayerStackWorkbenchLayer, MaterialPreset, StateBinding,
-    StateBindingPrecedence, StateBindingSet, SurfaceIdentity,
+    LayerStackWorkbench, LayerStackWorkbenchLayer, LayerStackWorkbenchView, MaterialPreset,
+    StateBinding, StateBindingPrecedence, StateBindingSet, SurfaceIdentity,
     MAX_IDENTITY_BYTES,
 };
 use prism_render_shading::layered::LayeredSurfaceProvider;
@@ -39,6 +39,14 @@ const SAVE_KEY: &str = "material:save";
 const SAVE_XML_KEY: &str = "material:save-xml";
 const VALIDATE_KEY: &str = "material:validate";
 const PUBLISH_KEY: &str = "material:publish";
+/// Action keys selecting the panel's body projection. The views are
+/// presentation state only: switching never edits the document.
+const VIEW_LAYERS_KEY: &str = "material:view:layers";
+const VIEW_GRAPH_KEY: &str = "material:view:graph";
+const VIEW_MEDIUM_KEY: &str = "material:view:medium";
+/// Width shared by the three view buttons in the existing toolbar row, so the
+/// row stays one line and every row below keeps its historic position.
+const VIEW_BUTTON_WIDTH: f32 = 104.0;
 /// Prefix of the publish action that also selects a directory for the run.
 const PUBLISH_DIR_PREFIX: &str = "material:publish:";
 /// Prefix of the one-click preset load, followed by the preset's stable tag.
@@ -109,6 +117,49 @@ pub(crate) const STATE_BINDING_ROUGHNESS_RANGE: (f32, f32) = (0.0, 1.0);
 /// Timeline position at which the built-in demo graph reaches full wetness.
 const STATE_DEMO_WETNESS_MS: u64 = 1_000;
 
+/// Which projection of the authored stack the panel body renders.
+///
+/// The view is presentation state: switching it never goes through the
+/// workbench, so it cannot enter undo history, bump the document revision or
+/// dirty the save fence. [`MaterialPanelView::Layers`] is the historic layout
+/// and stays the default, which keeps every existing row, action and hit box
+/// exactly where it was.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MaterialPanelView {
+    /// Full authoring rows: layers, state, costs, validation, exterior, presets.
+    #[default]
+    Layers,
+    /// Read-only optical graph topology summary.
+    Graph,
+    /// Read-only medium stack summary.
+    Medium,
+}
+
+impl MaterialPanelView {
+    /// Every view in toolbar order.
+    pub const ALL: [Self; 3] = [Self::Layers, Self::Graph, Self::Medium];
+
+    /// Stable lower-case label used by the status prefix and the buttons.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Layers => "layers",
+            Self::Graph => "graph",
+            Self::Medium => "medium",
+        }
+    }
+
+    /// Action key that selects this view.
+    #[must_use]
+    pub const fn action_key(self) -> &'static str {
+        match self {
+            Self::Layers => VIEW_LAYERS_KEY,
+            Self::Graph => VIEW_GRAPH_KEY,
+            Self::Medium => VIEW_MEDIUM_KEY,
+        }
+    }
+}
+
 /// Mountable panel over one material layer-stack workbench.
 ///
 /// Edits go through the workbench and therefore keep its revision, history,
@@ -119,6 +170,8 @@ pub struct MaterialLayerStackPanel {
     profile: CompileReportProfile,
     template: LayerSpec,
     status: String,
+    /// Body projection; presentation state, never part of the document.
+    view: MaterialPanelView,
     validation_options: LayerStackValidationOptions,
     provider: Option<Box<dyn LayeredSurfaceProvider>>,
     validation: Option<LayerStackValidationReport>,
@@ -176,6 +229,7 @@ impl MaterialLayerStackPanel {
             profile,
             template,
             status: "ready".into(),
+            view: MaterialPanelView::Layers,
             validation_options: LayerStackValidationOptions::bounded_within(
                 DEFAULT_VALIDATION_TIME_BUDGET,
             ),
@@ -264,6 +318,13 @@ impl MaterialLayerStackPanel {
     #[must_use]
     pub fn status(&self) -> &str {
         &self.status
+    }
+
+    /// Current body view. Switching it is presentation state only: it never
+    /// edits the document, bumps the revision or dirties the save fence.
+    #[must_use]
+    pub const fn view(&self) -> MaterialPanelView {
+        self.view
     }
 
     /// Current state-timeline cursor in milliseconds.
@@ -1183,6 +1244,171 @@ impl MaterialLayerStackPanel {
         self.status =
             format!("cleared {removed} state binding(s); driven values stay in the stack");
     }
+
+    /// Read-only optical graph summary rows for [`MaterialPanelView::Graph`].
+    ///
+    /// Everything is read from the same real preview the authoring rows use:
+    /// node and terminal/interface/medium counts come from the admitted program
+    /// (falling back to its compile report, then to the authored chain), the
+    /// decision and the per-resource transport costs from the workbench view.
+    /// A program that cannot be obtained is reported as `graph: unavailable`
+    /// with its reason instead of being invented.
+    fn graph_view_lines(&self, view: &LayerStackWorkbenchView) -> Vec<String> {
+        let mut lines = Vec::new();
+        // The authored chain is the fallback topology: lowering walks one
+        // terminal plus one interface and one medium per layer row.
+        let authored = view.layers.len();
+        let (topology, identity, failure) = match self.preview() {
+            Ok(preview) => {
+                let topology = match &preview.program {
+                    Some(program) => topology_counts(program.nodes().iter().map(|node| &node.op)),
+                    None => {
+                        topology_counts(preview.report.nodes.iter().map(|node| &node.operation))
+                    }
+                };
+                let identity = match &preview.program {
+                    Some(program) => Some((program.hash().get(), program.root().get() as usize)),
+                    None => preview
+                        .report
+                        .topology_hash
+                        .zip(preview.report.root)
+                        .map(|(hash, root)| (hash.get(), root)),
+                };
+                (topology, identity, None)
+            }
+            Err(error) => (
+                (1 + 3 * authored, 1, authored, authored, authored),
+                None,
+                Some(error.to_string()),
+            ),
+        };
+        let (nodes, terminals, interfaces, media, layer_nodes) = topology;
+        match (identity, failure) {
+            (Some((hash, root)), _) => lines.push(format!(
+                "graph: program hash={hash:016x} root={root} nodes={nodes}"
+            )),
+            (None, Some(error)) => lines.push(format!("graph: unavailable ({error})")),
+            (None, None) => lines.push(
+                "graph: unavailable (no admitted optical program for this profile)".to_owned(),
+            ),
+        }
+        lines.push(format!(
+            "graph: terminals={terminals} interfaces={interfaces} media={media} layers={} \
+             layer-nodes={layer_nodes}",
+            view.layer_count,
+        ));
+        // Bound-source presence needs a preview; the absent case reads as
+        // not-bound rather than as an error, which is what a blocked preview
+        // actually means.
+        let (response, coverage, composed) = match self.preview() {
+            Ok(preview) => (
+                preview.response_source.is_some(),
+                preview.coverage_source.is_some(),
+                preview.transport_cost.is_some(),
+            ),
+            Err(_) => (false, false, false),
+        };
+        let layered = if composed { "composed" } else { "absent" };
+        lines.push(format!(
+            "graph: decision={:?} blocked={} layered response={layered} strategy={:?}",
+            view.preview.decision,
+            view.preview.is_blocked(),
+            view.preview.strategy,
+        ));
+        lines.push(format!(
+            "graph: bound response={} bound coverage={}",
+            response, coverage,
+        ));
+        lines.extend(layered_cost_lines(
+            &view.preview.costs,
+            &view.preview.budgets,
+            view.preview
+                .source_blocker
+                .as_ref()
+                .map(|blocker| format!("source blocker {:?}: {}", blocker.code, blocker.reason)),
+            view.preview.blocking_reason.clone(),
+            view.preview.is_blocked(),
+        ));
+        lines
+    }
+
+    /// Read-only medium summary rows for [`MaterialPanelView::Medium`].
+    ///
+    /// The exterior and per-layer absorption/thickness are the authored values
+    /// the layer rows already show. The absolute medium stack is reported
+    /// separately: a chain the bridge rejects surfaces as
+    /// `medium: unavailable (<error>)` with the bridge's own reason rather than
+    /// as a silently repaired number.
+    fn medium_view_lines(&self, view: &LayerStackWorkbenchView) -> Vec<String> {
+        let mut lines = Vec::new();
+        let (ior, absorption, thickness) = match view.exterior {
+            Some(exterior) => (
+                exterior.ior(),
+                exterior.absorption(),
+                exterior.thickness(),
+            ),
+            None => {
+                let ior = view
+                    .layers
+                    .first()
+                    .map(|layer| layer.interface_eta_a)
+                    .filter(|ior| ior.is_finite() && *ior > 0.0)
+                    .map_or(EXTERIOR_IOR_MIN, |ior| ior.max(EXTERIOR_IOR_MIN));
+                (ior, [0.0; 3], 0.0)
+            }
+        };
+        lines.push(match view.exterior {
+            Some(_) => format!(
+                "medium exterior: declared ior={ior:.4} absorption=[{:.4},{:.4},{:.4}] \
+                 thickness={thickness:.4}",
+                absorption[0], absorption[1], absorption[2],
+            ),
+            None => format!(
+                "medium exterior: undeclared (implicit vacuum; bridge uses ior={ior:.4} \
+                 absorption=[{:.4},{:.4},{:.4}] thickness={thickness:.4})",
+                absorption[0], absorption[1], absorption[2],
+            ),
+        });
+        for layer in &view.layers {
+            lines.push(format!(
+                "medium layer {} {}: ior={:.3} absorption=[{:.3},{:.3},{:.3}] thickness={:.3}",
+                layer.index,
+                layer.id,
+                layer.interface_eta_b,
+                layer.medium_absorption[0],
+                layer.medium_absorption[1],
+                layer.medium_absorption[2],
+                layer.medium_thickness,
+            ));
+        }
+        let bridge = self
+            .layer_stack()
+            .map_err(|error| error.to_string())
+            .and_then(|stack| stack.to_medium_stack().map_err(|error| error.to_string()));
+        match bridge {
+            Ok(stack) => {
+                let scattering = if stack
+                    .layers()
+                    .iter()
+                    .all(|layer| layer.is_non_scattering())
+                {
+                    "none"
+                } else {
+                    "present"
+                };
+                lines.push(format!(
+                    "medium stack: name={} layers={} interfaces={} thickness={:.4} \
+                     scattering={scattering}",
+                    stack.stack_name(),
+                    stack.len(),
+                    stack.interface_count(),
+                    stack.total_thickness(),
+                ));
+            }
+            Err(error) => lines.push(format!("medium: unavailable ({error})")),
+        }
+        lines
+    }
 }
 
 impl DesktopPanel for MaterialLayerStackPanel {
@@ -1223,8 +1449,25 @@ impl DesktopPanel for MaterialLayerStackPanel {
             toolbar = toolbar.child(button(key, label, width));
             bindings.push((key.to_owned(), UiTrigger::Activate));
         }
+        // View switches live on the existing toolbar row: appending them there
+        // keeps every row below at its historic position, so the authoring
+        // hit boxes the click tests use do not move.
+        for view in MaterialPanelView::ALL {
+            let key = view.action_key();
+            let label = if view == self.view {
+                format!("[{}]", view.label())
+            } else {
+                view.label().to_owned()
+            };
+            toolbar = toolbar.child(button(key, &label, VIEW_BUTTON_WIDTH));
+            bindings.push((key.to_owned(), UiTrigger::Activate));
+        }
         root = root.child(toolbar);
-        root = root.child(Element::text(format!("status: {}", self.status)));
+        root = root.child(Element::text(format!(
+            "view: {} | status: {}",
+            self.view.label(),
+            self.status,
+        )));
         root = root.child(Element::text(format!(
             "stack: {} graph={} layers={} revision={} dirty={} selected={}",
             view.name,
@@ -1234,6 +1477,23 @@ impl DesktopPanel for MaterialLayerStackPanel {
             view.dirty,
             view.selected_layer.as_deref().unwrap_or("none"),
         )));
+        // The summary views replace the whole authoring body: their rows are
+        // short on purpose, so they fit the same clipped 900px panel body the
+        // layer rows already fill.
+        let summary = match self.view {
+            MaterialPanelView::Layers => None,
+            MaterialPanelView::Graph => Some(self.graph_view_lines(&view)),
+            MaterialPanelView::Medium => Some(self.medium_view_lines(&view)),
+        };
+        if let Some(rows) = summary {
+            for row in rows {
+                root = root.child(Element::text(row));
+            }
+            return Ok(DesktopPanelView {
+                element: root,
+                bindings,
+            });
+        }
         let substrate_row = Element::box_()
             .style(StyleProp::FlexDirection, StyleValue::keyword(Keyword::Row))
             .style(StyleProp::AlignItems, StyleValue::keyword(Keyword::Center))
@@ -1700,6 +1960,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             StateTime,
             StateAdd,
             StateClear,
+            View(MaterialPanelView),
         }
         let action = match target {
             INSERT_TOP_KEY => Action::InsertTop,
@@ -1710,6 +1971,9 @@ impl DesktopPanel for MaterialLayerStackPanel {
             SAVE_XML_KEY => Action::SaveXml,
             VALIDATE_KEY => Action::Validate,
             PUBLISH_KEY => Action::Publish(None),
+            VIEW_LAYERS_KEY => Action::View(MaterialPanelView::Layers),
+            VIEW_GRAPH_KEY => Action::View(MaterialPanelView::Graph),
+            VIEW_MEDIUM_KEY => Action::View(MaterialPanelView::Medium),
             SUBSTRATE_SCHEMA_KEY => Action::SubstrateSchema,
             SUBSTRATE_HASH_KEY => Action::SubstrateHash,
             SPECTRAL_TOGGLE_KEY => Action::SpectralToggle,
@@ -1919,6 +2183,14 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Action::StateAdd => self.add_state_binding(),
             Action::StateClear => {
                 self.clear_state_bindings();
+                Ok(())
+            }
+            // A view switch is presentation state: it never touches the
+            // workbench, so it cannot enter undo history or bump the revision.
+            // The status line is left alone, which is also what lets the
+            // layers view come back byte for byte.
+            Action::View(view) => {
+                self.view = view;
                 Ok(())
             }
             Action::Parameter { .. } | Action::SubstrateSchema | Action::SubstrateHash => Ok(()),
@@ -2214,6 +2486,32 @@ fn default_exterior(stack: &LayerStack) -> ExteriorMedium {
 /// Rounds a stepped exterior value so repeated clicks stay exact.
 fn round_exterior_step(value: f32) -> f32 {
     (value * EXTERIOR_STEP_SCALE).round() / EXTERIOR_STEP_SCALE
+}
+
+/// Counts the topology roles the graph summary reports.
+///
+/// Returns `(nodes, terminals, interfaces, media, layer-nodes)` over one
+/// optical node stream, so the summary counts exactly the program the preview
+/// admitted (or the compile report that stands in for it).
+fn topology_counts<'a>(
+    ops: impl Iterator<Item = &'a OpticalOp>,
+) -> (usize, usize, usize, usize, usize) {
+    let mut nodes = 0;
+    let mut terminals = 0;
+    let mut interfaces = 0;
+    let mut media = 0;
+    let mut layer_nodes = 0;
+    for op in ops {
+        nodes += 1;
+        match op {
+            OpticalOp::SurfaceClosure { .. } => terminals += 1,
+            OpticalOp::Interface { .. } => interfaces += 1,
+            OpticalOp::Medium { .. } => media += 1,
+            OpticalOp::Layer { .. } => layer_nodes += 1,
+            _ => {}
+        }
+    }
+    (nodes, terminals, interfaces, media, layer_nodes)
 }
 
 fn layered_cost_budget(

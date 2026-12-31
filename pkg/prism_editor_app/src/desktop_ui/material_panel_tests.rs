@@ -1,8 +1,10 @@
 //! Headless behavior of the native material layer-stack panel.
 use super::*;
-use crate::desktop_ui::material_panel::{STATE_BINDING_ROUGHNESS_RANGE, STATE_TIME_MAX_MS};
+use crate::desktop_ui::material_panel::{
+    MaterialPanelView, STATE_BINDING_ROUGHNESS_RANGE, STATE_TIME_MAX_MS,
+};
 use prism_render_material::state_graph::MaterialStateKind;
-use prism_render_material::{ClosureSchemaId, OpticalBudget};
+use prism_render_material::{ClosureSchemaId, OpticalBudget, OpticalOp};
 use prism_render_material_authoring::compile_report::{CompileCapability, CompileReportProfile};
 use prism_render_material_authoring::{
     LayerParameter, LayerParameterValue, LayerSpec, LayerStack, LayerStackWorkbench,
@@ -2049,4 +2051,296 @@ fn material_panel_reports_a_removed_bound_layer() {
         .event("material:state:clear", &UiEvent::Activate)
         .unwrap();
     assert!(stale.state_bindings().is_empty());
+}
+
+/// Rows of `text` whose content mentions `needle`, in tree order.
+fn rows_mentioning(text: &str, needle: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| line.contains(needle))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Switches the panel to `view` through its real action key.
+fn switch_to(panel: &mut MaterialLayerStackPanel, view: MaterialPanelView) {
+    panel
+        .event(view.action_key(), &UiEvent::Activate)
+        .unwrap_or_else(|error| panic!("switch to {} failed: {error}", view.label()));
+    assert_eq!(panel.view(), view);
+}
+
+/// Every keyed target the snapshot renders.
+fn snapshot_keys(view: &DesktopPanelView) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    collect_keys(&view.element, &mut keys);
+    keys
+}
+
+#[test]
+fn material_panel_starts_in_the_layers_view() {
+    let mut panel = panel();
+    assert_eq!(panel.view(), MaterialPanelView::Layers);
+    assert_eq!(panel.view().label(), "layers");
+    let view = panel.build().unwrap();
+    let text = view_text(&view);
+
+    assert!(text.contains("view: layers | status: ready"), "{text}");
+    // The historic authoring body is byte-identical to before the toolbar grew.
+    assert!(
+        text.contains("stack: stack graph=material layers=2 revision=0 dirty=false selected=none"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "layer 0: id=coat surface schema=4 hash=11 interface eta_a=1.000 eta_b=1.500 roughness=0.000 medium absorption=[0.100,0.200,0.300] thickness=0.250"
+        ),
+        "{text}"
+    );
+    // The active view is marked in place and all three switches are bound.
+    assert!(text.contains("[layers]"), "{text}");
+    let targets: BTreeSet<&str> = view
+        .bindings
+        .iter()
+        .map(|(target, _trigger)| target.as_str())
+        .collect();
+    for view_kind in MaterialPanelView::ALL {
+        assert!(
+            targets.contains(view_kind.action_key()),
+            "missing {} in {targets:?}",
+            view_kind.action_key()
+        );
+    }
+}
+
+#[test]
+fn material_panel_view_switch_is_presentation_only() {
+    let mut panel = panel();
+    let layers_text = view_text(&panel.build().unwrap());
+    let revision = panel.workbench().revision();
+    let layers = panel.layer_stack().unwrap();
+
+    switch_to(&mut panel, MaterialPanelView::Graph);
+    let graph_text = view_text(&panel.build().unwrap());
+    assert!(graph_text.contains("view: graph | status: ready"), "{graph_text}");
+    assert!(!graph_text.contains("layer 0: id=coat"), "{graph_text}");
+
+    switch_to(&mut panel, MaterialPanelView::Medium);
+    let medium_text = view_text(&panel.build().unwrap());
+    assert!(medium_text.contains("view: medium"), "{medium_text}");
+    assert!(!medium_text.contains("substrate: schema=4 hash=10"), "{medium_text}");
+
+    // A switch is not an edit: no revision, no dirty fence, no status change.
+    assert_eq!(panel.workbench().revision(), revision);
+    assert!(!panel.workbench().is_dirty());
+    assert_eq!(panel.status(), "ready");
+    // `LayerStack` has no structural equality, so compare the authored content
+    // through its derived debug projection.
+    assert_eq!(
+        format!("{:?}", panel.layer_stack().unwrap()),
+        format!("{layers:?}")
+    );
+
+    switch_to(&mut panel, MaterialPanelView::Layers);
+    let restored = view_text(&panel.build().unwrap());
+    assert_eq!(restored, layers_text, "layers view must come back byte for byte");
+
+    // Nothing was pushed onto the history either: undo has nothing to revert.
+    panel.event("material:undo", &UiEvent::Activate).unwrap();
+    assert_eq!(panel.status(), "nothing to undo");
+    assert_eq!(panel.workbench().revision(), revision);
+}
+
+#[test]
+fn material_panel_graph_view_summarizes_the_admitted_program() {
+    let mut panel = panel();
+    switch_to(&mut panel, MaterialPanelView::Graph);
+    let text = view_text(&panel.build().unwrap());
+
+    // Counts are asserted against the very program the preview admitted, so a
+    // lowering change cannot silently desynchronise the summary.
+    let preview = panel.preview().unwrap();
+    let program = preview.program.as_ref().expect("admitted program");
+    let nodes = program.nodes().len();
+    let terminals = program
+        .nodes()
+        .iter()
+        .filter(|node| matches!(&node.op, OpticalOp::SurfaceClosure { .. }))
+        .count();
+    let interfaces = program
+        .nodes()
+        .iter()
+        .filter(|node| matches!(&node.op, OpticalOp::Interface { .. }))
+        .count();
+    let media = program
+        .nodes()
+        .iter()
+        .filter(|node| matches!(&node.op, OpticalOp::Medium { .. }))
+        .count();
+    let layer_nodes = program
+        .nodes()
+        .iter()
+        .filter(|node| matches!(&node.op, OpticalOp::Layer { .. }))
+        .count();
+    assert!(
+        text.contains(&format!(
+            "graph: program hash={:016x} root={} nodes={nodes}",
+            program.hash().get(),
+            program.root().get(),
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "graph: terminals={terminals} interfaces={interfaces} media={media} layers=2 layer-nodes={layer_nodes}"
+        )),
+        "{text}"
+    );
+    assert!(terminals >= 1 && interfaces >= 1 && media >= 1 && layer_nodes >= 1, "{text}");
+    assert!(
+        text.contains("graph: decision=Admitted blocked=false layered response=composed strategy=KeepAuthored"),
+        "{text}"
+    );
+    assert!(text.contains(&format!(
+        "graph: bound response={} bound coverage={}",
+        preview.response_source.is_some(),
+        preview.coverage_source.is_some(),
+    )));
+    // The transport costs are the same rows the authoring body renders.
+    let costs = rows_mentioning(&text, "layered cost");
+    assert!(!costs.is_empty(), "{text}");
+}
+
+#[test]
+fn material_panel_medium_view_reports_the_bridged_stack() {
+    let mut panel = panel();
+    switch_to(&mut panel, MaterialPanelView::Medium);
+    let text = view_text(&panel.build().unwrap());
+
+    // No declared exterior: the row says so and quotes the implicit vacuum the
+    // bridge actually uses, which is the top interface IOR.
+    assert!(
+        text.contains(
+            "medium exterior: undeclared (implicit vacuum; bridge uses ior=1.0000 absorption=[0.0000,0.0000,0.0000] thickness=0.0000)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "medium layer 0 coat: ior=1.500 absorption=[0.100,0.200,0.300] thickness=0.250"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "medium layer 1 base: ior=1.000 absorption=[0.000,0.000,0.000] thickness=0.000"
+        ),
+        "{text}"
+    );
+    // The bottom layer is the substrate marker, so the bridged absolute stack
+    // owns exactly one absorbing slab and one interface.
+    assert!(
+        text.contains(
+            "medium stack: name=stack layers=1 interfaces=1 thickness=0.2500 scattering=none"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn material_panel_medium_view_reports_a_rejected_bridge() {
+    let mut stack =
+        LayerStack::new("broken", "material", surface(4, 10)).expect("valid empty stack");
+    // The substrate marker carries a medium, which the bridge refuses to guess
+    // around; the panel must surface that error instead of a repaired number.
+    stack
+        .add_bottom_layer(layer("base", 4, 12, 1.5, 1.0, [0.2, 0.0, 0.0], 0.5))
+        .expect("add base");
+    stack
+        .add_top_layer(layer("coat", 4, 11, 1.0, 1.5, [0.0; 3], 0.0))
+        .expect("add coat");
+    let mut panel = MaterialLayerStackPanel::new(
+        LayerStackWorkbench::from_layer_stack(stack).expect("workbench"),
+        capable_profile(),
+        template(),
+    );
+    switch_to(&mut panel, MaterialPanelView::Medium);
+    let text = view_text(&panel.build().unwrap());
+    assert!(text.contains("medium: unavailable ("), "{text}");
+    assert!(!text.contains("medium stack:"), "{text}");
+}
+
+#[test]
+fn material_panel_unknown_view_target_still_fails() {
+    let mut panel = panel();
+    assert!(
+        panel
+            .event("material:view:bogus", &UiEvent::Activate)
+            .is_err()
+    );
+    assert_eq!(panel.view(), MaterialPanelView::Layers);
+    assert_eq!(panel.status(), "ready");
+}
+
+#[test]
+fn material_panel_view_buttons_are_reachable_at_900px() {
+    let mut ui = ui();
+    ui.mount_native_panel("material", "Material", Box::new(panel()))
+        .unwrap();
+    let toolbar_top = ui
+        .hits
+        .iter()
+        .find(|hit| hit.target == "material:undo")
+        .expect("undo button")
+        .rect
+        .top();
+    for view in MaterialPanelView::ALL {
+        let hit = ui
+            .hits
+            .iter()
+            .find(|hit| hit.target == view.action_key())
+            .unwrap_or_else(|| panic!("missing hit box for {}", view.action_key()));
+        assert!(
+            hit.rect.size.width > 0.0 && hit.rect.size.height > 0.0,
+            "{} is not clickable at 900px",
+            view.action_key()
+        );
+        // Sharing the toolbar row is what keeps the body rows in place.
+        assert!(
+            (hit.rect.top() - toolbar_top).abs() < 1.0,
+            "{} moved off the toolbar row",
+            view.action_key()
+        );
+    }
+    click(&mut ui, "material:view:graph");
+    let panel = ui
+        .native_panel::<MaterialLayerStackPanel>("material")
+        .unwrap();
+    assert_eq!(panel.view(), MaterialPanelView::Graph);
+    click(&mut ui, "material:view:layers");
+    let panel = ui
+        .native_panel::<MaterialLayerStackPanel>("material")
+        .unwrap();
+    assert_eq!(panel.view(), MaterialPanelView::Layers);
+}
+
+#[test]
+fn material_panel_every_view_binds_only_rendered_keys() {
+    let mut panel = panel();
+    for view in MaterialPanelView::ALL {
+        switch_to(&mut panel, view);
+        let snapshot = panel.build().unwrap();
+        let keys = snapshot_keys(&snapshot);
+        for (target, _trigger) in &snapshot.bindings {
+            assert!(
+                keys.contains(target),
+                "{} view binds unrendered target {target}",
+                view.label()
+            );
+            assert!(
+                !target.starts_with("editor.") && !target.starts_with("content:"),
+                "{} view binds reserved prefix {target}",
+                view.label()
+            );
+        }
+    }
 }
