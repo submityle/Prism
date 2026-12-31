@@ -15,6 +15,7 @@
 
 use crate::command::{apply, apply_with_snapshot, ApplyError, Command};
 use crate::frame::{FlashFrame, FrameBundle, FLASH_MAX_PER_TICK};
+use crate::hazard::Lightning;
 use crate::health::{Health, HealthEvent};
 use crate::machine::WeatherMachine;
 use crate::state::EnvironmentState;
@@ -51,6 +52,7 @@ pub struct Driver {
     queued_len: u8,
     machine: Option<WeatherMachine>,
     table: Option<SystemTable>,
+    lightning: Option<Lightning>,
     health: Health,
     stats: DriverStats,
 }
@@ -68,6 +70,7 @@ impl Driver {
             queued_len: 0,
             machine: None,
             table: None,
+            lightning: None,
             health: Health::new(),
             stats: DriverStats::default(),
         }
@@ -97,6 +100,21 @@ impl Driver {
         table.validate_edges()?;
         self.table = Some(table);
         Ok(())
+    }
+
+    /// Turn on hazard scheduling (currently lightning) for this driver.
+    ///
+    /// Without a topology table there is no active system and therefore no
+    /// hazard mask, so the scheduler stays silent: permission comes from the
+    /// authored table, not from the storm energy alone.
+    pub fn enable_hazards(&mut self, seed: u32) {
+        self.lightning = Some(Lightning::new(seed));
+    }
+
+    /// The hazard scheduler, when enabled.
+    #[must_use]
+    pub const fn lightning(&self) -> Option<&Lightning> {
+        self.lightning.as_ref()
     }
 
     /// The installed topology, if any.
@@ -243,6 +261,17 @@ impl Driver {
         }
         self.state.tick();
         self.stats.ticks = self.stats.ticks.saturating_add(1);
+
+        if let Some(lightning) = self.lightning.as_mut() {
+            let system_id = self.state.weather.system_id;
+            let hazards = match self.table.as_ref().and_then(|t| t.find(system_id)) {
+                Some(system) => system.hazards,
+                None => 0,
+            };
+            if let Some(flash) = lightning.step(&self.state, hazards) {
+                self.queue_flash(flash);
+            }
+        }
 
         if !self.state.step.is_multiple_of(PUBLISH_EVERY) {
             return None;

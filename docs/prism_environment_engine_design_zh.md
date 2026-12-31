@@ -1,12 +1,12 @@
 # Prism 环境与天气引擎设计（v1 / 单一真相 · 确定性 · 分档可验收）
 
-> 版本：v1.13（2026-12-31）
+> 版本：v1.14（2026-12-31）
 > 适用引擎：Prism（wgpu + WESL；`pkg/` 自研层；基础 crate `no_std + alloc`）
 > 状态：**PLANNED**（`prism_environment` 已建并落地 M0–M2；`prism_environment_render`/`_authoring` 未创建）。本文严格区分两类内容：
 > - **既有**：已存在的代码/文档，逐条标注 `path:line`，可直接核查；
 > - **设计**：本次定义、尚未落地的契约与预算，一律标 `PLANNED`，不得在 CR/验收中当作已实现。
 > 关联文档：`prism_engine_design_vs_ue_unity_godot_zh.md` 附录 E.7（边界草案，本文**取代**其"如果做"假设）、`prism_volumetric_engine_design_zh.md` §9/§13/§15、`prism_water_engine_design_zh.md`、`prism_anticheat_design_zh.md`、`docs/CODE_RULES.md` §12
-> 修订记录：v1.0 初稿（§0–§17）；**v1.1** 把 weather map 从真相降为视图派生（§3.7）、重算 §9.2 的 CPU 预算并补 GPU 派生与上传口径（§9.7）、补瞬态事件（闪电）的确定性表达（§11.5）、补玩法联动验收（§11.6）、补内容成本预算（§12.6），关闭开放问题 3；**v1.2** 红队外审后的契约修正——帧 ABI 74→**72 B**（`repr(C)` 对齐算术实测，§6.4/§17.1）、claim 表进 truth 且 `revision` 拆成 `step`/`cmd_seq`（§3.3/§4.2/§5.2）、点解析收敛为 core 的 `resolve_at` 且档位不得改 truth（§3.6.1）、积分器改"dt 折进常数 + 残余累加 + 滞回"（§3.5）、闪电事件补落点且块 8→12 B（§11.5）、网络通道分"表现级/判定级"（§7.2）、`tod_1024`→`tod_ms`（1/1024 单位下 50 ms = 51.2，日漂 337 s）、附加块加长度前缀实现真前向兼容（§6.4）、上限表去量纲矛盾（§8.2）、`Tainted` 补出口 `ResetToLastGood`（§4.1）、删除 `regions` feature（§6.3）；**v1.3** M0 契约冻结落地为真实代码（`pkg/prism_environment`，1512 行 + 27 测试），并把实现期发现的三个设计级事实回填：`repr(C)` 是 ABI 契约的一部分（§6.6）、区域核在边缘量化归零（§3.6.1）、`sun_elev_q16` 命名溢出改 `centi_deg`（§17.1）；**v1.4** 提前落地 M2 的「命令 + 回放 + 校验 + 摘要」切片——`command`/`validate`/`hash`/`replay` 从 PLANNED 变已实现（§6.2/§6.6），确定性判据从"部分成立"升为"单平台成立"（§0.3），新增 18 个测试（合计 45）；**v1.5** M2 落地——`profile`/`driver`/`consumers` 三个模块 + 5 场景 × 10 万 tick 黄金哈希（合计 51 测试），并把两处「代码证明文档错了」回填：表面积分量的内部分辨率必须是 1/256 mm（§3.5/ADR-012）、混合必须按到达结算而非名义时长（§4.4）；**v1.6** 性能维度从纸面转实测——新增 §9.8（Apple M2 上的 CPU 侧数字与读法）、`examples/measure.rs` 探针、两条回落守卫（§9.2 首次出现以 ms 计且带门禁的环境项）；**v1.7** 安全与健壮性从"对策表"转为"对抗测试"——20 000 例随机字节、逐位翻转、20 000 条随机命令，抓出 **4 个真实缺陷**并修复（非规范帧、保留字节可写、`surface.flags` 与数值不一致、carry 上界误报）；**v1.8** 补上"天气会自己演化"与"区域成地形"两块——新增 `machine`（4 档加权、驻留 1200–6000 tick、产出 `BlendTo`，ADR-013）与区域梯度（`blend_m` 平台+渐变带、`temp_offset_q8`、`flags.bit0` 抑制降水，ADR-014），区域块 12→16 B/槽、最大帧 196→**228 B**、state 296→**328 B**，混合规则从"取最大"改为"归一化和上限 1.0"；**v1.9** 补齐"可靠性"里最硬的一块——存档段从纸面变代码：`ENVS` + 显式字段序列 + CRC-32，315 B，逐位翻转/截断/未来版本/非法字段全部拒绝（§7.5、§13.2 V22、ADR-015）；**v1.10** 混合目标从「引用」改为「数据」——`BlendTo` 自带已解析的 `Profile`，truth 在 tick 期不再查内容表（ADR-016），由此 state 328→**352 B**、存档 v1→**v2（335 B）** 并保留 v1 只读迁移（在途过渡按当前天气结算），摘要版本 1→2 把目标纳入哈希（否则两条「当前看起来一样、下一 tick 分叉」的真相会撞哈希）；同时补 `ProfileTable`（32 槽、保留 id、越界拒绝、内容摘要），让作者内容能进真值而不能遮蔽内置档；**v1.11** 把「降级阶梯 + 看门狗 + Tainted」从纸面变代码——`health::{Health, ViewLimits, LIMITS}` 用 1100‰/850‰ 双阈值、40 tick 观察窗、2 个回升窗口、100 tick 沉降窗把 §9.4 的每一句滞回写成常量与测试，并让 `Driver` 在 `Tainted` 下只接受 `ResetToLastGood`（`ApplyError::Tainted`）；同时用测试钉死「降档只花视图、不动真值」（两个档位的 truth digest 必须逐位相同）。；**v1.13** 把「天气能变成什么」从代码常量变成数据表——新增 `system`（32 系统 × 4 边、hazard 位、10 类校验、表摘要，§12.7/ADR-019），`WeatherMachine::tick_with` 只沿声明的边走、无边则驻留不空转；并抓出真值缺口 `weather.system_id` 从未被写入（已补在混合到达处，场景 2 摘要变化），新增 V26 与 11 个测试（合计 114 个）
+> 修订记录：v1.0 初稿（§0–§17）；**v1.1** 把 weather map 从真相降为视图派生（§3.7）、重算 §9.2 的 CPU 预算并补 GPU 派生与上传口径（§9.7）、补瞬态事件（闪电）的确定性表达（§11.5）、补玩法联动验收（§11.6）、补内容成本预算（§12.6），关闭开放问题 3；**v1.2** 红队外审后的契约修正——帧 ABI 74→**72 B**（`repr(C)` 对齐算术实测，§6.4/§17.1）、claim 表进 truth 且 `revision` 拆成 `step`/`cmd_seq`（§3.3/§4.2/§5.2）、点解析收敛为 core 的 `resolve_at` 且档位不得改 truth（§3.6.1）、积分器改"dt 折进常数 + 残余累加 + 滞回"（§3.5）、闪电事件补落点且块 8→12 B（§11.5）、网络通道分"表现级/判定级"（§7.2）、`tod_1024`→`tod_ms`（1/1024 单位下 50 ms = 51.2，日漂 337 s）、附加块加长度前缀实现真前向兼容（§6.4）、上限表去量纲矛盾（§8.2）、`Tainted` 补出口 `ResetToLastGood`（§4.1）、删除 `regions` feature（§6.3）；**v1.3** M0 契约冻结落地为真实代码（`pkg/prism_environment`，1512 行 + 27 测试），并把实现期发现的三个设计级事实回填：`repr(C)` 是 ABI 契约的一部分（§6.6）、区域核在边缘量化归零（§3.6.1）、`sun_elev_q16` 命名溢出改 `centi_deg`（§17.1）；**v1.4** 提前落地 M2 的「命令 + 回放 + 校验 + 摘要」切片——`command`/`validate`/`hash`/`replay` 从 PLANNED 变已实现（§6.2/§6.6），确定性判据从"部分成立"升为"单平台成立"（§0.3），新增 18 个测试（合计 45）；**v1.5** M2 落地——`profile`/`driver`/`consumers` 三个模块 + 5 场景 × 10 万 tick 黄金哈希（合计 51 测试），并把两处「代码证明文档错了」回填：表面积分量的内部分辨率必须是 1/256 mm（§3.5/ADR-012）、混合必须按到达结算而非名义时长（§4.4）；**v1.6** 性能维度从纸面转实测——新增 §9.8（Apple M2 上的 CPU 侧数字与读法）、`examples/measure.rs` 探针、两条回落守卫（§9.2 首次出现以 ms 计且带门禁的环境项）；**v1.7** 安全与健壮性从"对策表"转为"对抗测试"——20 000 例随机字节、逐位翻转、20 000 条随机命令，抓出 **4 个真实缺陷**并修复（非规范帧、保留字节可写、`surface.flags` 与数值不一致、carry 上界误报）；**v1.8** 补上"天气会自己演化"与"区域成地形"两块——新增 `machine`（4 档加权、驻留 1200–6000 tick、产出 `BlendTo`，ADR-013）与区域梯度（`blend_m` 平台+渐变带、`temp_offset_q8`、`flags.bit0` 抑制降水，ADR-014），区域块 12→16 B/槽、最大帧 196→**228 B**、state 296→**328 B**，混合规则从"取最大"改为"归一化和上限 1.0"；**v1.9** 补齐"可靠性"里最硬的一块——存档段从纸面变代码：`ENVS` + 显式字段序列 + CRC-32，315 B，逐位翻转/截断/未来版本/非法字段全部拒绝（§7.5、§13.2 V22、ADR-015）；**v1.10** 混合目标从「引用」改为「数据」——`BlendTo` 自带已解析的 `Profile`，truth 在 tick 期不再查内容表（ADR-016），由此 state 328→**352 B**、存档 v1→**v2（335 B）** 并保留 v1 只读迁移（在途过渡按当前天气结算），摘要版本 1→2 把目标纳入哈希（否则两条「当前看起来一样、下一 tick 分叉」的真相会撞哈希）；同时补 `ProfileTable`（32 槽、保留 id、越界拒绝、内容摘要），让作者内容能进真值而不能遮蔽内置档；**v1.11** 把「降级阶梯 + 看门狗 + Tainted」从纸面变代码——`health::{Health, ViewLimits, LIMITS}` 用 1100‰/850‰ 双阈值、40 tick 观察窗、2 个回升窗口、100 tick 沉降窗把 §9.4 的每一句滞回写成常量与测试，并让 `Driver` 在 `Tainted` 下只接受 `ResetToLastGood`（`ApplyError::Tainted`）；同时用测试钉死「降档只花视图、不动真值」（两个档位的 truth digest 必须逐位相同）。；**v1.13** 把「天气能变成什么」从代码常量变成数据表——新增 `system`（32 系统 × 4 边、hazard 位、10 类校验、表摘要，§12.7/ADR-019），`WeatherMachine::tick_with` 只沿声明的边走、无边则驻留不空转；并抓出真值缺口 `weather.system_id` 从未被写入（已补在混合到达处，场景 2 摘要变化），新增 V26 与 11 个测试（合计 114 个）；**v1.14** 闪电从「场景手写」变成「风暴自己打」——新增 `hazard`（许可位 + 风暴能量阈值 + 4‰/tick 峰值 + 落点在区域内 + 同种子同落点，§11.5 / ADR-020），`Driver::enable_hazards` 只在表声明 `HAZARD_LIGHTNING` 时发声（8 个新测试，合计 120）
 > 数值路线：纯经典确定性数值（定点 + 整数哈希噪声），不含 AI/ML。
 
 一句话：**天气不是渲染的一个特性，而是一个有单一真相、可回放、可分档降级的确定性状态机；视图只能读帧，不能拥有状态。**
@@ -593,8 +593,9 @@ pub fn replay(initial: EnvironmentState, log: &[LoggedCommand], ticks: u64) -> V
 | `health` | 降级阶梯（L0–L4 限值表）、双阈值滞回、看门狗计数、`Tainted` 标志 | 320 行 | **已落地** 282 行（v1.11；遥测环仍 PLANNED） |
 | `wire` | 表现级/判定级两个通道类的位打包、delta 掩码、严格解码 | 640 行 | **已落地** 618 行（v1.12：关键帧 42 B、稳态 delta 7 B、判定帧 28 B） |
 | `system` | 作者拓扑：系统表、hazard 位、边校验、表摘要 | 300 行 | **已落地** 271 行（v1.13：32 槽 / 4 边 / 10 类拒绝） |
+| `hazard` | 闪电调度：许可位、能量阈值、速率、落点、确定性 | 180 行 | **已落地** 146 行（v1.14：4‰/tick 峰值、区域内落点） |
 
-> 已落地 5343 行，规划余量约 1200 行，合计与 §1.3 的 4500–6000 行估算一致；单模块超上限需在 review 里说明并拆分。
+> 已落地 5524 行，规划余量约 1100 行，合计与 §1.3 的 4500–6000 行估算一致；单模块超上限需在 review 里说明并拆分。
 
 ### 6.3 Feature 门控
 
@@ -659,9 +660,9 @@ pub struct EnvironmentFrame {
 | `prism_replication` | 命令走 RPC 控制面、帧走瞬时快照通道、回滚进 ring | env ↔ net（§7） |
 | `prism_scene`/persist | 环境不进 scene 内容真相；存档走独立 `EnvironmentSave` 段 | 单向 |
 
-### 6.6 M0–M3 已落地（代码证据，v1.13 扩充）
+### 6.6 M0–M3 已落地（代码证据，v1.14 扩充）
 
-`pkg/prism_environment/`：src **5343 行** + `text/unit` **2795 行** + `examples/` 289 行，零依赖、`no_std`。`cargo test -p prism_environment` → **114 passed + 1 ignored（黄金重生成）+ 1 doctest**；`cargo clippy --all-targets` → 0 warning；`cargo fmt --check` → 通过。
+`pkg/prism_environment/`：src **5524 行** + `text/unit` **2966 行** + `examples/` 289 行，零依赖、`no_std`。`cargo test -p prism_environment` → **120 passed + 1 ignored（黄金重生成）+ 1 doctest**；`cargo clippy --all-targets` → 0 warning；`cargo fmt --check` → 通过。
 
 | 契约 | 代码落点 | 验证方式 |
 |---|---|---|
@@ -680,6 +681,7 @@ pub struct EnvironmentFrame {
 | 降档只花视图、不动真值 | `src/health.rs::LIMITS` + `Health::observe` | `degrading_the_view_never_changes_the_truth`（两个档位的 `state_digest` 必须逐位相同） |
 | 滞回不会反复横跳 | `Health::observe` 的双阈值 + 沉降窗 | `oscillating_load_does_not_flap`（2000 个交替样本 → 0 次切换）、`recovery_needs_two_windows_and_is_slower_than_degrading`、`the_level_never_leaves_its_range` |
 | 档位限值单调 | `LIMITS: [ViewLimits; 5]` | `limits_only_get_cheaper_as_the_level_rises`（分辨率/阴影/区域/粒子只减不增，布尔只可从真变假） |
+| 闪电由风暴引起而非脚本 | `src/hazard.rs` + `Driver::enable_hazards` | `without_the_hazard_bit_the_sky_is_quiet`（10 万 tick 零次）、`a_drizzle_does_not_strike_even_with_permission`、`the_strike_rate_follows_the_declared_peak`（400 ±25%）、`a_strike_lands_inside_a_declared_region` |
 | 机器只沿声明的边走 | `src/system.rs` + `WeatherMachine::tick_with` | `the_machine_walks_only_declared_edges`（10 万 tick 只出现声明过的两个 id）、`a_table_without_edges_proposes_nothing`（5 万 tick 零决策、不空转） |
 | 系统身份进真值 | `step.rs` 到达时写 `weather.system_id` | `settling_a_blend_records_which_system_we_arrived_in` |
 | 拓扑表可校验 | `SystemTable::validate_edges` | 悬挂边、自环、保留 id、越界 id、dwell/blend 区间、hazard 位共 10 类拒绝 |
@@ -1161,7 +1163,23 @@ pub struct Health {
 | 昼夜色温 | 黑体轨迹 | 偏差 ≤ 150 K |
 | 雪的 BRDF 观感 | 参考照片盲测 | ≥ 6/8 认为"像雪" |
 
-### 11.5 瞬态事件：闪电与阵风的确定性表达（v1.1 新增）
+### 11.5 瞬态事件：闪电与阵风的确定性表达（v1.1 新增，v1.14 落地）
+
+**实现状态（v1.14）**：`pkg/prism_environment/src/hazard.rs`（146 行）把"闪电什么时候打、打在哪"从场景脚本里拿出来，交给风暴本身。
+
+| 规则 | 常量/实现 | 理由 |
+|---|---|---|
+| 许可来自作者 | `hazards & HAZARD_LIGHTNING == 0` 即不发声 | 风暴能量再高，作者没声明"这片天气会打雷"就不打——天气的"危险性"是作者意图，不是数值推论 |
+| 能量阈值 | `MIN_STORM_Q16 = 32_768`（半量程） | 毛毛雨配 `storm` 高也还是毛毛雨；要闪电就得真有能量 |
+| 速率 | `PEAK_PERMILLE = 4`（满能量 4‰/tick ≈ 4.8 次/分钟） | 20 Hz 下把"雷雨"的观感与"每帧都闪"的污染分开 |
+| 落点 | 有区域则在区域内（`center_cell*8 m ± radius_m`），无区域则 ±2000 m 开阔地 | G1 的引燃/伤害需要一个真实坐标，而不是"某个区域的某处" |
+| 时间 | `t_offset_ms < DT_MS`（50 ms），由同一哈希给出 | 音画同步靠同一字段，不靠视图猜 |
+| 确定性 | `(seed, tick, storm, regions, hazards)` 纯函数 | 回放、联机对账、录像都必须能重放出同一次雷击 |
+
+三条测试钉死语义：无许可位 10 万 tick **零**闪电；毛毛雨级能量零闪电；满能量 10 万 tick 的数量落在 `400 ±25%`（`the_strike_rate_follows_the_declared_peak`）。另有三条：同种子同落点序列、异种子必不同、落点必须在声明区域内。`Driver::enable_hazards(seed)` 是唯一入口，且它读的是**表里当前系统的** hazard 位——没有表就没有许可。
+
+**为什么不用"每帧按概率随机"**：概率随机需要额外状态（这是真值之外的第二真相），且无法从命令日志重建；本实现只用 `(seed, tick)` 的哈希与当前风暴能量，重放天然一致。
+
 
 问题：truth 20 Hz（50 ms 一拍）表达不了毫秒级闪电。若让视图各自随机，会出现音频与画面不同步、AI 反应不一致、回放分叉——这正是"有零件无链"的典型症状。
 
@@ -1383,6 +1401,7 @@ impl Q16 {
 | V19 | 解码结果必为**规范形**：重编码逐字节相同、再解码同状态（未知 flag 位除外，按设计丢弃但不得改变语义） | `text/unit/fuzz.rs` 逐位翻转 + `text_frame` 往返 |
 | V22 | 存档解码必为规范形：魔法/版本/长度/CRC/字段范围全部通过才返回，且"解码再编码"逐字节相同 | `snapshot::{snapshot_from, snapshot_into}` + `text/unit/snapshot.rs` |
 | V21 | 区域梯度自洽：`blend_m <= radius_m`、`flags & !1 == 0`、`weight != 0 => radius_m != 0`；`resolve_at` 在区域外必须逐位等于全局值 | `validate_state` + `text/unit/resolve_step.rs` |
+| V27 | 危险只在许可下发生：无 `HAZARD_LIGHTNING` 或风暴能量 < `MIN_STORM_Q16` 时，任何 tick 都不得产生闪电；同 `(seed, tick)` 必产生同落点；每 tick 至多一次调度 | `text/unit/hazard.rs` |
 | V26 | 拓扑闭合：机器只能沿 `successors` 声明过的边走；表内所有边必须存在于同表且非自环；`weather.system_id` 在每次混合到达后必须等于 `transition.to` | `text/unit/system.rs` |
 | V25 | 判定级只能从 truth 打包：任何视图帧字段都不得进入判定路径；wire 解码必须严格（未知 kind/版本不符/截断/尾随/无基线 delta 全部拒绝） | `text/unit/wire.rs` |
 | V24 | 降级只改视图：任意档位下，同一命令日志的 `state_digest` 逐位相同；`LIMITS` 随档位单调变便宜 | `text/unit/health.rs`（`degrading_the_view_never_changes_the_truth`） |
@@ -1490,7 +1509,7 @@ impl Q16 {
 
 ## 15. 路线图与验收（每个里程碑都有可执行的 exit criteria）
 
-**v1.13 进度**：M0 完成；M2 完成（`profile`/`driver`/`consumers` + 5 场景 × 10 万 tick 黄金哈希）；M3 的**系统层**完成——天气状态机（`machine`）、区域梯度、**存档段**（`snapshot` v2 335 B，v1 只读迁移）、**可加载档案表**（`ProfileTable`，32 槽）、**降级阶梯与看门狗**（`health`，L0–L4 + 双阈值滞回 + `Tainted` 门）、**两个通道类的网络位打包**（`wire`，关键帧 42 B / 稳态 delta 7 B / 判定帧 28 B，五场景 49–62 B/s）、**作者拓扑表**（`system`，32 槽/4 边/10 类拒绝，机器只沿声明的边走）均已落地（114 测试 + 1 doctest，§6.6）；M3 的**真实 render 接线未做**（需改 `pkg/prism_render_scene`，待批）；M1 的内核迁移（把 `pkg/prism_render_architecture/src/volumetric/weather.rs` 的数值内核搬进来）同样未做。下面表格中未标注的里程碑一律 `PLANNED`。
+**v1.14 进度**：M0 完成；M2 完成（`profile`/`driver`/`consumers` + 5 场景 × 10 万 tick 黄金哈希）；M3 的**系统层**完成——天气状态机（`machine`）、区域梯度、**存档段**（`snapshot` v2 335 B，v1 只读迁移）、**可加载档案表**（`ProfileTable`，32 槽）、**降级阶梯与看门狗**（`health`，L0–L4 + 双阈值滞回 + `Tainted` 门）、**两个通道类的网络位打包**（`wire`，关键帧 42 B / 稳态 delta 7 B / 判定帧 28 B，五场景 49–62 B/s）、**作者拓扑表**（`system`，32 槽/4 边/10 类拒绝，机器只沿声明的边走）、**风暴驱动的闪电调度**（`hazard`：许可位 + 能量阈值 + 4‰/tick + 区域内落点）均已落地（120 测试 + 1 doctest，§6.6）；M3 的**真实 render 接线未做**（需改 `pkg/prism_render_scene`，待批）；M1 的内核迁移（把 `pkg/prism_render_architecture/src/volumetric/weather.rs` 的数值内核搬进来）同样未做。下面表格中未标注的里程碑一律 `PLANNED`。
 
 | 里程碑 | 交付 | Exit criteria（可用命令验证） | 估算 |
 |---|---|---|---|
@@ -1515,7 +1534,7 @@ impl Q16 {
 | 维度 | 现状 | 依据 | 结论 |
 |---|---|---|---|
 | **性能** | 部分 | §9 有分档预算与降级阶梯；**v1.11 起降级阶梯是代码**（L0–L4 限值表、双阈值滞回、沉降窗、看门狗计数，测试钉死 2000 个交替样本 0 次切换）；**v1.6 起 CPU 侧有实测**（§9.8：truth tick 7.8 ns、发布 72 ns/帧，离 0.10 ms 预算三个数量级）并有两条回落守卫；GPU 侧（map 生成、raymarch、云影）与消费者仍全是目标值，仓库无真机门禁、无 DRS、bench 仅编译 | CPU 侧 measured-and-gated；降级策略已测；**GPU/真机未测、DRS 未做** |
-| **效果** | 部分 | 云算法与 LUT 已在 VOL 定义；本文补 A1–A10 与 G1–G5；**v1.8 起天气能自己演化**（4 档加权 + 驻留窗口 + 20–60 s 过渡，20 万 tick 内 ≥3 次变化且逐 tick 不跳，A9 序列哈希一致） | 演化与过渡已测；**真实消费者接入（M3）与实机观感未做** |
+| **效果** | 部分 | v1.14 起闪电由系统 hazard 位与风暴能量共同驱动（不再是场景脚本），落点可被 G1 消费； 云算法与 LUT 已在 VOL 定义；本文补 A1–A10 与 G1–G5；**v1.8 起天气能自己演化**（4 档加权 + 驻留窗口 + 20–60 s 过渡，20 万 tick 内 ≥3 次变化且逐 tick 不跳，A9 序列哈希一致） | 演化与过渡已测；**真实消费者接入（M3）与实机观感未做** |
 | **易用性** | 部分 | API/工作流已定义（§12），无代码 | 待 M5 验证 |
 | **易维护性** | 满足 | 单向依赖、类型即约束、**22 条不变量**、编译期门禁（`offset_of!`、no-float 扫描、档位不变性、单位转换点唯一、解码规范形）、体量上限；M0–M3 已按此结构落地 4347 行 + 2344 行测试，`clippy --all-targets` 0 warning | 本文最强项，**M0–M3 已验证** |
 | **易拓展性** | 满足 | 5 类扩展点 + ID 分区 + 前向兼容 + 成本契约；v1.8 区域梯度与状态机，v1.10 可加载档案表，**v1.13 拓扑表**（`system`：32 系统 × 4 边、hazard 位、10 类校验），三者都按「加数据不改 ABI」落位（区域 16 B 带 `_reserved`，机器只产命令，表不进真值） | 满足；新增气候只需加表项，不再改代码 |
@@ -1611,6 +1630,7 @@ impl Q16 {
 | ADR-010 | 点解析归 core（`resolve_at`） | 判定与档位无关 | 视图各自插值会让 PC 与移动端对同一点给出不同天气，联机必分叉 |
 | ADR-011 | 时钟单位取毫秒 | 步进恒为整数 | 1/1024 单位下 50 ms = 51.2，逐拍截断日漂 337 s |
 | ADR-013 | 天气状态机放在 `Driver` 层，不进 `EnvironmentState` | 决策即命令，回放只认日志 | 机器若持有自己的步进/计时，就必须进存档与哈希，等于第二个真相源；放在 driver 后，它的每次决定都经过 `apply()`，被拒即无效，回放不需要知道机器存在 |
+| ADR-020 | 闪电的许可来自作者拓扑的 hazard 位，而不是风暴能量的阈值推论 | 作者能决定"这片天气是否危险"；能量只决定"多频繁"；两者混在一起会让调参变成猜谜 | 若只按能量阈值，任何雪山/雷云图的调参都会意外触发 G1 伤害；若只按位，又失去"雨小不闪"的直觉 |
 | ADR-019 | 天气拓扑是数据表（`SystemTable`），不是代码里的权重常量 | 不同地图可有不同气候图；作者可表达"直达/不可直达"；补丁改数据不改二进制 | 硬编码权重无法表达图上约束，每加一种气候都要重编译；拓扑做成数据后回放只依赖命令日志，表变化可被摘要检测 |
 | ADR-018 | 判定级帧从 truth 打包，而不是从 72 B 视图帧再量化一次 | 判定与权威同精度；视图帧的量化误差不会渗进 AI 视野/命中/摩擦 | 视图帧 `visibility_hm` 是百米粒度，反推 1 m 判定天生错 99 m；二次量化还会引入不可对账的偏差 |
 | ADR-017 | 档位、看门狗计数、污点位三者正交，不用一个大健康枚举 | 能同时表达"降了档且 tick 慢且被污染"；遥测与录像可分段引用 | 大枚举一次只能有一个状态，后写覆盖先写；正交量还能各自被测试单独驱动 |

@@ -153,6 +153,10 @@ mod text_profile;
 mod text_system;
 
 #[cfg(test)]
+#[path = "../text/unit/hazard.rs"]
+mod text_hazard;
+
+#[cfg(test)]
 #[path = "../text/unit/wire.rs"]
 mod text_wire;
 
