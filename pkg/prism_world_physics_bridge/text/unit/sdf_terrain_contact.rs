@@ -1899,3 +1899,362 @@ fn warm_starting_beats_a_cold_rebuild() -> Result<(), Box<dyn std::error::Error>
     );
     Ok(())
 }
+
+/* ------------------------------------------------------------------------- */
+/* Capsule vs terrain: all four nearest-feature classes plus degeneracies.   */
+/* ------------------------------------------------------------------------- */
+
+/// A flat two-triangle quad on `y = 0` spanning `[-1, 1]` in `x` and `z`, with
+/// both face normals pointing at world `+y`.
+fn unit_quad() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    (
+        vec![
+            [-1.0, 0.0, -1.0],
+            [-1.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, -1.0],
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+}
+
+/// One capsule against a chosen triangle set, read back through the cache so the
+/// published normal, witness points and depth are all visible. Returns `None`
+/// when the channel publishes no contact at all.
+fn capsule_probe(
+    positions: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    centre: Vec3,
+    orientation: Quat,
+    half_segment_mm: u32,
+    radius_mm: u32,
+) -> Result<Option<(Vec3, Vec3, Vec3, f32)>, Box<dyn std::error::Error>> {
+    let mut world = empty_world();
+    let terrain = spawn_static(&mut world);
+    let body = spawn_box(&mut world, centre, orientation);
+    let mut cache = friction_cache(&[terrain, body])?;
+    let shape = SdfPairShape::Capsule {
+        half_segment_mm,
+        radius_mm,
+    };
+    let mut batch = terrain_batch(
+        terrain,
+        positions,
+        indices,
+        &[],
+        vec![SdfTerrainBody::new(body, shape)],
+        wide_limits(),
+    )?;
+    cache.begin_tick()?;
+    let report = cache.generate_terrain(&mut batch, &world)?;
+    if report.manifolds == 0 {
+        assert_eq!(report.contacts, 0, "an empty manifold carries no contacts");
+        cache.end_tick()?;
+        return Ok(None);
+    }
+    // A capsule can touch with one end cap or with both, so the channel may
+    // publish one manifold per cap; the deepest contact is the one under test.
+    assert!(
+        report.manifolds <= 2,
+        "a capsule touches with at most one manifold per cap, got {}",
+        report.manifolds
+    );
+    let mut deepest: Option<SdfPersistentContact> = None;
+    for record in cache.contacts() {
+        if record.is_active()
+            && deepest.is_none_or(|current: SdfPersistentContact| {
+                record.penetration() > current.penetration()
+            })
+        {
+            deepest = Some(*record);
+        }
+    }
+    let record = deepest.ok_or("a non-empty report must carry an active record")?;
+    let normal = record.normal();
+    let point_a = record.point_a();
+    let point_b = record.point_b();
+    let penetration = record.penetration();
+    assert!(
+        (point_a - point_b - normal * penetration).length() < 1.0e-5,
+        "witness points violate the manifold convention: {point_a:?} {point_b:?} {normal:?} {penetration}"
+    );
+    cache.end_tick()?;
+    Ok(Some((normal, point_a, point_b, penetration)))
+}
+
+/// The ten `f32` fields a capsule-terrain contact publishes, as raw bits.
+fn probe_bits(value: (Vec3, Vec3, Vec3, f32)) -> Vec<u32> {
+    let (normal, point_a, point_b, penetration) = value;
+    [
+        normal.x,
+        normal.y,
+        normal.z,
+        point_a.x,
+        point_a.y,
+        point_a.z,
+        point_b.x,
+        point_b.y,
+        point_b.z,
+        penetration,
+    ]
+    .into_iter()
+    .map(f32::to_bits)
+    .collect()
+}
+
+#[test]
+fn capsule_terrain_face_feature_uses_the_triangle_normal() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (positions, indices) = unit_quad();
+    // A horizontal capsule whose two end caps project strictly inside the quad:
+    // the nearest feature of both endpoints is the face interior.
+    let (normal, point_a, _, depth) = capsule_probe(
+        &positions,
+        &indices,
+        Vec3::new(0.0, 0.098, 0.0),
+        Quat::IDENTITY,
+        100,
+        RADIUS_MM,
+    )?
+    .ok_or("a capsule sunk 2 mm into the floor must contact it")?;
+    assert!(
+        normal.y > 0.999,
+        "a face contact takes the triangle normal, got {normal:?}"
+    );
+    assert!(
+        (depth - 2.0e-3).abs() < 2.0e-4,
+        "face depth must be the 2 mm sink, got {depth}"
+    );
+    // The witness is the projected end cap: on the plane, at one axis end.
+    assert!(
+        point_a.y.abs() < 1.0e-4,
+        "the face witness lies on the plane, got {point_a:?}"
+    );
+    assert!(
+        (point_a.x.abs() - 0.1).abs() < 1.0e-4,
+        "the face witness is an axis end projected down, got {point_a:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn capsule_terrain_edge_feature_is_clamped_to_the_boundary(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = unit_quad();
+    // Axis along +z, placed just outside the quad edge at x = 1 and 5 cm up, so
+    // every endpoint projection leaves the quad and the nearest feature is the
+    // edge interior, not a corner and not the face.
+    let (normal, point_a, _, depth) = capsule_probe(
+        &positions,
+        &indices,
+        Vec3::new(1.02, 0.05, 0.0),
+        Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+        100,
+        RADIUS_MM,
+    )?
+    .ok_or("a capsule 5.4 cm from the edge, inside its radius, must contact")?;
+    assert!(
+        (point_a.x - 1.0).abs() < 1.0e-4,
+        "the edge witness sits on x = 1, got {point_a:?}"
+    );
+    assert!(
+        point_a.y.abs() < 1.0e-4,
+        "the edge witness sits on the plane, got {point_a:?}"
+    );
+    assert!(
+        point_a.z.abs() < 0.9,
+        "the edge witness is well inside the edge, not its corner, got {point_a:?}"
+    );
+    // distance sqrt(0.02^2 + 0.05^2) = 0.0538516 m -> depth 0.0461484 m.
+    assert!(
+        (depth - 0.046_148_4).abs() < 2.0e-4,
+        "edge depth must be radius minus the edge distance, got {depth}"
+    );
+    assert!(
+        normal.x > 0.30 && normal.y > 0.90 && normal.z.abs() < 1.0e-3,
+        "the edge normal tilts from the edge towards the axis, got {normal:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn capsule_terrain_vertex_feature_is_clamped_to_the_corner(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = unit_quad();
+    // Axis along +z, beyond the corner (1, 0, -1) in both x and z, so the only
+    // point inside the radius is that single terrain vertex.
+    let (normal, point_a, _, depth) = capsule_probe(
+        &positions,
+        &indices,
+        Vec3::new(1.05, 0.05, -1.05),
+        Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+        50,
+        RADIUS_MM,
+    )?
+    .ok_or("a capsule 7.1 cm from the corner, inside its radius, must contact")?;
+    assert!(
+        (point_a.x - 1.0).abs() < 1.0e-4
+            && point_a.y.abs() < 1.0e-4
+            && (point_a.z + 1.0).abs() < 1.0e-4,
+        "the vertex witness is the corner (1, 0, -1), got {point_a:?}"
+    );
+    // distance sqrt(0.05^2 + 0.05^2) = 0.0707107 m -> depth 0.0292893 m.
+    assert!(
+        (depth - 0.029_289_3).abs() < 2.0e-4,
+        "vertex depth must be radius minus the corner distance, got {depth}"
+    );
+    assert!(
+        normal.x > 0.70 && normal.y > 0.70 && normal.z.abs() < 1.0e-4,
+        "the corner normal points from the corner towards the axis, got {normal:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn capsule_terrain_interior_crossing_publishes_the_full_radius(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = unit_quad();
+    // Axis vertical and long enough to pierce the plane: the segment/plane
+    // crossing is an interior feature, so the depth is the whole radius.
+    let (normal, point_a, _, depth) = capsule_probe(
+        &positions,
+        &indices,
+        Vec3::new(0.0, 0.05, 0.0),
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        300,
+        RADIUS_MM,
+    )?
+    .ok_or("a capsule straddling the plane must contact")?;
+    assert!(
+        normal.y > 0.999,
+        "the crossing takes the triangle normal, got {normal:?}"
+    );
+    assert!(
+        (depth - RADIUS_M).abs() < 1.0e-5,
+        "an interior crossing is a full-radius contact, got {depth}"
+    );
+    assert!(
+        point_a.y.abs() < 1.0e-4,
+        "the crossing witness lies on the plane, got {point_a:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn capsule_terrain_zero_length_capsule_is_a_ball() -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = unit_quad();
+    // half_segment_mm == 0 collapses the solid to a ball of radius_mm; the
+    // residue must match the sphere channel's 2 mm sink exactly.
+    let (normal, _, _, depth) = capsule_probe(
+        &positions,
+        &indices,
+        Vec3::new(0.0, 0.098, 0.0),
+        Quat::IDENTITY,
+        0,
+        RADIUS_MM,
+    )?
+    .ok_or("a ball-shaped capsule sunk 2 mm must contact")?;
+    assert!(
+        normal.y > 0.999,
+        "the ball pushes straight up, got {normal:?}"
+    );
+    assert!(
+        (depth - 2.0e-3).abs() < 2.0e-4,
+        "the zero-length capsule sinks like a sphere, got {depth}"
+    );
+    // Exactly tangent: the residue is zero, and a zero residue publishes nothing.
+    let tangent = capsule_probe(
+        &positions,
+        &indices,
+        Vec3::new(0.0, RADIUS_M, 0.0),
+        Quat::IDENTITY,
+        0,
+        RADIUS_MM,
+    )?;
+    assert!(
+        tangent.is_none(),
+        "exact tangency is a zero-residue non-contact, got {tangent:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn capsule_terrain_bare_segment_never_contacts_a_thin_surface(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = unit_quad();
+    let horizontal = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+    // radius_mm == 0 is the bare axis segment. A curve has no thickness and a
+    // terrain triangle is a surface, so every configuration below is either a
+    // zero-residue tangency or its query AABB never meets the triangle.
+    for centre in [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, -0.001, 0.0),
+        Vec3::new(0.0, 0.2, 0.0),
+    ] {
+        let contact = capsule_probe(&positions, &indices, centre, horizontal, 100, 0)?;
+        assert!(
+            contact.is_none(),
+            "a bare segment cannot contact a thin surface at {centre:?}: {contact:?}"
+        );
+    }
+    // A vertical bare segment pierces the plane; the interior rule reports a
+    // residue of exactly radius, namely zero, so nothing is published either.
+    let crossing = capsule_probe(
+        &positions,
+        &indices,
+        Vec3::new(0.0, 0.05, 0.0),
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        300,
+        0,
+    )?;
+    assert!(
+        crossing.is_none(),
+        "a zero-radius crossing has zero residue, got {crossing:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn capsule_terrain_contacts_are_bitwise_stable_across_two_runs(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = unit_quad();
+    let cases = [
+        (
+            Vec3::new(0.0, 0.098, 0.0),
+            Quat::IDENTITY,
+            100_u32,
+            RADIUS_MM,
+        ),
+        (
+            Vec3::new(1.02, 0.05, 0.0),
+            Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+            100,
+            RADIUS_MM,
+        ),
+        (
+            Vec3::new(1.05, 0.05, -1.05),
+            Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+            50,
+            RADIUS_MM,
+        ),
+        (
+            Vec3::new(0.0, 0.05, 0.0),
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            300,
+            RADIUS_MM,
+        ),
+        (Vec3::new(0.0, 0.098, 0.0), Quat::IDENTITY, 0, RADIUS_MM),
+    ];
+    for (centre, orientation, half, radius) in cases {
+        let first = capsule_probe(&positions, &indices, centre, orientation, half, radius)?
+            .ok_or("the determinism fixture must contact")?;
+        let second = capsule_probe(&positions, &indices, centre, orientation, half, radius)?
+            .ok_or("the determinism fixture must contact")?;
+        assert_eq!(
+            probe_bits(first),
+            probe_bits(second),
+            "capsule terrain touches must be bit-identical across runs at {centre:?}"
+        );
+    }
+    Ok(())
+}

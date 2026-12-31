@@ -74,6 +74,12 @@ pub use terrain_contact::{
     SDF_TERRAIN_ORDINAL_BASE, SDF_TERRAIN_ORDINAL_LIMIT, SDF_TERRAIN_WORK_PER_QUERY,
     SDF_TERRAIN_WORK_PER_TRIANGLE,
 };
+mod terrain_index;
+pub use terrain_index::{
+    SdfTerrainIndexLimits, SdfTerrainIndexStats, SDF_TERRAIN_INDEX_AXIS_BIAS,
+    SDF_TERRAIN_INDEX_AXIS_BITS, SDF_TERRAIN_INDEX_AXIS_LIMIT, SDF_TERRAIN_INDEX_CELL_UM,
+    SDF_TERRAIN_WORK_PER_INDEX_CELL,
+};
 mod broad_phase;
 pub use broad_phase::{
     SdfBroadPhase, SdfBroadPhaseCandidate, SdfBroadPhaseCell, SdfBroadPhaseConfig,

@@ -2144,6 +2144,17 @@ pub struct SdfContactCache {
     /// mixing them cannot alias a warm-start slot.
     generated: u8,
     solved: bool,
+    /// Report of the most recent successful [`Self::solve`] call.
+    ///
+    /// [`Self::solve`] returns the report by value, so a caller that drops the
+    /// value loses every counter of the tick it just solved -- a test harness or
+    /// a debug overlay cannot observe, for instance,
+    /// [`SdfContactSolveReport::position_rotations`] on a capsule scene. The
+    /// cache therefore keeps the last report as a read-only snapshot. It is
+    /// written only after a solve succeeds, so a rejected tick leaves the
+    /// previous tick's report in place, exactly like every other counter a
+    /// rejected tick leaves untouched.
+    last_solve_report: SdfContactSolveReport,
 }
 
 impl SdfContactCache {
@@ -2292,6 +2303,7 @@ impl SdfContactCache {
             open: false,
             generated: 0,
             solved: false,
+            last_solve_report: SdfContactSolveReport::default(),
         })
     }
 
@@ -2419,6 +2431,20 @@ impl SdfContactCache {
     #[must_use]
     pub fn contacts(&self) -> &[SdfPersistentContact] {
         &self.records
+    }
+
+    /// Returns the report of the most recent successful [`Self::solve`] call.
+    ///
+    /// The report is a plain copy, so the counters of the previous tick stay
+    /// observable after [`Self::end_tick`] closed it: a caller can read
+    /// [`SdfContactSolveReport::position_rotations`], the impulse totals, or the
+    /// convergence flags without having kept the value [`Self::solve`] returned.
+    /// Before the first successful solve the snapshot is
+    /// [`SdfContactSolveReport::default`], whose counters are all zero, and a
+    /// rejected solve leaves the previous snapshot unchanged.
+    #[must_use]
+    pub const fn last_solve_report(&self) -> SdfContactSolveReport {
+        self.last_solve_report
     }
 
     /// Returns the resident contact with `key`, if present.
@@ -3347,6 +3373,9 @@ impl SdfContactCache {
         self.sleep_pass(world)?;
         report.sleep = self.sleep_report;
         self.manifolds_dirty = true;
+        // Publish the snapshot before the value escapes: the report is `Copy`, so
+        // the caller still owns the value it receives and the cache keeps its own.
+        self.last_solve_report = report;
         Ok(report)
     }
 

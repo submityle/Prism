@@ -50,6 +50,8 @@ use prism_physics_core::{
     BodyHandle, ContactManifold, ContactPoint, PhysicsWorld, MAX_MANIFOLD_POINTS,
 };
 
+use super::terrain_index::{SdfTerrainIndexStats, TerrainBrickIndex};
+use super::SdfTerrainIndexLimits;
 use super::{
     SdfContactMaterial, SdfFixedBasis, SdfPairBox, SdfPairCapsule, SdfPairContactError,
     SdfPairEndpoint, SdfPairShape, SdfPairSphere,
@@ -99,9 +101,6 @@ const SDF_TERRAIN_ONE_Q16: i32 = 1 << 16;
 
 /// Millimetres per metre, for converting a box radius to micrometres.
 const SDF_TERRAIN_MM_TO_M: f64 = 1.0e-3;
-
-/// Barycentric slack when testing whether a projection lands inside a triangle.
-const SDF_TERRAIN_BARYCENTRIC_SLACK: f64 = 1.0e-9;
 
 /// Borrowed view of a terrain triangle set.
 ///
@@ -407,6 +406,67 @@ pub enum SdfTerrainContactError {
         /// Points accepted.
         limit: usize,
     },
+    /// A [`SdfTerrainIndexLimits`] field is not positive.
+    InvalidIndexLimits {
+        /// Offending field name.
+        field: &'static str,
+    },
+    /// The index would hold more triangles than its budget allows.
+    IndexTriangleLimitExceeded {
+        /// Triangles required.
+        required: usize,
+        /// Maximum accepted.
+        limit: usize,
+    },
+    /// The index would hold more bricks than its budget allows.
+    IndexCellLimitExceeded {
+        /// Bricks required.
+        required: usize,
+        /// Maximum accepted.
+        limit: usize,
+    },
+    /// The index would hold more `(brick, triangle)` pairs than its budget allows.
+    IndexEntryLimitExceeded {
+        /// Pairs required.
+        required: usize,
+        /// Maximum accepted.
+        limit: usize,
+    },
+    /// The index would occupy more resident bytes than its budget allows.
+    IndexByteLimitExceeded {
+        /// Bytes required.
+        required: usize,
+        /// Maximum accepted.
+        limit: usize,
+    },
+    /// Building the index would spend more work than its budget allows.
+    IndexBuildWorkLimitExceeded {
+        /// Work units required.
+        required: usize,
+        /// Maximum accepted.
+        limit: usize,
+    },
+    /// A triangle lies outside the indexable brick coordinate range.
+    IndexCoordinateOutOfRange {
+        /// Offending triangle interval index.
+        triangle: u32,
+        /// Axis `0..3` that is out of range.
+        axis: u8,
+    },
+    /// One query would open more bricks than the index budget allows.
+    IndexQueryCellLimitExceeded {
+        /// Bricks required.
+        required: usize,
+        /// Maximum accepted.
+        limit: usize,
+    },
+    /// One query would offer more candidates than the index budget allows.
+    IndexCandidateLimitExceeded {
+        /// Candidates required.
+        required: usize,
+        /// Maximum accepted.
+        limit: usize,
+    },
 }
 
 impl From<SdfPairContactError> for SdfTerrainContactError {
@@ -487,6 +547,19 @@ pub struct SdfTerrainBatchReport {
     /// body here, and leaves the state visible to the caller instead of silently
     /// publishing a wrong-direction manifolds.
     pub boxes_below_terrain: usize,
+    /// Bricks the index opened, summed over every body.
+    ///
+    /// Zero without an index, or when culling is off. This is where the index
+    /// spends its time, so it is also the number to compare against
+    /// [`Self::triangles_tested`] when judging whether the index pays off.
+    pub index_cells: usize,
+    /// Triangles the index offered to the exact pre-filter, summed over every
+    /// body.
+    ///
+    /// Every candidate still runs the unchanged
+    /// [`bounds_overlap`] test, so this is the count that shrinks from
+    /// `bodies * triangles` to a per-body neighbourhood.
+    pub index_candidates: usize,
 }
 
 /// Reusable terrain triangle contact generator.
@@ -513,6 +586,8 @@ pub struct SdfTerrainContactBatch {
     limits: SdfTerrainBatchLimits,
     scratch: Vec<SdfTerrainContact>,
     points: Vec<TerrainPoint>,
+    index: Option<TerrainBrickIndex>,
+    candidates: Vec<u32>,
 }
 
 impl SdfTerrainContactBatch {
@@ -653,6 +728,8 @@ impl SdfTerrainContactBatch {
             limits,
             scratch: Vec::new(),
             points: Vec::new(),
+            index: None,
+            candidates: Vec::new(),
         };
         batch
             .scratch
@@ -711,6 +788,42 @@ impl SdfTerrainContactBatch {
             .is_ok()
     }
 
+    /// Builds the optional brick index over the triangle bounds.
+    ///
+    /// The index is a conservative pre-filter for the pre-filter: it changes
+    /// which triangles the exact [`bounds_overlap`] test looks at, never which
+    /// contacts are published. Two runs of the same geometry and pose therefore
+    /// agree bit for bit whether the index is on or off, which is the property
+    /// the equivalence tests pin.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-positive budget field, more triangles than the index
+    /// budget, a triangle outside the indexable coordinate range, and any build
+    /// that would exceed the brick, entry, byte, or work budget. A rejected call
+    /// leaves the batch exactly as it was, including a previously installed
+    /// index.
+    pub fn enable_index(
+        &mut self,
+        limits: SdfTerrainIndexLimits,
+    ) -> Result<SdfTerrainIndexStats, SdfTerrainContactError> {
+        let index = TerrainBrickIndex::build(limits, &self.triangles)?;
+        let stats = index.stats();
+        self.index = Some(index);
+        Ok(stats)
+    }
+
+    /// Drops the brick index, returning the batch to the linear scan.
+    pub fn disable_index(&mut self) {
+        self.index = None;
+    }
+
+    /// What the installed index holds, or `None` when there is none.
+    #[must_use]
+    pub fn index_stats(&self) -> Option<SdfTerrainIndexStats> {
+        self.index.as_ref().map(TerrainBrickIndex::stats)
+    }
+
     /// Generates contacts with the conservative AABB pre-filter enabled.
     ///
     /// # Errors
@@ -758,6 +871,8 @@ impl SdfTerrainContactBatch {
             limits,
             scratch,
             points,
+            index,
+            candidates,
         } = self;
         scratch.clear();
         points.clear();
@@ -776,56 +891,69 @@ impl SdfTerrainContactBatch {
                 SdfPairEndpoint::Box(shape) => quantise_um(box_radius_m(shape)),
                 _ => 0,
             });
-            for (index, triangle) in triangles.iter().enumerate() {
-                if cull {
-                    charge(
-                        &mut report.work,
-                        SDF_TERRAIN_WORK_PER_TRIANGLE,
-                        limits.max_work,
-                    )?;
-                    let margin = cull_margin(&placed, diagonal, triangle.normal);
-                    if !bounds_overlap(&bounds, triangle, &margin) {
-                        continue;
+            let body_limits = *limits;
+            let visit = |rank: usize,
+                         triangle: &TerrainTriangle,
+                         below: &mut BelowTerrainProbe,
+                         points: &mut Vec<TerrainPoint>,
+                         report: &mut SdfTerrainBatchReport|
+             -> Result<(), SdfTerrainContactError> {
+                narrow_phase(&placed, triangle, rank, body_limits, below, points, report)
+            };
+            match (cull, index.as_mut()) {
+                (true, Some(index)) => {
+                    // A box can need up to one body diagonal of margin on any
+                    // axis, because the exact test margins by the triangle
+                    // normal's component. Asking for the full diagonal here is
+                    // the conservative envelope of every triangle's margin, so
+                    // the index never drops a triangle the exact test accepts.
+                    let margin = match &placed {
+                        SdfPairEndpoint::Box(_) => [diagonal; 3],
+                        _ => [0.0; 3],
+                    };
+                    index.query(bounds, margin, &mut report.index_cells, candidates)?;
+                    // The query scans one bit word per 64 triangles, so charge
+                    // that sweep into the same work budget as the candidates.
+                    charge(&mut report.work, index.stamp_words(), limits.max_work)?;
+                    report.index_candidates =
+                        report.index_candidates.saturating_add(candidates.len());
+                    for rank in candidates.iter().copied() {
+                        charge(
+                            &mut report.work,
+                            SDF_TERRAIN_WORK_PER_TRIANGLE,
+                            limits.max_work,
+                        )?;
+                        // The index is built from this slice, so a rank is
+                        // always in range; treat a violation as corruption
+                        // instead of panicking.
+                        let triangle = triangles
+                            .get(rank as usize)
+                            .ok_or(SdfTerrainContactError::ArithmeticOverflow)?;
+                        let margin = cull_margin(&placed, diagonal, triangle.normal);
+                        if !bounds_overlap(&bounds, triangle, &margin) {
+                            continue;
+                        }
+                        visit(rank as usize, triangle, &mut below, points, &mut report)?;
                     }
                 }
-                report.triangles_tested += 1;
-                report.queries += 1;
-                if report.queries > limits.max_queries {
-                    return Err(SdfTerrainContactError::QueryLimitExceeded {
-                        required: report.queries,
-                        limit: limits.max_queries,
-                    });
-                }
-                report.vertices += 3;
-                if report.vertices > limits.max_vertices {
-                    return Err(SdfTerrainContactError::VertexLimitExceeded {
-                        required: report.vertices,
-                        limit: limits.max_vertices,
-                    });
-                }
-                charge(
-                    &mut report.work,
-                    SDF_TERRAIN_WORK_PER_QUERY,
-                    limits.max_work,
-                )?;
-                let ordinal =
-                    u32::try_from(index).map_err(|_| SdfTerrainContactError::ArithmeticOverflow)?;
-                match &placed {
-                    SdfPairEndpoint::Sphere(sphere) => {
-                        sphere_triangle(sphere, triangle, ordinal, points);
-                    }
-                    SdfPairEndpoint::Capsule(capsule) => {
-                        capsule_triangle(capsule, triangle, ordinal, points);
-                    }
-                    SdfPairEndpoint::Box(shape) => {
-                        box_triangle(shape, triangle, ordinal, &mut below, points);
+                (true, None) => {
+                    for (rank, triangle) in triangles.iter().enumerate() {
+                        charge(
+                            &mut report.work,
+                            SDF_TERRAIN_WORK_PER_TRIANGLE,
+                            limits.max_work,
+                        )?;
+                        let margin = cull_margin(&placed, diagonal, triangle.normal);
+                        if !bounds_overlap(&bounds, triangle, &margin) {
+                            continue;
+                        }
+                        visit(rank, triangle, &mut below, points, &mut report)?;
                     }
                 }
-                if points.len() > limits.max_contacts {
-                    return Err(SdfTerrainContactError::ContactLimitExceeded {
-                        required: points.len(),
-                        limit: limits.max_contacts,
-                    });
+                (false, _) => {
+                    for (rank, triangle) in triangles.iter().enumerate() {
+                        visit(rank, triangle, &mut below, points, &mut report)?;
+                    }
                 }
             }
 
@@ -863,13 +991,75 @@ impl SdfTerrainContactBatch {
     }
 }
 
+/// Runs the narrow phase for one `(body, triangle)` pair and accounts for it.
+///
+/// Shared by the linear scan and the indexed candidate loop so both charge and
+/// publish in exactly the same order; the index must not be able to change the
+/// accounting either.
+fn narrow_phase(
+    placed: &SdfPairEndpoint,
+    triangle: &TerrainTriangle,
+    rank: usize,
+    limits: SdfTerrainBatchLimits,
+    below: &mut BelowTerrainProbe,
+    points: &mut Vec<TerrainPoint>,
+    report: &mut SdfTerrainBatchReport,
+) -> Result<(), SdfTerrainContactError> {
+    report.triangles_tested += 1;
+    report.queries += 1;
+    if report.queries > limits.max_queries {
+        return Err(SdfTerrainContactError::QueryLimitExceeded {
+            required: report.queries,
+            limit: limits.max_queries,
+        });
+    }
+    report.vertices += 3;
+    if report.vertices > limits.max_vertices {
+        return Err(SdfTerrainContactError::VertexLimitExceeded {
+            required: report.vertices,
+            limit: limits.max_vertices,
+        });
+    }
+    charge(
+        &mut report.work,
+        SDF_TERRAIN_WORK_PER_QUERY,
+        limits.max_work,
+    )?;
+    let ordinal = u32::try_from(rank).map_err(|_| SdfTerrainContactError::ArithmeticOverflow)?;
+    match placed {
+        SdfPairEndpoint::Sphere(sphere) => {
+            sphere_triangle(sphere, triangle, ordinal, points);
+        }
+        SdfPairEndpoint::Capsule(capsule) => {
+            capsule_triangle(capsule, triangle, ordinal, points);
+        }
+        SdfPairEndpoint::Box(shape) => {
+            box_triangle(shape, triangle, ordinal, below, points);
+        }
+    }
+    if points.len() > limits.max_contacts {
+        return Err(SdfTerrainContactError::ContactLimitExceeded {
+            required: points.len(),
+            limit: limits.max_contacts,
+        });
+    }
+    Ok(())
+}
+
 /// A triangle resolved to world-space corners, a plane normal, and its bounds.
 #[derive(Clone, Copy, Debug)]
-struct TerrainTriangle {
+pub(crate) struct TerrainTriangle {
     corners: [[f64; 3]; 3],
     normal: [f64; 3],
     min: [f64; 3],
     max: [f64; 3],
+}
+
+impl TerrainTriangle {
+    /// The `(min, max)` corners of the triangle's axis-aligned bounds.
+    pub(crate) const fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        (self.min, self.max)
+    }
 }
 
 /// Which feature of a triangle a closest point landed on.
@@ -1260,76 +1450,279 @@ fn capsule_triangle(
     ordinal: u32,
     points: &mut Vec<TerrainPoint>,
 ) {
-    let radius = capsule.radius_um() as f64 * SDF_TERRAIN_UM_TO_M;
-    let half = capsule.half_segment_um() as f64 * SDF_TERRAIN_UM_TO_M;
-    let centre = capsule.center_m();
-    let axis = capsule.axis_f64();
-    let axis_length = length(axis);
-    if !axis_length.is_finite() || axis_length <= SDF_TERRAIN_TINY {
-        return;
+    let integral = TriangleI::new(triangle);
+    let radius_um = capsule.radius_um();
+    let half_um = capsule.half_segment_um();
+    let centre_um = capsule.center_um();
+    let axis = capsule.basis().columns()[0];
+    let mut offset = [0i64; 3];
+    for component in 0..3 {
+        offset[component] = div_round(
+            i128::from(half_um) * i128::from(axis[component]),
+            i128::from(SDF_TERRAIN_ONE_Q16),
+        ) as i64;
     }
-    let unit = scale(axis, 1.0 / axis_length);
-    let head = add(centre, scale(unit, half));
-    let tail = sub(centre, scale(unit, half));
+    let mut tail = centre_um;
+    let mut head = centre_um;
+    for component in 0..3 {
+        tail[component] -= offset[component];
+        head[component] += offset[component];
+    }
 
-    let mut best: Option<(f64, [f64; 3], TriangleFeature, [f64; 3])> = None;
-    if let Some(crossing) = segment_triangle_crossing(tail, head, triangle) {
-        best = Some((0.0, crossing, TriangleFeature::Interior, crossing));
-    } else {
-        for endpoint in [tail, head] {
-            let (closest, feature) = closest_point_on_triangle(endpoint, triangle.corners);
-            let distance = length(sub(endpoint, closest));
-            if !distance.is_finite() {
-                continue;
+    let tail_signed = signed_distance_um(&integral, tail);
+    let head_signed = signed_distance_um(&integral, head);
+
+    // Feature 1, "interior": the axis crosses the triangle plane inside the
+    // triangle. The deepest point of the capsule is then on the crossing itself,
+    // so the penetration is the whole radius and the normal is the triangle
+    // normal. Both endpoints exactly on the plane (the axis lies in the plane) do
+    // not report a crossing, exactly as the f64 predicate did before.
+    if (tail_signed > 0) != (head_signed > 0) {
+        let denominator = tail_signed - head_signed;
+        if denominator != 0 {
+            let mut crossing = tail;
+            for component in 0..3 {
+                crossing[component] = tail[component]
+                    + div_round(
+                        i128::from(head[component] - tail[component]) * i128::from(tail_signed),
+                        i128::from(denominator),
+                    ) as i64;
             }
-            if best.is_none_or(|current| distance < current.0) {
-                best = Some((distance, endpoint, feature, closest));
+            if point_in_triangle_um(crossing, &integral) {
+                push_capsule_point(ordinal, triangle.normal, crossing, radius_um, points);
+                return;
             }
         }
-        for edge in 0..3u8 {
-            let first = triangle.corners[usize::from(edge)];
-            let second = triangle.corners[usize::from(edge + 1) % 3];
-            let (segment_point, closest, distance) =
-                closest_segment_segment(tail, head, first, second);
-            if !distance.is_finite() {
-                continue;
+    }
+
+    // Feature 2, "face": an endpoint projects inside the triangle, so the
+    // penetration is `radius - signed_distance` along the triangle normal.
+    // Feature 3, "edge"/"vertex": an endpoint projects outside, so the closest
+    // triangle point lives on the boundary and the normal points from that point
+    // towards the axis.
+    let mut best: Option<CapsuleCandidate> = None;
+    for endpoint in [tail, head] {
+        let projected = project_onto_plane_um(&integral, endpoint);
+        if point_in_triangle_um(projected, &integral) {
+            let signed = signed_distance_um(&integral, endpoint);
+            let candidate = CapsuleCandidate {
+                squared: i128::from(signed) * i128::from(signed),
+                axis_point: endpoint,
+                closest: projected,
+                face: true,
+            };
+            if best.is_none_or(|current| candidate.squared < current.squared) {
+                best = Some(candidate);
             }
-            if best.is_none_or(|current| distance < current.0) {
-                best = Some((
-                    distance,
-                    segment_point,
-                    TriangleFeature::Edge(edge),
+        } else {
+            for edge in 0..3usize {
+                let closest = closest_point_on_segment_um(
+                    endpoint,
+                    integral.corners[edge],
+                    integral.corners[(edge + 1) % 3],
+                );
+                let candidate = CapsuleCandidate {
+                    squared: squared_distance_um(endpoint, closest),
+                    axis_point: endpoint,
                     closest,
-                ));
+                    face: false,
+                };
+                if best.is_none_or(|current| candidate.squared < current.squared) {
+                    best = Some(candidate);
+                }
             }
         }
     }
 
-    let Some((distance, axis_point, feature, closest)) = best else {
+    // Feature 3 again, but from the other side: a capsule whose axis flies over
+    // the triangle without putting an endpoint inside still touches, and for a
+    // convex triangle the closest pair is then on an edge. The parameters of that
+    // pair come from the f64 localisation the channel always used; the pair
+    // itself is rounded onto the micrometre grid and every distance below is
+    // exact integer arithmetic.
+    for edge in 0..3usize {
+        let (axis_point_m, closest_m, _) = closest_segment_segment(
+            vec_um_to_m(tail),
+            vec_um_to_m(head),
+            vec_um_to_m(integral.corners[edge]),
+            vec_um_to_m(integral.corners[(edge + 1) % 3]),
+        );
+        let axis_point = quantise_vec_um(axis_point_m);
+        let closest = quantise_vec_um(closest_m);
+        let candidate = CapsuleCandidate {
+            squared: squared_distance_um(axis_point, closest),
+            axis_point,
+            closest,
+            face: false,
+        };
+        if best.is_none_or(|current| candidate.squared < current.squared) {
+            best = Some(candidate);
+        }
+    }
+
+    let Some(candidate) = best else {
         return;
     };
-    let (normal, penetration) = if feature == TriangleFeature::Interior {
-        let signed = dot(sub(axis_point, triangle.corners[0]), triangle.normal);
-        (triangle.normal, radius - signed)
-    } else {
-        if distance <= SDF_TERRAIN_TINY {
-            return;
-        }
-        (
-            scale(sub(axis_point, closest), 1.0 / distance),
-            radius - distance,
-        )
-    };
-    if !penetration.is_finite() || penetration <= 0.0 {
+    if candidate.face {
+        let signed = signed_distance_um(&integral, candidate.axis_point);
+        push_capsule_point(
+            ordinal,
+            triangle.normal,
+            candidate.closest,
+            radius_um - signed,
+            points,
+        );
         return;
     }
+    // A boundary pair at zero distance is a touch, not a penetration: nothing is
+    // published, which is what the channel did before and what a zero-radius
+    // capsule relies on.
+    if candidate.squared == 0 {
+        return;
+    }
+    let distance = sqrt_round(candidate.squared) as i64;
+    let penetration = radius_um - distance;
+    if penetration <= 0 {
+        return;
+    }
+    let delta = [
+        candidate.axis_point[0] - candidate.closest[0],
+        candidate.axis_point[1] - candidate.closest[1],
+        candidate.axis_point[2] - candidate.closest[2],
+    ];
+    push_capsule_point(
+        ordinal,
+        unit_from_um(delta, triangle.normal),
+        candidate.closest,
+        penetration,
+        points,
+    );
+}
+
+/// One candidate closest pair between the capsule axis and a triangle.
+#[derive(Clone, Copy)]
+struct CapsuleCandidate {
+    /// Squared distance in square micrometres, compared exactly.
+    squared: i128,
+    /// Point on the capsule axis, in micrometres.
+    axis_point: [i64; 3],
+    /// Closest point of the triangle, in micrometres.
+    closest: [i64; 3],
+    /// Whether the triangle point came from the face interior.
+    face: bool,
+}
+
+/// Publishes one capsule contact with the shared witness convention.
+fn push_capsule_point(
+    ordinal: u32,
+    normal: [f64; 3],
+    point_a_um: [i64; 3],
+    penetration_um: i64,
+    points: &mut Vec<TerrainPoint>,
+) {
+    if penetration_um <= 0 {
+        return;
+    }
+    let penetration = penetration_um as f64 * SDF_TERRAIN_UM_TO_M;
+    let point_a = vec_um_to_m(point_a_um);
     points.push(TerrainPoint {
         triangle: ordinal,
         normal,
-        point_a: closest,
-        point_b: sub(closest, scale(normal, penetration)),
+        point_a,
+        point_b: sub(point_a, scale(normal, penetration)),
         penetration,
     });
+}
+
+/// Rounds a micrometre vector back onto the integer grid.
+fn quantise_vec_um(point: [f64; 3]) -> [i64; 3] {
+    [
+        quantise_um(point[0]),
+        quantise_um(point[1]),
+        quantise_um(point[2]),
+    ]
+}
+
+/// Squared distance between two micrometre points, exactly.
+fn squared_distance_um(first: [i64; 3], second: [i64; 3]) -> i128 {
+    let mut total = 0i128;
+    for component in 0..3 {
+        let delta = i128::from(first[component] - second[component]);
+        total += delta * delta;
+    }
+    total
+}
+
+/// Closest point of the segment `[start, end]` to `point`, in micrometres.
+fn closest_point_on_segment_um(point: [i64; 3], start: [i64; 3], end: [i64; 3]) -> [i64; 3] {
+    let segment = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+    let relative = [
+        point[0] - start[0],
+        point[1] - start[1],
+        point[2] - start[2],
+    ];
+    let mut length_squared = 0i128;
+    let mut projection = 0i128;
+    for component in 0..3 {
+        length_squared += i128::from(segment[component]) * i128::from(segment[component]);
+        projection += i128::from(segment[component]) * i128::from(relative[component]);
+    }
+    if length_squared <= 0 || projection <= 0 {
+        return start;
+    }
+    if projection >= length_squared {
+        return end;
+    }
+    let mut closest = start;
+    for component in 0..3 {
+        closest[component] = start[component]
+            + div_round(i128::from(segment[component]) * projection, length_squared) as i64;
+    }
+    closest
+}
+
+/// Rounded integer square root, so a penetration length stays an integer.
+///
+/// `squared` is a squared distance in square micrometres; the result is the
+/// nearest whole micrometre, which is the resolution every contact is published
+/// at anyway.
+fn sqrt_round(squared: i128) -> i128 {
+    if squared <= 0 {
+        return 0;
+    }
+    let value = squared as u128;
+    let mut remainder = value;
+    let mut root = 0u128;
+    let mut bit = 1u128 << 126;
+    while bit > remainder {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if remainder >= root + bit {
+            remainder -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    let low = value - root * root;
+    let high = (root + 1) * (root + 1) - value;
+    if high < low {
+        (root + 1) as i128
+    } else {
+        root as i128
+    }
+}
+
+/// Unit normal from a micrometre offset, falling back to a caller normal.
+fn unit_from_um(delta: [i64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let metres = vec_um_to_m(delta);
+    let length = length(metres);
+    if !length.is_finite() || length <= SDF_TERRAIN_TINY {
+        return fallback;
+    }
+    scale(metres, 1.0 / length)
 }
 
 /// A terrain triangle on the integer grid the box path decides on.
@@ -1729,54 +2122,6 @@ fn vec_um_to_m(point: [i64; 3]) -> [f64; 3] {
         point[1] as f64 * SDF_TERRAIN_UM_TO_M,
         point[2] as f64 * SDF_TERRAIN_UM_TO_M,
     ]
-}
-
-fn segment_triangle_crossing(
-    tail: [f64; 3],
-    head: [f64; 3],
-    triangle: &TerrainTriangle,
-) -> Option<[f64; 3]> {
-    let start = dot(sub(tail, triangle.corners[0]), triangle.normal);
-    let end = dot(sub(head, triangle.corners[0]), triangle.normal);
-    if (start > 0.0) == (end > 0.0) {
-        return None;
-    }
-    let denominator = start - end;
-    if denominator.abs() <= SDF_TERRAIN_TINY {
-        return None;
-    }
-    let parameter = start / denominator;
-    if !(0.0..=1.0).contains(&parameter) {
-        return None;
-    }
-    let crossing = add(tail, scale(sub(head, tail), parameter));
-    if point_in_triangle(crossing, triangle) {
-        Some(crossing)
-    } else {
-        None
-    }
-}
-
-fn point_in_triangle(point: [f64; 3], triangle: &TerrainTriangle) -> bool {
-    let origin = triangle.corners[0];
-    let edge_ab = sub(triangle.corners[1], origin);
-    let edge_ac = sub(triangle.corners[2], origin);
-    let relative = sub(point, origin);
-    let d00 = dot(edge_ab, edge_ab);
-    let d01 = dot(edge_ab, edge_ac);
-    let d11 = dot(edge_ac, edge_ac);
-    let d20 = dot(relative, edge_ab);
-    let d21 = dot(relative, edge_ac);
-    let denominator = d00 * d11 - d01 * d01;
-    if !denominator.is_finite() || denominator.abs() <= SDF_TERRAIN_TINY {
-        return false;
-    }
-    let v = (d11 * d20 - d01 * d21) / denominator;
-    let w = (d00 * d21 - d01 * d20) / denominator;
-    let u = 1.0 - v - w;
-    u >= -SDF_TERRAIN_BARYCENTRIC_SLACK
-        && v >= -SDF_TERRAIN_BARYCENTRIC_SLACK
-        && w >= -SDF_TERRAIN_BARYCENTRIC_SLACK
 }
 
 fn closest_point_on_triangle(

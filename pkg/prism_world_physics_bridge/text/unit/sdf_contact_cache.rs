@@ -9,6 +9,8 @@
 mod sdf_stack_stability;
 #[path = "sdf_terrain_contact.rs"]
 mod sdf_terrain_contact;
+#[path = "sdf_terrain_index.rs"]
+mod sdf_terrain_index;
 
 use core::mem::size_of;
 
@@ -3193,6 +3195,11 @@ struct ShapeScene {
     cache: SdfContactCache,
     batch: SdfPairContactBatch,
     dynamic: Vec<BodyHandle>,
+    /// Report of the most recent [`SdfContactCache::solve`], kept so a suite can
+    /// read counters the pair report does not carry. The cache publishes the same
+    /// value through [`SdfContactCache::last_solve_report`]; holding it here lets a
+    /// suite prove the two agree instead of trusting one of them.
+    report: Option<SdfContactSolveReport>,
 }
 
 impl ShapeScene {
@@ -3278,6 +3285,7 @@ impl ShapeScene {
             cache,
             batch,
             dynamic,
+            report: None,
         })
     }
 
@@ -3303,9 +3311,11 @@ impl ShapeScene {
             .cache
             .generate_pairs(&mut self.batch, &self.world)
             .map_err(|error| format!("generate: {error:?}"))?;
-        self.cache
+        let solve_report = self
+            .cache
             .solve(&mut self.world, DT)
             .map_err(|error| format!("solve: {error:?}"))?;
+        self.report = Some(solve_report);
         for &body in &self.dynamic {
             integrate_pose(&mut self.world, body);
         }
@@ -3313,6 +3323,11 @@ impl ShapeScene {
             .end_tick()
             .map_err(|error| format!("end: {error:?}"))?;
         Ok(report)
+    }
+
+    /// The solve report of the most recent tick, once a tick has been solved.
+    fn last_report(&self) -> Option<SdfContactSolveReport> {
+        self.report
     }
 
     fn height(&self, entry: usize) -> Result<f32, String> {
@@ -4033,6 +4048,90 @@ fn pair_capsule_ticks_are_bitwise_reproducible() -> Result<(), String> {
         return Err(format!(
             "resting depth {first_depth} / {second_depth} exceeds 1 cm"
         ));
+    }
+    Ok(())
+}
+
+/// The cache publishes the report of the last successful solve, so a caller that
+/// dropped the value can still read the counters -- including the
+/// `position_rotations` a capsule scene could not assert before.
+#[test]
+fn solve_report_snapshot_is_readable_after_the_tick() -> Result<(), String> {
+    let ground = (
+        SdfPairShape::Box {
+            half_extents_mm: [400, 100, 400],
+        },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    // A capsule with a real inertia: the positional channel can only turn a body
+    // whose inverse inertia is non-zero, and the earlier capsule scenes used the
+    // unit mass with `inv_inertia == 0`, which is why the counter read as zero for
+    // every scene instead of being observable.
+    let radius = 0.02f32;
+    let axis_inertia = 0.5 * radius * radius;
+    let angle = 0.25_f32;
+    let tilt = Quat::from_rotation_z(angle);
+    let lift = 0.2 * angle.sin();
+    let body = (
+        SdfPairShape::Capsule {
+            half_segment_mm: 200,
+            radius_mm: 20,
+        },
+        // The lower cap is three millimetres into the box top, so the capsule
+        // leans on one cap first and the patch is asymmetric.
+        Vec3::new(0.0, 0.1 + lift + radius - 0.003, 0.0),
+        tilt,
+        MassProperties {
+            inv_mass: 1.0,
+            inv_inertia: Vec3::splat(1.0 / axis_inertia),
+        },
+    );
+    let run = || -> Result<(SdfContactSolveReport, usize, usize, f32), String> {
+        let mut scene = ShapeScene::new(ground, &[body], 2, 2, 8)?;
+        if scene.last_report().is_some() {
+            return Err("a scene that never solved already holds a report".to_owned());
+        }
+        if scene.cache.last_solve_report() != SdfContactSolveReport::default() {
+            return Err("the cache snapshot must start at its default".to_owned());
+        }
+        let mut contacts = 0usize;
+        let mut rotations = 0usize;
+        let mut max_rotation = 0.0f32;
+        let mut last = SdfContactSolveReport::default();
+        for _ in 0..60 {
+            scene.step()?;
+            let report = scene
+                .last_report()
+                .ok_or_else(|| "a solved tick left no report".to_owned())?;
+            if report != scene.cache.last_solve_report() {
+                return Err("the cache snapshot disagrees with the delivered value".to_owned());
+            }
+            if !report.orientation_position_rad.is_finite() {
+                return Err("a tick reported a non-finite accumulated rotation".to_owned());
+            }
+            contacts = contacts.saturating_add(report.contacts);
+            rotations = rotations.saturating_add(report.position_rotations);
+            max_rotation = max_rotation.max(report.max_rotation_rad);
+            last = report;
+        }
+        Ok((last, contacts, rotations, max_rotation))
+    };
+    let (first, contacts, rotations, max_rotation) = run()?;
+    let (second, _, _, second_max) = run()?;
+    if contacts == 0 {
+        return Err("the leaning capsule never touched the box".to_owned());
+    }
+    if rotations == 0 {
+        return Err("the asymmetric capsule patch turned nothing".to_owned());
+    }
+    if max_rotation <= 0.0 || max_rotation != second_max {
+        return Err(format!(
+            "the snapshot carries an unusable rotation reading: {max_rotation} / {second_max}"
+        ));
+    }
+    if first != second {
+        return Err("two identical capsule runs reported different solve counters".to_owned());
     }
     Ok(())
 }

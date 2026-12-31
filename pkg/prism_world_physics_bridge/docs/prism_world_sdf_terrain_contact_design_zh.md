@@ -5,6 +5,8 @@
 - 状态：SHIPPED（CPU 窄相位 + `SdfContactCache` 接入，20 项可执行证据真实通过；盒-三角已改为全整数/定点判定；仍未接 ECS 自动注册与 GPU physics）
 - 日期：2026-12-31（盒-地形整数窄相位、顶点预算、地形下方计数、8 项新证据）
 - 关联：`docs/prism_world_system_implementation_zh.md` §M7；`src/sdf/terrain_contact.rs`、`src/sdf/contact_cache.rs`；测试 `text/unit/sdf_terrain_contact.rs`
+- 后续：v0.3.0 起胶囊-三角改为全整数内核，并新增 opt-in 的确定性砖块索引与 solve report 只读快照，
+  见 `docs/prism_world_sdf_terrain_index_design_zh.md`（本文的 f64 胶囊描述是 v0.1.0 的历史口径）
 
 ## 1. 问题与边界
 
@@ -274,6 +276,7 @@ SAT 一致：
 ## 9. 未覆盖边界
 
 - 只有逐三角 AABB，没有 BVH/网格哈希；三角数大时粗筛仍是线性扫描（work 预算保证有界）。
+  v0.3.0 已补 opt-in 的整数砖块索引（默认关闭，行为逐位不变），见 `prism_world_sdf_terrain_index_design_zh.md`。
 - 盒通道只沿三角法线出点，不覆盖「三角竖直穿过盒侧壁」的盒面轴接触，也不做三角-三角。
 - 盒-三角整数量化把判定粒度钉在 1 µm / `Q16.16` 法线：比这更细的贴合（亚微米）会落到同一格点，
   由「相切不发布接触」的规则吞掉；需要更细粒度时改常量，不改算法。
@@ -281,6 +284,7 @@ SAT 一致：
   （硬错误会让整批 fail-closed 于一个合法的穿透状态）。
 - 格点交叉处共享顶点既是类 1 角点也会作为类 2 候选出现，靠既有去重（`0.9 / 5 mm`）合并；
   因此该情形的 `contacts = 5` 依赖去重常量，改常量需同步改断言。
-- 胶囊-三角的线段/边最近点对是逐边穷举（3 条边），未做三角形层级加速。
+- 胶囊-三角的线段/边最近点对是逐边穷举（3 条边），未做三角形层级加速；v0.3.0 起该内核改为
+  全整数判定（点/边/面/内部四类特征），见 `prism_world_sdf_terrain_index_design_zh.md` §4。
 - 去重阈值（`0.9` / `5 mm`）是常量，未做成配置项。
 - 不接 ECS 自动注册、GPU physics，也不构成 M7 多消费者或 World 系统整体完成。
