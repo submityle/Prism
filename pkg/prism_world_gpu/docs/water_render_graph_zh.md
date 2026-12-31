@@ -222,7 +222,9 @@ CARGO_TARGET_DIR=/private/tmp/prism-t-wrg cargo test -p prism_world_gpu \
 ```
 
 基线 630 → **+12**（本切片 10 + 2），既有 target 逐项不变。`cargo fmt -p prism_world_gpu --
---check` 无法在 workspace 级别运行（见下），改为逐文件 `rustfmt --check`：三个新文件退出 0。
+--check` 退出 0；`cargo clippy -p prism_world_gpu --features planet_terrain_rhi --all-targets
+--offline` 对本切片三个 Rust 文件零诊断（唯一两条是 `manual_is_multiple_of`，已改成
+`is_multiple_of`）。
 
 ## 8. 未完成边界
 
@@ -264,9 +266,8 @@ CARGO_TARGET_DIR=/private/tmp/prism-t-wrg cargo test -p prism_world_gpu \
   退化成「画个大概」。一次拒绝不留下半个 pass。
 - **已知未覆盖项**：§8 全表。
 
-> 为什么不是 `cargo fmt -p … --check`：`cargo fmt` 内部走 `cargo metadata`，而并行开发期间
-> `pkg/prism_world_frame/Cargo.toml`（另一个 agent 正在建的 crate）把 `[lints] workspace = true`
-> 与 `[lints.rust] unsafe_code = "forbid"` 写在了一起，workspace manifest 解析直接失败，
-> 任何 `cargo metadata` 都起不来。这不改变格式结论 —— `rustfmt --check` 与 `cargo fmt`
-> 读同一份根 `rustfmt.toml`、同一个 rustfmt 版本，逐个文件检查等价。同一时刻 `cargo clippy`
-> 也被这条 manifest 挡住，结论同上：不是本切片的诊断。
+> 一次插曲（已解除，不影响结论）：并行开发期间 `pkg/prism_world_frame/Cargo.toml` 把
+> `[lints] workspace = true` 与 `[lints.rust]` 覆盖写在一起，`cargo metadata` 整体失败，
+> `cargo fmt` / `cargo clippy` 一度都起不来；该 crate 的 owner 修掉后复跑，本节结论就是
+> 复跑的结果。教训是：`cargo fmt -p` 与 `cargo clippy -p` 都先要整个 workspace 的 manifest
+> 可解析，包级检查并不是包级隔离的。
