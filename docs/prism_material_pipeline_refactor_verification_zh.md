@@ -4893,3 +4893,23 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 * 读者视角从“轮询两个名字”变成“读一个目录”。文件系统没有多文件原子替换，包目录是唯一能一次换入的单位。
 * 顺序是 staging → 旧包挪到 trash → staging 换入 → 删 trash。第二步失败时 staging 被清理、旧包未动；第三步失败时 trash 换回原位，因此不存在“新 xml 配旧 manifest”的中间态。
 * 失败注入从“占住 manifest 文件名”改为“占住 staging 目录名”，注入点更靠前：失败发生在任何 swap 之前，旧包连回滚都不需要，断言也因此更严格。
+
+## 8.100 2026-12-31 L37 粗糙有膜界面的增益着色
+
+8.100.1 结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_render_material --lib` | **1158 passed / 0 failed** |
+| `cargo test -p prism_render_shading --lib layered` | **82 passed / 0 failed / 3 ignored** |
+| `filmed_interfaces_emit_the_airy_helpers_and_validate_in_both_paths` | 粗糙有膜用例在静态/绑定两条路径都断言 `layer_oft`、`layer_orb`、`layer_ort` 与 `layer_oft[layer_oi]>0.5`；光滑膜用例断言**没有** `layer_oft` |
+| `rough_filmed_interfaces_tint_the_gain_tables_by_the_airy_ratio` | 零厚度膜 `diffuse_reflectance` 三通道 `to_bits` 与无膜全等；`(1.38,180)`/`(2.35,700)` 的 `escape`、`return_factor` 通道极差 `> 1e-3` 且落在 clamp 内 |
+| `filmed_stacks_keep_their_recorded_three_channel_source_bytes` | 2/3/4 层 `20591 / 27797 / 34939 B`，哈希 `4556983755250292336 / 8221735300209097778 / 16548538029197109423`，绑定体哈希 `12306502334582908002 / 2847563286728659366 / 353630991147604188` |
+| 无膜栈字节 | `19799 / 26953 / 34022 B` 与全部哈希不变 |
+
+8.100.2 说明
+
+* 比值只在 `bare > 0.02` 时生效：临界角之外界面已是全反射镜，薄膜无从着色。这条守卫在 CPU 与生成器里是同一个常量，改一处必须改另一处。
+* 比值上界 `8` 是防御性的：`bare` 趋零时比值会发散，钳位保证 `diffuse_reflectance` / `escape` 仍落在 clamp 内，不会把增益推成负值。
+* `diffuse_reflectance` 在粗糙介电界面上往往已经饱和到 0（裸界面与有膜界面都一样），所以色散证据取 `escape` 与 `return_factor`；测试同时接受“饱和为零”与“可分辨色差”两种形态。
+* 本轮只补 CPU 表与生成器形状；`physical_gpu_filmed_layers_match_cpu_interference_response` 覆盖粗糙膜，重跑结果会补记在本节末。
