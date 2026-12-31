@@ -5535,7 +5535,7 @@ let layer_orq=select(vec3<f32>(layer_refq),layer_orfq,layer_olf[layer_oi]>0.5);
 
 1. **粗糙有膜**界面的逐通道求积未做（没有闭式解，需要预计算二维表）。
 2. 光谱模式的增益上色仍是三通道近似（见 17.7.80.3）。
-3. GPU 侧数值复核（`physical_gpu_filmed_layers_match_cpu_interference_response`）本轮没能跑：`pkg/prism_render_app` 编译被同一仓库其它会话的半成品（`text/unit/gi_incident_lighting.rs`、`src/lighting_trace_gpu.rs`）挡住，只在 CPU/生成器层面完成验证。
+3. GPU 侧数值复核已补：`physical_gpu_filmed_layers_match_cpu_interference_response` 在可编译窗口跑通（`1 passed / 0 failed`，740.08 s，`[film] tested=12 max_abs=0.003877 max_rel=0.009842`）。响应通道仍受 3e-3 的绝对判据约束，`max_abs` 来自半精度 HDR 通道（该通道的判据是 `max(target*1e-3, ROUGH_HDR_TOLERANCE)`）。
 
 #### 17.7.81 L36：图视图与介质视图的删层（2026-12-31）
 
@@ -5576,6 +5576,45 @@ L26 把图视图做成“看结构与成本、重排层”的地方，L27 补了
 1. 删除不提供“删除并复制到剪贴板”之类的补偿动作，只有 undo。
 2. 发布仍是两个文件的暂存提交，没有目录级原子性（见 §18.33）。
 3. 两个视图都只重排一层，没有“移到顶部/底部”的快捷动作。
+
+#### 17.7.82 L36（二）：把发布做成目录级事务（2026-12-31）
+
+##### 17.7.82.1 为什么两个文件不够
+
+L29 把发布改成“先写两个临时文件、再依次 rename、失败回滚第一个”的两阶段提交。这能在**同一次发布内**避免半成品，但读者看到的是共享目录里的两个名字：`smooth.xml` 与 `smooth.publish.json`。两次 rename 之间必然存在“新 xml + 旧 manifest”的窗口，而任何按名字轮询的外部消费者都可能正好读到它。文件系统没有“两个文件一起原子替换”的原语，唯一能做到的是**让它们共处一个可整体替换的单位**。
+
+##### 17.7.82.2 新布局
+
+```
+<publish dir>/
+  smooth/               <- 包目录，一次 rename 换入
+    stack.xml
+    publish.json
+```
+
+* `MaterialPublishOutcome::Published.dir` 现在指向**包目录**（`<dir>/<stem>/`），状态行同步变化。
+* 清单里的 `xml_file` / `manifest_file` 改记为包内名字 `stack.xml` / `publish.json`，常量 `PUBLISH_XML_FILE`、`PUBLISH_MANIFEST_FILE` 导出给测试与外部工具复用。
+* 提交顺序：① 在 `<dir>/.<stem>.staging/` 里写全两个文件并 `fsync`（失败即清理 staging，目录不变）；② 若旧包存在，先 `rename` 到 `.<stem>.trash`；③ `rename` staging → `<stem>`；④ 删除 trash 并 `fsync` 父目录。任一步失败都不会留下“新旧混合”的包：②失败时 staging 清理、旧包未动；③失败时把 trash 换回原位。
+
+##### 17.7.82.3 失败路径的测试怎么改
+
+原来的失败注入是“用目录占住 manifest 文件名，让第二个 rename 失败”。换成包布局后这条注入不再有效（manifest 在 staging 目录内），改为**用文件占住 staging 目录名**（`dir/.smooth.staging` 是个文件）→ `create_dir` 失败 → 发布报错，且断言父目录只剩 `[".smooth.staging", "smooth"]`、旧包里 `["publish.json", "stack.xml"]` 完整。这比原来更严格：失败发生在任何 swap 之前，旧包连“回滚”都不需要。
+
+##### 17.7.82.4 证据
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_editor_app --lib` | **155 passed / 0 failed** |
+| `cargo test -p prism_editor_app --lib publish` | **11 passed / 0 failed** |
+| 幂等覆写 | 第二次发布后父目录仍只有 `["smooth"]`、包内仍恰两个文件 |
+| 失败注入 | 见 17.7.82.3，旧包完整、临时文件只剩人为占位 |
+| XML 一致性 | 包内 `stack.xml` 与 `material:save-xml` 的导出逐字节相同 |
+
+##### 17.7.82.5 仍未完成
+
+1. 包目录名仍由栈名派生（`publish_file_stem`），改名会导致“换了目录但旧包残留”，没有清理策略。
+2. 没有 `trash` 的崩溃恢复：进程在 ② 与 ③ 之间死掉会留下 `.<stem>.trash`，下次发布把它当垃圾删掉是对的，但没有日志。
+3. 发布清单仍未记录包内文件的校验和，消费者只能信任目录原子性。
 
 ### 17.8 核心分层之后的次时代升级路线
 
@@ -6297,7 +6336,8 @@ L27 关闭了“纤维/绒面”这一物理能力档的第一条：
 | 介质不看 GI 与折射阴影、完整 MaterialX、GPU 编译调度接入消费方 | 仍开放 |
 | 图视图与介质视图删除层（§17.7.81） | **已关闭**（栈至少留一层；undo 可恢复） |
 | 介质视图重排（§17.7.81.4） | **已关闭**（与图视图共用同一编辑） |
-| 目录级原子发布、release 成本复核、按权剪枝、一键置顶/置底 | 仍开放 |
+| 目录级原子发布（§17.7.82） | **已关闭**（包目录一次 rename 换入） |
+| release 成本复核、按权剪枝、一键置顶/置底、包内校验和 | 仍开放 |
 
 ## 18.32 2026-12-31 裁决更新（截至 L30）
 

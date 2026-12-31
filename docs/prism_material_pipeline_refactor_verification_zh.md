@@ -4849,7 +4849,7 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 | `filmed_interfaces_tint_the_hemisphere_tables_that_feed_the_gain` | 裸层三通道 `to_bits` 全等；两种膜的 `diffuse_reflectance` / `return_factor` 通道极差 `> 1e-3` |
 | 有膜 slab 解析对拍（`internal_return_film`） | 改前偏低 1.6–1.8%（`0.12737 vs 0.12970`、`0.12567 vs 0.12765`），改后 5e-3 判据通过 |
 | `zero_thickness_film_matches_the_bare_interface` | 通过（证明求积侧 `eta` 配对正确） |
-| GPU 对拍 `physical_gpu_filmed_layers_match_cpu_interference_response` | **未跑**：`pkg/prism_render_app` 的 `text/unit/gi_incident_lighting.rs`、`src/lighting_trace_gpu.rs` 被同仓其它会话改坏，编不过 |
+| GPU 对拍 `physical_gpu_filmed_layers_match_cpu_interference_response` | **1 passed / 0 failed**，740.08 s，`[film] tested=12 max_abs=0.003877 max_rel=0.009842`；响应通道受 3e-3 绝对判据约束，`max_abs` 来自半精度 HDR 通道（判据 `max(target*1e-3, ROUGH_HDR_TOLERANCE)`） |
 
 8.97.2 说明
 
@@ -4874,3 +4874,22 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 * 两个视图共用同一个动作（`Action::GraphDelete`），键名各自保留，因为面板的键集合由渲染决定，视图切换后旧键必须消失。
 * “栈至少留一层”实现为面板策略而非 `LayerStack` 约束：`remove_layer` 仍允许删空，这样加载一个结构不完整的旧文档时不会被解析层拦住。
 * 删除按钮追加在图视图既有的重排行内，工具栏与层列表的行位置都不变，900 px 裁剪区的既有可达性测试继续通过。
+
+## 8.99 2026-12-31 L36（二）发布成为目录级事务
+
+8.99.1 结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_editor_app --lib` | **155 passed / 0 failed** |
+| `cargo test -p prism_editor_app --lib publish` | **11 passed / 0 failed** |
+| 发布产物 | `<publish dir>/<stem>/{stack.xml,publish.json}`；父目录只多一个包目录 |
+| 幂等覆写 | 连续两次发布后父目录仍 `["smooth"]`，包内仍两个文件 |
+| 失败注入（staging 被文件占住） | 发布报错，父目录 `[".smooth.staging","smooth"]`，旧包 `["publish.json","stack.xml"]` 完整 |
+| XML 一致性 | 包内 `stack.xml` 与面板 `material:save-xml` 逐字节相同 |
+
+8.99.2 说明
+
+* 读者视角从“轮询两个名字”变成“读一个目录”。文件系统没有多文件原子替换，包目录是唯一能一次换入的单位。
+* 顺序是 staging → 旧包挪到 trash → staging 换入 → 删 trash。第二步失败时 staging 被清理、旧包未动；第三步失败时 trash 换回原位，因此不存在“新 xml 配旧 manifest”的中间态。
+* 失败注入从“占住 manifest 文件名”改为“占住 staging 目录名”，注入点更靠前：失败发生在任何 swap 之前，旧包连回滚都不需要，断言也因此更严格。
