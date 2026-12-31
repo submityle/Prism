@@ -777,3 +777,122 @@ fn diagnose_ragdoll_configurations() {
         println!("{}", evaluate(&ctx, variant, 240));
     }
 }
+
+/// Settling is an island property, and the island takes a long time to be quiet.
+///
+/// The per-body sleep criterion this world used before could never be satisfied by
+/// an articulation: each body's own velocity is compared against the threshold, and
+/// a jointed chain keeps a small relative swing (the joint solver's own residual)
+/// that never decays to the threshold. Sleeping is therefore decided per
+/// joint-connected island: a body with incident joints is quiet when the velocity
+/// *of its joint anchors relative to the neighbouring body's anchors* is below the
+/// threshold, and the island is promoted only when every one of its bodies has been
+/// quiet for the sleep time and the island as a whole is not travelling.
+///
+/// This test is `#[ignore]`d because the humanoid's residual does decay, but only
+/// after half a minute of simulated time: the assertion is that the fall ends in a
+/// sleeping island, not that it ends within the ten-second window the sibling tests
+/// use. Run it with `--ignored` to see the measured frame.
+#[test]
+#[ignore = "the humanoid needs about 1900 frames to be quiet enough to sleep"]
+fn a_dropped_humanoid_sleeps_once_it_is_really_at_rest() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let mut world = ragdoll_world(&ctx);
+    let joints = ragdoll_joints();
+    let body_count = world.body_count() as usize;
+
+    // The humanoid is one island and the halfspace is another: a static body can
+    // never be woken, so it is never part of the articulation's island.
+    assert_eq!(
+        world.island_count(),
+        2,
+        "the humanoid plus the halfspace are two islands, got {}",
+        world.island_count()
+    );
+    let island = world.island_bodies(0).expect("island 0 exists").to_vec();
+    assert_eq!(
+        island.len(),
+        RAGDOLL_BODIES,
+        "every humanoid body is jointed into one island, got {island:?}"
+    );
+
+    let mut slept_at = None;
+    let mut mixed = 0_usize;
+    let mut worst_residual_at_sleep = 0.0_f32;
+    for frame in 0..2400_u32 {
+        world.step().expect("a supported scene never faults");
+        let snapshot = world.read_bodies().expect("readback never faults");
+        let asleep = snapshot[..RAGDOLL_BODIES]
+            .iter()
+            .filter(|body| body.asleep)
+            .count();
+        // The invariant that makes the gated frame sound.
+        if asleep > 0 && asleep < RAGDOLL_BODIES {
+            mixed += 1;
+        }
+        if asleep == RAGDOLL_BODIES && slept_at.is_none() {
+            slept_at = Some(frame);
+            worst_residual_at_sleep = snapshot[..RAGDOLL_BODIES]
+                .iter()
+                .map(|body| body.linear_velocity.length())
+                .fold(0.0, f32::max);
+            assert_eq!(
+                energy_proxy(&snapshot[..RAGDOLL_BODIES]),
+                0.0,
+                "a sleeping island keeps no motion, energy {:.4} at frame {frame}",
+                energy_proxy(&snapshot[..RAGDOLL_BODIES]),
+            );
+            assert!(
+                worst_joint_separation(&snapshot, &joints) < 0.25,
+                "the island may only sleep while it still holds together"
+            );
+        }
+    }
+    let frame = slept_at.expect(
+        "a jointed humanoid dropped on the ground must end in a sleeping island; it did not \
+         within 2400 frames",
+    );
+    assert_eq!(
+        mixed, 0,
+        "{mixed} frames had part of the humanoid asleep and part awake, so a joint row \
+         connected an awake body to an asleep one",
+    );
+    assert!(
+        (1500..=2200).contains(&frame),
+        "the humanoid's residual is measured to decay at about frame 1894, got {frame}",
+    );
+    assert_eq!(
+        worst_residual_at_sleep, 0.0,
+        "a promoted island keeps no velocity"
+    );
+
+    // The frame after a sleeping frame is gated: no pair, no joint workgroup.
+    let mut gated = None;
+    for _ in 0..16 {
+        world.step().expect("a supported scene never faults");
+        for _ in 0..200 {
+            if let Some(metrics) = world.poll_metrics() {
+                gated = Some(metrics);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if gated.is_some_and(|metrics| metrics.skipped == 1 && metrics.joint_workgroups == [0, 0, 0])
+        {
+            break;
+        }
+    }
+    let gated = gated.expect("a settled articulation publishes metrics");
+    assert_eq!(
+        gated.skipped, 1,
+        "a sleeping island must skip the pair set, got {gated:?}"
+    );
+    assert_eq!(
+        gated.joint_workgroups,
+        [0, 0, 0],
+        "a sleeping island must launch no joint workgroup, got {gated:?}"
+    );
+    let _ = body_count;
+}
