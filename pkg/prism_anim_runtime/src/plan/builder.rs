@@ -414,6 +414,94 @@ impl PlanBuilder {
         Ok(out)
     }
 
+    /// Emits [`Instr::BlendSpace2D`].
+    ///
+    /// `samples` pairs each sample's parameter-plane position with the pose
+    /// slot that produces it, and `mesh` is the triangulation of those
+    /// positions (built by the graph compiler). The mesh is serialised into the
+    /// static-scalar pool here so evaluation never walks the sample list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnimError::malformed`] for an empty sample list, a non-finite
+    /// position, a mesh whose samples or positions do not match, or an index
+    /// that points outside the sample list.
+    pub fn blend_space_2d(
+        &mut self,
+        node: NodeId,
+        samples: &[(prism_math::Vec2, PoseSlot)],
+        parameter: PatchSlot,
+        parameter_y: PatchSlot,
+        mesh: &crate::blend_space::BlendSpace2D,
+    ) -> AnimResult<PoseSlot> {
+        if samples.is_empty() {
+            return Err(AnimError::malformed(
+                "blend space needs at least one sample",
+            ));
+        }
+        if mesh.samples().len() != samples.len() {
+            return Err(AnimError::malformed(
+                "blend space mesh does not match its sample count",
+            ));
+        }
+        let mut positions = Vec::with_capacity(samples.len() * 2);
+        let mut slots = Vec::with_capacity(samples.len());
+        for (index, (position, slot)) in samples.iter().enumerate() {
+            if !position.is_finite() {
+                return Err(AnimError::malformed("blend space sample is not finite"));
+            }
+            let expected = mesh
+                .samples()
+                .get(index)
+                .ok_or_else(|| AnimError::malformed("blend space mesh lost a sample"))?;
+            if expected.position() != *position {
+                return Err(AnimError::malformed(
+                    "blend space mesh does not match its sample positions",
+                ));
+            }
+            positions.push(position.x);
+            positions.push(position.y);
+            slots.push(*slot);
+        }
+        let sample_count = u16::try_from(samples.len())
+            .map_err(|_| AnimError::malformed("blend space has too many samples"))?;
+        let mut triangles = Vec::with_capacity(mesh.triangles().len() * 3);
+        for triangle in mesh.triangles() {
+            let [a, b, c] = triangle.indices();
+            if a >= sample_count || b >= sample_count || c >= sample_count {
+                return Err(AnimError::malformed(
+                    "blend space triangle points outside the sample list",
+                ));
+            }
+            triangles.extend_from_slice(&[f32::from(a), f32::from(b), f32::from(c)]);
+        }
+        let mut hull = Vec::with_capacity(mesh.hull().len());
+        for index in mesh.hull() {
+            if *index >= sample_count {
+                return Err(AnimError::malformed(
+                    "blend space hull points outside the sample list",
+                ));
+            }
+            hull.push(f32::from(*index));
+        }
+        let samples = self.push_operands(&slots)?;
+        let positions = self.push_scalars(&positions)?;
+        let triangles = self.push_scalars(&triangles)?;
+        let hull = self.push_scalars(&hull)?;
+        let out = self.alloc_slot()?;
+        self.emit(Instr::BlendSpace2D {
+            node,
+            samples,
+            positions,
+            triangles,
+            hull,
+            parameter,
+            parameter_y,
+            out,
+        })?;
+        Ok(out)
+    }
+
     /// Emits [`Instr::AdditiveApply`].
     ///
     /// # Errors
@@ -778,6 +866,7 @@ fn rewrite_slots(instr: &mut Instr, mut f: impl FnMut(PoseSlot) -> PoseSlot) {
         | Instr::SampleAdditive { out, .. }
         | Instr::BlendN { out, .. }
         | Instr::BlendSpace1D { out, .. }
+        | Instr::BlendSpace2D { out, .. }
         | Instr::AdditiveApply { out, .. }
         | Instr::MaskApply { out, .. }
         | Instr::Inertialize { out, .. }

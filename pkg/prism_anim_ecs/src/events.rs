@@ -100,7 +100,8 @@ impl AnimationEvents {
 
     /// Sorts the events into the deterministic `(entity, sequence)` order.
     pub fn sort_deterministic(&mut self) {
-        self.events.sort_by_key(|event| (event.entity, event.sequence));
+        self.events
+            .sort_by_key(|event| (event.entity, event.sequence));
     }
 
     /// Drops the newest `excess` events after sorting, returning how many were
@@ -139,10 +140,19 @@ mod tests {
     #[test]
     fn sequence_is_monotonic_per_frame() {
         let mut events = AnimationEvents::new();
-        assert_eq!(events.push(entity(0), AnimNotify::gameplay("a", Tick::ZERO)), 0);
-        assert_eq!(events.push(entity(0), AnimNotify::gameplay("b", Tick::ZERO)), 1);
+        assert_eq!(
+            events.push(entity(0), AnimNotify::gameplay("a", Tick::ZERO)),
+            0
+        );
+        assert_eq!(
+            events.push(entity(0), AnimNotify::gameplay("b", Tick::ZERO)),
+            1
+        );
         events.clear();
-        assert_eq!(events.push(entity(1), AnimNotify::gameplay("c", Tick::ZERO)), 0);
+        assert_eq!(
+            events.push(entity(1), AnimNotify::gameplay("c", Tick::ZERO)),
+            0
+        );
         assert_eq!(events.len(), 1);
     }
 

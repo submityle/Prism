@@ -393,12 +393,7 @@ impl AnimationSlots {
     ///
     /// `InvalidReference` when the slot is out of range or `clip` is not the
     /// clip bound to that slot.
-    pub fn play(
-        &mut self,
-        slot: SlotIndex,
-        clip: ClipHandle,
-        mode: LoopMode,
-    ) -> AnimResult<()> {
+    pub fn play(&mut self, slot: SlotIndex, clip: ClipHandle, mode: LoopMode) -> AnimResult<()> {
         self.validate(slot, clip)?;
         self.push(SlotCommand::Play { slot, clip, mode })
     }
@@ -409,12 +404,7 @@ impl AnimationSlots {
     ///
     /// `InvalidReference` when the slot is out of range or `clip` is not the
     /// clip bound to that slot.
-    pub fn transition(
-        &mut self,
-        slot: SlotIndex,
-        clip: ClipHandle,
-        ticks: Tick,
-    ) -> AnimResult<()> {
+    pub fn transition(&mut self, slot: SlotIndex, clip: ClipHandle, ticks: Tick) -> AnimResult<()> {
         self.validate(slot, clip)?;
         self.push(SlotCommand::Transition { slot, clip, ticks })
     }
@@ -583,11 +573,7 @@ impl AnimationSlots {
     ///
     /// Returns the number of cells written; zero when the blend node is unset
     /// or the template does not expose a slot for it.
-    pub fn write_blend_weights(
-        &self,
-        template: &PlanTemplate,
-        patch: &mut PlanPatch,
-    ) -> usize {
+    pub fn write_blend_weights(&self, template: &PlanTemplate, patch: &mut PlanPatch) -> usize {
         let Some(node) = self.blend_node else {
             return 0;
         };

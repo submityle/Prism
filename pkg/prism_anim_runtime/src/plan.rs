@@ -274,6 +274,25 @@ pub enum Instr {
         /// Destination slot.
         out: PoseSlot,
     },
+    /// 2D blend space over samples placed on a parameter plane.
+    BlendSpace2D {
+        /// Authoring node id.
+        node: NodeId,
+        /// Sample poses in the operand pool, in authoring order.
+        samples: OperandRange,
+        /// Sample positions in the static-scalar pool, interleaved `x, y`.
+        positions: ScalarRange,
+        /// Triangle corners in the static-scalar pool, three per triangle.
+        triangles: ScalarRange,
+        /// Hull ring in the static-scalar pool, one sample index per entry.
+        hull: ScalarRange,
+        /// Patch cell holding the parameter's first component.
+        parameter: PatchSlot,
+        /// Patch cell holding the parameter's second component.
+        parameter_y: PatchSlot,
+        /// Destination slot.
+        out: PoseSlot,
+    },
     /// Applies an additive delta onto a base pose, optionally restricted by mask.
     AdditiveApply {
         /// Authoring node id.
@@ -377,6 +396,7 @@ impl Instr {
             | Self::SampleAdditive { node, .. }
             | Self::BlendN { node, .. }
             | Self::BlendSpace1D { node, .. }
+            | Self::BlendSpace2D { node, .. }
             | Self::AdditiveApply { node, .. }
             | Self::MaskApply { node, .. }
             | Self::Inertialize { node, .. }
@@ -395,6 +415,7 @@ impl Instr {
             | Self::SampleAdditive { out, .. }
             | Self::BlendN { out, .. }
             | Self::BlendSpace1D { out, .. }
+            | Self::BlendSpace2D { out, .. }
             | Self::AdditiveApply { out, .. }
             | Self::MaskApply { out, .. }
             | Self::Inertialize { out, .. }
@@ -408,7 +429,9 @@ impl Instr {
     pub const fn patch_slot(&self) -> Option<PatchSlot> {
         match self {
             Self::BlendN { weights, .. } => Some(*weights),
-            Self::BlendSpace1D { parameter, .. } => Some(*parameter),
+            Self::BlendSpace1D { parameter, .. } | Self::BlendSpace2D { parameter, .. } => {
+                Some(*parameter)
+            }
             Self::AdditiveApply { weight, .. } => Some(*weight),
             Self::Inertialize { duration, .. } => Some(*duration),
             Self::PhaseSync { max_correction, .. } => Some(*max_correction),
@@ -456,6 +479,7 @@ impl Instr {
             | Self::SampleAdditive { .. }
             | Self::BlendN { .. }
             | Self::BlendSpace1D { .. }
+            | Self::BlendSpace2D { .. }
             | Self::PhaseSync { .. }
             | Self::SlotJump { .. } => {}
         }
@@ -475,7 +499,9 @@ impl Instr {
     pub const fn operand_range(&self) -> Option<OperandRange> {
         match self {
             Self::BlendN { inputs, .. } => Some(*inputs),
-            Self::BlendSpace1D { samples, .. } => Some(*samples),
+            Self::BlendSpace1D { samples, .. } | Self::BlendSpace2D { samples, .. } => {
+                Some(*samples)
+            }
             _ => None,
         }
     }

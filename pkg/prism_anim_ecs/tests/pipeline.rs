@@ -104,7 +104,10 @@ fn clip(name: &str, from: Vec3, to: Vec3) -> PoseClip {
 fn compile_single(joints: usize) -> CompiledPlan {
     let mut graph = AnimGraph::new();
     graph
-        .add(NodeDef::sample_clip(NodeId::new(1), prism_anim_core::ClipId::new(0)))
+        .add(NodeDef::sample_clip(
+            NodeId::new(1),
+            prism_anim_core::ClipId::new(0),
+        ))
         .expect("sample node");
     graph
         .add(NodeDef::output(NodeId::new(2), NodeId::new(1)))
@@ -121,10 +124,16 @@ fn compile_blend(joints: usize) -> (CompiledPlan, NodeId) {
     let blend = NodeId::new(3);
     let mut graph = AnimGraph::new();
     graph
-        .add(NodeDef::sample_clip(NodeId::new(1), prism_anim_core::ClipId::new(0)))
+        .add(NodeDef::sample_clip(
+            NodeId::new(1),
+            prism_anim_core::ClipId::new(0),
+        ))
         .expect("sample 0");
     graph
-        .add(NodeDef::sample_clip(NodeId::new(2), prism_anim_core::ClipId::new(1)))
+        .add(NodeDef::sample_clip(
+            NodeId::new(2),
+            prism_anim_core::ClipId::new(1),
+        ))
         .expect("sample 1");
     graph
         .add(NodeDef::blend(
@@ -152,7 +161,9 @@ fn build_scene(options: Options) -> Scene {
     install(&mut world);
 
     let mut assets = AnimationAssets::new();
-    let skeleton_handle = assets.add_skeleton("character", skeleton()).expect("skeleton");
+    let skeleton_handle = assets
+        .add_skeleton("character", skeleton())
+        .expect("skeleton");
     let mut clips = Vec::new();
     for (name, from, to) in &options.clips {
         let handle = assets
@@ -173,7 +184,9 @@ fn build_scene(options: Options) -> Scene {
     } else {
         (compile_single(usize::from(JOINTS)), None)
     };
-    let plan = assets.add_plan("main", compiled, skeleton_handle).expect("plan");
+    let plan = assets
+        .add_plan("main", compiled, skeleton_handle)
+        .expect("plan");
     let alt_plan = assets
         .add_plan("alt", compile_single(usize::from(JOINTS)), skeleton_handle)
         .ok();
@@ -193,8 +206,8 @@ fn build_scene(options: Options) -> Scene {
             parent = Some(joint);
             joints.push(joint);
         }
-        let mut player = AnimationPlayer::new(skeleton_handle, plan, skeleton_asset, template)
-            .expect("player");
+        let mut player =
+            AnimationPlayer::new(skeleton_handle, plan, skeleton_asset, template).expect("player");
         player.bind_joints(joints.clone());
         let mut slots = AnimationSlots::new();
         if let Some(node) = blend_node {
@@ -247,9 +260,7 @@ fn build_scene(options: Options) -> Scene {
 impl Scene {
     /// Advances the fixed clock by one frame and runs the pipeline.
     fn tick(&mut self) {
-        self.world
-            .resource_mut::<AnimationTime>()
-            .advance(FRAME);
+        self.world.resource_mut::<AnimationTime>().advance(FRAME);
         self.schedule.run(&mut self.world);
     }
 
@@ -331,11 +342,7 @@ fn assert_transforms_match_pose(scene: &Scene) {
             let actual = scene.joint_transform(index, joint);
             assert_eq!(
                 (actual.translation, actual.rotation, actual.scale),
-                (
-                    expected.translation,
-                    expected.rotation,
-                    expected.scale
-                ),
+                (expected.translation, expected.rotation, expected.scale),
                 "character {index} joint {joint} differs from the evaluated pose"
             );
         }
@@ -360,9 +367,18 @@ fn assert_world_transforms_propagate(scene: &Scene) {
             expected_spine.y + head.translation.y,
             expected_spine.z + head.translation.z,
         );
-        assert_approx(scene.global_transform(index, 0).translation(), root.translation);
-        assert_approx(scene.global_transform(index, 1).translation(), expected_spine);
-        assert_approx(scene.global_transform(index, 2).translation(), expected_head);
+        assert_approx(
+            scene.global_transform(index, 0).translation(),
+            root.translation,
+        );
+        assert_approx(
+            scene.global_transform(index, 1).translation(),
+            expected_spine,
+        );
+        assert_approx(
+            scene.global_transform(index, 2).translation(),
+            expected_head,
+        );
     }
 }
 
@@ -399,10 +415,7 @@ fn transforms_follow_the_evaluated_pose_for_ninety_ticks() {
     }
 
     let walked = scene.joint_transform(0, 0).translation;
-    assert!(
-        walked.y > 0.0,
-        "the character actually moved: {walked:?}"
-    );
+    assert!(walked.y > 0.0, "the character actually moved: {walked:?}");
 }
 
 #[test]
@@ -455,11 +468,35 @@ fn replay_is_bit_identical_over_three_hundred_ticks() {
             for character in 0..scene.characters.len() {
                 for joint in 0..usize::from(JOINTS) {
                     let transform = scene.joint_transform(character, joint);
-                    frame.extend(transform.translation.to_array().iter().map(|v| u64::from(v.to_bits())));
-                    frame.extend(transform.rotation.to_array().iter().map(|v| u64::from(v.to_bits())));
-                    frame.extend(transform.scale.to_array().iter().map(|v| u64::from(v.to_bits())));
+                    frame.extend(
+                        transform
+                            .translation
+                            .to_array()
+                            .iter()
+                            .map(|v| u64::from(v.to_bits())),
+                    );
+                    frame.extend(
+                        transform
+                            .rotation
+                            .to_array()
+                            .iter()
+                            .map(|v| u64::from(v.to_bits())),
+                    );
+                    frame.extend(
+                        transform
+                            .scale
+                            .to_array()
+                            .iter()
+                            .map(|v| u64::from(v.to_bits())),
+                    );
                 }
-                frame.push(u64::from(scene.global_transform(character, 2).translation().y.to_bits()));
+                frame.push(u64::from(
+                    scene
+                        .global_transform(character, 2)
+                        .translation()
+                        .y
+                        .to_bits(),
+                ));
             }
             for event in scene.events().iter() {
                 frame.push(u64::from(event.sequence));
@@ -563,7 +600,10 @@ fn notifies_fire_once_per_crossing() {
         counts.push(fired);
     }
     let total: usize = counts.iter().sum();
-    assert_eq!(total, 4, "4.16 seconds of a one-second loop crosses 4 times");
+    assert_eq!(
+        total, 4,
+        "4.16 seconds of a one-second loop crosses 4 times"
+    );
 }
 
 #[test]
@@ -601,7 +641,15 @@ fn slot_transition_is_continuous() {
         worst < 1e-3,
         "per-frame pose delta {worst} exceeds the continuity budget"
     );
-    assert_approx(previous, scene.player(0).pose.get(JointIndex::new(0)).expect("joint").translation);
+    assert_approx(
+        previous,
+        scene
+            .player(0)
+            .pose
+            .get(JointIndex::new(0))
+            .expect("joint")
+            .translation,
+    );
 }
 
 #[test]

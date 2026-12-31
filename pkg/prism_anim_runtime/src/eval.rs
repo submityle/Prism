@@ -450,6 +450,48 @@ fn run(
                 store(slots, *destination, stage)?;
                 stats.blends = stats.blends.saturating_add(1);
             }
+            Instr::BlendSpace2D {
+                samples,
+                positions,
+                triangles,
+                hull,
+                parameter,
+                parameter_y,
+                out: destination,
+                ..
+            } => {
+                let poses = template.operand_slice(*samples);
+                let positions = template.scalar_slice(*positions);
+                let triangles = template.scalar_slice(*triangles);
+                let hull = template.scalar_slice(*hull);
+                let parameter = prism_math::Vec2::new(
+                    patch.get(*parameter).unwrap_or(0.0),
+                    patch.get(*parameter_y).unwrap_or(0.0),
+                );
+                let weights =
+                    crate::blend_space::weights_from_points(parameter, positions, triangles, hull);
+                let src: &[Pose] = slots;
+                let stage = &mut staging[0];
+                let mut cursor = 0usize;
+                let total = blend_iter(stage, joints, || {
+                    let entry = weights.get(cursor)?;
+                    cursor += 1;
+                    let slot = poses.get(usize::from(entry.sample()))?;
+                    src.get(usize::from(slot.get()))
+                        .map(|pose| (pose, entry.weight()))
+                });
+                if total <= 0.0 {
+                    // No sample could be resolved: reproduce the first input
+                    // exactly rather than collapsing to the neutral pose.
+                    if let Some(first_slot) = poses.first()
+                        && let Some(pose) = src.get(usize::from(first_slot.get()))
+                    {
+                        stage.copy_from(pose);
+                    }
+                }
+                store(slots, *destination, stage)?;
+                stats.blends = stats.blends.saturating_add(1);
+            }
             Instr::AdditiveApply {
                 base,
                 add,
@@ -766,6 +808,166 @@ mod tests {
         evaluator.evaluate(&patch, &clips, &mut ctx, &mut out).expect("eval");
         assert!((translation_of(&out, 0).x - 5.0).abs() < 1.0e-6);
         assert!((translation_of(&out, 1).x - 1.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn blend_space_2d_blends_by_barycentric_weights() {
+        let clips = vec![
+            constant_clip("origin", 1, Vec3::ZERO),
+            constant_clip("u", 1, Vec3::new(1.0, 0.0, 0.0)),
+            constant_clip("v", 1, Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let mut graph = AnimGraph::new();
+        graph
+            .add(NodeDef::sample_clip(node(1), ClipId::new(0)))
+            .expect("origin");
+        graph
+            .add(NodeDef::sample_clip(node(2), ClipId::new(1)))
+            .expect("u");
+        graph
+            .add(NodeDef::sample_clip(node(3), ClipId::new(2)))
+            .expect("v");
+        graph
+            .add(NodeDef::blend_space_2d(
+                node(4),
+                &[
+                    ([0.0, 0.0], node(1)),
+                    ([1.0, 0.0], node(2)),
+                    ([0.0, 1.0], node(3)),
+                ],
+                [0.0, 0.0],
+            ))
+            .expect("space");
+        graph
+            .add(NodeDef::output(node(5), node(4)))
+            .expect("output");
+        let plan = compile(graph, &clips);
+        let mut evaluator = Evaluator::new(plan.template(), plan.masks()).expect("evaluator");
+        let mut patch = plan.patch();
+        let (parameter, parameter_y) = plan
+            .template()
+            .instrs()
+            .iter()
+            .find_map(|instr| match instr {
+                Instr::BlendSpace2D {
+                    parameter,
+                    parameter_y,
+                    ..
+                } => Some((*parameter, *parameter_y)),
+                _ => None,
+            })
+            .expect("parameter slots");
+        let mut history = PoseHistory::new(1);
+        let mut phases = SlotPhases::default();
+        let mut out = Pose::new(1);
+
+        let mut sample = |patch: &mut PlanPatch, x: f32, y: f32| -> f32 {
+            assert!(patch.set(parameter, x));
+            assert!(patch.set(parameter_y, y));
+            let mut ctx = EvalContext {
+                tick: Tick::ZERO,
+                delta: Tick::from_seconds(1.0 / 60.0),
+                rate: Rational::ONE,
+                history: &mut history,
+                phases: &mut phases,
+            };
+            evaluator
+                .evaluate(patch, &clips, &mut ctx, &mut out)
+                .expect("eval");
+            translation_of(&out, 0).x
+        };
+
+        // Every corner reproduces its own sample.
+        assert!((sample(&mut patch, 0.0, 0.0) - 0.0).abs() < 1.0e-5);
+        assert!((sample(&mut patch, 1.0, 0.0) - 1.0).abs() < 1.0e-5);
+        assert!((sample(&mut patch, 0.0, 1.0) - 2.0).abs() < 1.0e-5);
+        // Barycentric midway: 0.5 at the origin, 0.25 on each axis sample.
+        let mid = sample(&mut patch, 0.25, 0.25);
+        assert!((mid - 0.75).abs() < 1.0e-5, "mid = {mid}");
+        // Outside the hull the parameter projects onto the nearest edge.
+        let outside = sample(&mut patch, 2.0, 2.0);
+        assert!((outside - 1.5).abs() < 1.0e-5, "outside = {outside}");
+    }
+
+    #[test]
+    fn blend_space_2d_interpolates_a_two_sample_line() {
+        let clips = vec![
+            constant_clip("left", 1, Vec3::ZERO),
+            constant_clip("right", 1, Vec3::new(1.0, 0.0, 0.0)),
+        ];
+        let mut graph = AnimGraph::new();
+        graph
+            .add(NodeDef::sample_clip(node(1), ClipId::new(0)))
+            .expect("left");
+        graph
+            .add(NodeDef::sample_clip(node(2), ClipId::new(1)))
+            .expect("right");
+        graph
+            .add(NodeDef::blend_space_2d(
+                node(3),
+                &[([0.0, 0.0], node(1)), ([1.0, 0.0], node(2))],
+                [0.5, 0.0],
+            ))
+            .expect("space");
+        graph
+            .add(NodeDef::output(node(4), node(3)))
+            .expect("output");
+        let plan = compile(graph, &clips);
+        let mut evaluator = Evaluator::new(plan.template(), plan.masks()).expect("evaluator");
+        let patch = plan.patch();
+        let mut history = PoseHistory::new(1);
+        let mut phases = SlotPhases::default();
+        let mut out = Pose::new(1);
+        let mut ctx = EvalContext {
+            tick: Tick::ZERO,
+            delta: Tick::from_seconds(1.0 / 60.0),
+            rate: Rational::ONE,
+            history: &mut history,
+            phases: &mut phases,
+        };
+        evaluator
+            .evaluate(&patch, &clips, &mut ctx, &mut out)
+            .expect("eval");
+        let x = translation_of(&out, 0).x;
+        assert!((x - 0.5).abs() < 1.0e-5, "x = {x}");
+    }
+
+    #[test]
+    fn blend_space_2d_rejects_collinear_samples() {
+        let mut graph = AnimGraph::new();
+        graph
+            .add(NodeDef::sample_clip(node(1), ClipId::new(0)))
+            .expect("a");
+        graph
+            .add(NodeDef::sample_clip(node(2), ClipId::new(1)))
+            .expect("b");
+        graph
+            .add(NodeDef::sample_clip(node(3), ClipId::new(2)))
+            .expect("c");
+        graph
+            .add(NodeDef::blend_space_2d(
+                node(4),
+                &[
+                    ([0.0, 0.0], node(1)),
+                    ([0.5, 0.0], node(2)),
+                    ([1.0, 0.0], node(3)),
+                ],
+                [0.5, 0.0],
+            ))
+            .expect("space");
+        graph
+            .add(NodeDef::output(node(5), node(4)))
+            .expect("output");
+        let frozen = graph.freeze().expect("freeze");
+        let ids = [ClipId::new(0), ClipId::new(1), ClipId::new(2)];
+        let mut builder = PlanBuilder::new(1).expect("builder");
+        let error = frozen
+            .compile(&mut builder, &ids)
+            .expect_err("collinear samples");
+        assert!(
+            matches!(error, AnimError::Malformed { .. }),
+            "got {error:?}"
+        );
     }
 
     #[test]

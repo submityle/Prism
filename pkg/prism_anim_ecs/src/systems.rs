@@ -10,9 +10,11 @@
 //!
 //! # Invariants
 //!
-//! - Only [`write_transforms`] writes a joint `Transform`. No other system in
-//!   this crate touches one, so the design's single-writer rule (design §23)
-//!   holds by construction.
+//! - Only [`write_transforms`] writes a joint `Transform`. The one other
+//!   `Transform` writer in the crate is
+//!   [`apply_root_motion`](crate::apply_root_motion), which writes the character
+//!   entity's own transform and lives in the same `Resolve` set, so the
+//!   design's single-writer rule (design §23) holds by construction.
 //! - `Resolve` writes through `Mut<Transform>` and compares before writing, so a
 //!   joint whose pose did not change does not bump its change tick. Nothing
 //!   needs `bypass_change_detection`: the honest write is also the cheap one.
@@ -169,7 +171,8 @@ pub fn evaluate_players(
                 active
             }
             None => {
-                let Ok(mut evaluator) = AnimationEvaluator::new(player.plan, compiled, masks) else {
+                let Ok(mut evaluator) = AnimationEvaluator::new(player.plan, compiled, masks)
+                else {
                     diagnostics.record_missing_asset(1);
                     continue;
                 };
@@ -179,7 +182,8 @@ pub fn evaluate_players(
                 ramp_slots(&mut slots, scaled, template, &mut player);
                 let active = collect_active(&assets, &mut slots, clock);
                 advance_phases(&mut player, &active, scaled);
-                if evaluate_pose(evaluator.evaluator_mut(), &mut player, clips, clock, scaled).is_err()
+                if evaluate_pose(evaluator.evaluator_mut(), &mut player, clips, clock, scaled)
+                    .is_err()
                 {
                     diagnostics.record_missing_asset(1);
                 }
@@ -286,7 +290,10 @@ pub fn finalize_frame(
 pub fn ensure_evaluators(world: &mut World) {
     let candidates: Vec<(Entity, PlanHandle)> = {
         let state = world.query::<(Entity, &AnimationPlayer)>();
-        state.iter(world).map(|(entity, player)| (entity, player.plan)).collect()
+        state
+            .iter(world)
+            .map(|(entity, player)| (entity, player.plan))
+            .collect()
     };
     let mut built = Vec::new();
     for (entity, plan) in candidates {

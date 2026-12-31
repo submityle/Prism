@@ -8,10 +8,26 @@
 //! Prepare -> Advance -> Evaluate -> Resolve -> Finalize
 //! ```
 //!
-//! `Resolve` is the only writer of joint [`Transform`](prism_transform::Transform)
-//! values, so anything that needs propagated world transforms must run after
-//! [`AnimationSet::Finalize`]. Transform propagation has no exported system set
-//! of its own, so the host states that edge explicitly:
+//! | set | body | face | root motion |
+//! | --- | --- | --- | --- |
+//! | `Prepare` | `begin_frame` | — | — |
+//! | `Advance` | `apply_slot_commands` | — | `extract_root_motion` |
+//! | `Evaluate` | `evaluate_players` | `advance_facial_players` | — |
+//! | `Resolve` | `write_transforms` | — | `apply_root_motion`, `suppress_root_joints` |
+//! | `Finalize` | `finalize_frame` | — | — |
+//!
+//! Body and face share `Evaluate` and its position in the chain, so in one frame
+//! they consume the same [`AnimationTime`](crate::AnimationTime) delta and the
+//! face can never drift a frame behind the body it is attached to. Root motion
+//! extracts in `Advance` (it needs the same delta) and applies in `Resolve`,
+//! after the pose is known and before the joints are written.
+//!
+//! `Resolve` is the only set that writes a [`Transform`](prism_transform::Transform)
+//! — joint transforms through `write_transforms`, the character's own transform
+//! through [`apply_root_motion`](crate::apply_root_motion) — so anything that
+//! needs propagated world transforms must run after [`AnimationSet::Finalize`].
+//! Transform propagation has no exported system set of its own, so the host
+//! states that edge explicitly:
 //!
 //! ```ignore
 //! app.add_systems(
@@ -24,11 +40,12 @@
 //!
 //! - [`AnimationPlugin::build`] never panics and never overwrites a resource the
 //!   host already inserted; a missing resource is created with its default.
-//! - The five systems are registered exactly once per `build`, all inside
+//! - The nine systems are registered exactly once per `build`, all inside
 //!   `PostUpdate`, so the layer works on any schedule that runs `PostUpdate`
 //!   once per tick.
 //! - Resource defaults make the layer inert rather than broken: with no
-//!   [`AnimationAssets`](crate::AnimationAssets) content and no
+//!   [`AnimationAssets`](crate::AnimationAssets) content, no
+//!   [`FacialAssets`](crate::FacialAssets) content and no
 //!   [`AnimationPlayer`](crate::AnimationPlayer) entities the systems do nothing.
 
 use prism_app::{App, Plugin, PostUpdate};
@@ -39,6 +56,8 @@ use crate::assets::AnimationAssets;
 use crate::config::AnimationConfig;
 use crate::diagnostics::AnimationDiagnostics;
 use crate::events::AnimationEvents;
+use crate::facial::{advance_facial_players, FacialAssets};
+use crate::root_motion::{apply_root_motion, extract_root_motion, suppress_root_joints};
 use crate::systems::{
     apply_slot_commands, begin_frame, evaluate_players, finalize_frame, write_transforms,
 };
@@ -49,11 +68,12 @@ use crate::time::AnimationTime;
 pub enum AnimationSet {
     /// Frame reset: clears the previous frame's events.
     Prepare,
-    /// Applies queued gameplay commands to slot state.
+    /// Applies queued gameplay commands to slot state and extracts root motion.
     Advance,
-    /// Evaluates every player's plan into its pose.
+    /// Evaluates every player's plan into its pose, then advances every face.
     Evaluate,
-    /// Writes joint transforms; the only `Transform` writer of the layer.
+    /// Applies root motion and writes joint transforms: the only `Transform`
+    /// writers of the layer.
     Resolve,
     /// Sorts published events and applies the frame budgets.
     Finalize,
@@ -89,6 +109,7 @@ impl Plugin for AnimationPlugin {
         {
             let world = app.world_mut();
             world.init_resource::<AnimationAssets>();
+            world.init_resource::<FacialAssets>();
             world.init_resource::<AnimationEvents>();
             world.init_resource::<AnimationDiagnostics>();
             world.init_resource::<AnimationTime>();
@@ -102,7 +123,11 @@ impl Plugin for AnimationPlugin {
             (
                 begin_frame.in_set(AnimationSet::Prepare),
                 apply_slot_commands.in_set(AnimationSet::Advance),
+                extract_root_motion.in_set(AnimationSet::Advance),
                 evaluate_players.in_set(AnimationSet::Evaluate),
+                advance_facial_players.in_set(AnimationSet::Evaluate),
+                apply_root_motion.in_set(AnimationSet::Resolve),
+                suppress_root_joints.in_set(AnimationSet::Resolve),
                 write_transforms.in_set(AnimationSet::Resolve),
                 finalize_frame.in_set(AnimationSet::Finalize),
             )
@@ -121,6 +146,7 @@ mod tests {
         app.add_plugins(AnimationPlugin::default());
         let world = app.world();
         assert!(world.contains_resource::<AnimationAssets>());
+        assert!(world.contains_resource::<FacialAssets>());
         assert!(world.contains_resource::<AnimationEvents>());
         assert!(world.contains_resource::<AnimationDiagnostics>());
         assert!(world.contains_resource::<AnimationTime>());

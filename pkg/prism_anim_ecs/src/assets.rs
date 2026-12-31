@@ -22,12 +22,12 @@
 //! - Notify timelines are owned here (the runtime clip type has no notify
 //!   channel). Every notify lies in `[0, duration)` and has a unique name.
 
-use std::collections::HashSet;
 use alloc::sync::Arc;
+use std::collections::HashSet;
 
 use prism_anim_core::{AnimError, AnimResult, JointMask, Skeleton, Tick};
-use prism_anim_runtime::PoseClip;
 use prism_anim_runtime::CompiledPlan;
+use prism_anim_runtime::PoseClip;
 use prism_ecs::prelude::Resource;
 
 use crate::handle::{ClipHandle, PlanHandle, SkeletonHandle};
@@ -236,13 +236,17 @@ impl AnimationAssets {
     /// The compiled plan registered at `handle`, if any.
     #[must_use]
     pub fn plan(&self, handle: PlanHandle) -> Option<&CompiledPlan> {
-        self.plans.get(handle.index()).map(|entry| entry.plan.as_ref())
+        self.plans
+            .get(handle.index())
+            .map(|entry| entry.plan.as_ref())
     }
 
     /// The compiled plan at `handle` as a shared handle.
     #[must_use]
     pub fn plan_shared(&self, handle: PlanHandle) -> Option<Arc<CompiledPlan>> {
-        self.plans.get(handle.index()).map(|entry| entry.plan.clone())
+        self.plans
+            .get(handle.index())
+            .map(|entry| entry.plan.clone())
     }
 
     /// The clip registered at `handle`, if any.
@@ -268,7 +272,9 @@ impl AnimationAssets {
     /// The skeleton a clip was registered against.
     #[must_use]
     pub fn clip_skeleton(&self, handle: ClipHandle) -> Option<SkeletonHandle> {
-        self.clip_meta.get(handle.index()).map(|entry| entry.skeleton)
+        self.clip_meta
+            .get(handle.index())
+            .map(|entry| entry.skeleton)
     }
 
     /// The clip table in registration order, for the evaluator.

@@ -93,7 +93,10 @@ mod tests {
     #[test]
     fn transition_ticks_are_applied() {
         let config = AnimationConfig::default().with_transition_ticks(250_000);
-        assert_eq!(config.inertialize.duration, prism_anim_core::Tick::new(250_000));
+        assert_eq!(
+            config.inertialize.duration,
+            prism_anim_core::Tick::new(250_000)
+        );
         assert!(config.inertialize.max_duration >= config.inertialize.duration);
     }
 }

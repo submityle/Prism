@@ -94,8 +94,8 @@ fn evaluation_does_not_allocate() {
         .map(|index| ClipId::new(u32::try_from(index).unwrap_or(u32::MAX)))
         .collect();
 
-    // A graph that touches every allocation-sensitive path: sampling, blending,
-    // masking, an unknown pass-through and an inertializer.
+    // A graph that touches every allocation-sensitive path: sampling, 1D and 2D
+    // blending spaces, masking, an unknown pass-through and an inertializer.
     let mut graph = AnimGraph::new();
     graph
         .add(NodeDef::sample_clip(NodeId::new(1), ids[0]))
@@ -121,18 +121,31 @@ fn evaluation_does_not_allocate() {
             JointMask::all(JOINT_COUNT),
         ))
         .expect("mask");
+    // Three samples on a plane in the middle of the parameter range, so every
+    // frame resolves a triangle and blends three slots.
+    graph
+        .add(NodeDef::blend_space_2d(
+            NodeId::new(6),
+            &[
+                ([0.0, 0.0], NodeId::new(5)),
+                ([1.0, 0.0], NodeId::new(3)),
+                ([0.0, 1.0], NodeId::new(4)),
+            ],
+            [0.3, 0.2],
+        ))
+        .expect("blend space");
     graph
         .add(NodeDef::unknown(
-            NodeId::new(6),
+            NodeId::new(7),
             prism_anim_core::TypeId::new(4242),
-            Some(NodeId::new(5)),
+            Some(NodeId::new(6)),
         ))
         .expect("unknown");
     graph
-        .add(NodeDef::inertialize(NodeId::new(7), NodeId::new(6), 0.18))
+        .add(NodeDef::inertialize(NodeId::new(8), NodeId::new(7), 0.18))
         .expect("inertialize");
     graph
-        .add(NodeDef::output(NodeId::new(8), NodeId::new(7)))
+        .add(NodeDef::output(NodeId::new(9), NodeId::new(8)))
         .expect("output");
 
     let frozen = graph.freeze().expect("freeze");

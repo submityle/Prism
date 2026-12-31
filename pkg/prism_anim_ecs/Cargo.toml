@@ -11,6 +11,7 @@ publish = false
 prism_anim_core = { path = "../prism_anim_core" }
 prism_anim_runtime = { path = "../prism_anim_runtime" }
 prism_anim_ik = { path = "../prism_anim_ik" }
+prism_anim_facial = { path = "../prism_anim_facial" }
 prism_ecs = { path = "../prism_ecs" }
 prism_app = { path = "../prism_app" }
 prism_transform = { path = "../prism_transform", features = ["ecs"] }

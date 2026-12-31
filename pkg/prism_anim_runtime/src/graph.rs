@@ -52,6 +52,8 @@ pub mod type_ids {
     pub const BLEND: TypeId = TypeId::new(3);
     /// 1D blend space over sorted thresholds.
     pub const BLEND_SPACE_1D: TypeId = TypeId::new(4);
+    /// 2D blend space over samples placed on a parameter plane.
+    pub const BLEND_SPACE_2D: TypeId = TypeId::new(11);
     /// Applies an additive delta onto a base pose.
     pub const ADDITIVE: TypeId = TypeId::new(5);
     /// Overrides the masked joints of a base pose with an overlay.
@@ -98,6 +100,13 @@ pub enum NodeKind {
         parameter: f32,
         /// Whether the space wraps at `thresholds[0] + 1`.
         cyclic: bool,
+    },
+    /// 2D blend space: inputs are samples placed on a parameter plane.
+    BlendSpace2D {
+        /// Position of each input on the parameter plane, in input order.
+        positions: Vec<[f32; 2]>,
+        /// Authored parameter (what the runtime patch starts from).
+        parameter: [f32; 2],
     },
     /// Apply an additive delta onto a base pose.
     Additive {
@@ -152,6 +161,7 @@ impl NodeKind {
             Self::SampleAdditive { .. } => type_ids::SAMPLE_ADDITIVE,
             Self::Blend { .. } => type_ids::BLEND,
             Self::BlendSpace1D { .. } => type_ids::BLEND_SPACE_1D,
+            Self::BlendSpace2D { .. } => type_ids::BLEND_SPACE_2D,
             Self::Additive { .. } => type_ids::ADDITIVE,
             Self::Mask { .. } => type_ids::MASK,
             Self::Inertialize { .. } => type_ids::INERTIALIZE,
@@ -181,7 +191,9 @@ impl NodeKind {
             | Self::SampleAdditive { .. }
             | Self::PhaseSync { .. }
             | Self::SlotJump { .. } => 0..=0,
-            Self::Blend { .. } | Self::BlendSpace1D { .. } => 1..=usize::MAX,
+            Self::Blend { .. } | Self::BlendSpace1D { .. } | Self::BlendSpace2D { .. } => {
+                1..=usize::MAX
+            }
             Self::Additive { .. } => 3..=3,
             Self::Mask { .. } => 2..=2,
             Self::Inertialize { .. } | Self::Output => 1..=1,
@@ -250,6 +262,26 @@ impl NodeDef {
                 thresholds,
                 parameter,
                 cyclic,
+            },
+            inputs,
+        )
+    }
+
+    /// A 2D blend space: `samples` pairs each parameter-plane position with its
+    /// input node, in input order.
+    #[must_use]
+    pub fn blend_space_2d(id: NodeId, samples: &[([f32; 2], NodeId)], parameter: [f32; 2]) -> Self {
+        let mut positions = Vec::with_capacity(samples.len());
+        let mut inputs = Vec::with_capacity(samples.len());
+        for (position, node) in samples {
+            positions.push(*position);
+            inputs.push(*node);
+        }
+        Self::new(
+            id,
+            NodeKind::BlendSpace2D {
+                positions,
+                parameter,
             },
             inputs,
         )
@@ -355,17 +387,35 @@ impl NodeDef {
             });
         }
         if let NodeKind::Blend { weights } = &self.kind
-            && !weights.is_empty() && weights.len() != self.inputs.len() {
-                return Err(AnimError::Malformed {
-                    context: "blend weights do not match the input count",
-                });
-            }
+            && !weights.is_empty()
+            && weights.len() != self.inputs.len()
+        {
+            return Err(AnimError::Malformed {
+                context: "blend weights do not match the input count",
+            });
+        }
         if let NodeKind::BlendSpace1D { thresholds, .. } = &self.kind
-            && thresholds.len() != self.inputs.len() {
-                return Err(AnimError::Malformed {
-                    context: "blend space thresholds do not match the sample count",
-                });
-            }
+            && thresholds.len() != self.inputs.len()
+        {
+            return Err(AnimError::Malformed {
+                context: "blend space thresholds do not match the sample count",
+            });
+        }
+        if let NodeKind::BlendSpace2D {
+            positions,
+            parameter,
+        } = &self.kind
+            && (positions.len() != self.inputs.len()
+                || !parameter[0].is_finite()
+                || !parameter[1].is_finite()
+                || positions
+                    .iter()
+                    .any(|point| !point[0].is_finite() || !point[1].is_finite()))
+        {
+            return Err(AnimError::Malformed {
+                context: "blend space positions must be finite and match the sample count",
+            });
+        }
         Ok(())
     }
 }
@@ -781,6 +831,39 @@ impl FrozenGraph {
                 }
                 builder.blend_space_1d(node.id, &samples, parameter_slot, *cyclic)
             }
+            NodeKind::BlendSpace2D {
+                positions,
+                parameter,
+            } => {
+                if positions.len() != inputs.len() {
+                    return Err(AnimError::malformed(
+                        "blend space positions do not match the sample count",
+                    ));
+                }
+                let mut samples = Vec::with_capacity(inputs.len());
+                for (index, position) in positions.iter().enumerate() {
+                    let sample = u16::try_from(index).map_err(|_| AnimError::BudgetExceeded {
+                        limit: u64::from(crate::blend_space::MAX_SAMPLES as u16),
+                        actual: inputs.len() as u64,
+                        unit: "blend space samples",
+                    })?;
+                    let point = prism_math::Vec2::new(position[0], position[1]);
+                    samples.push(crate::blend_space::BlendSpace2DSample::new(
+                        point, sample, 1.0,
+                    ));
+                }
+                let mesh = crate::blend_space::BlendSpace2D::new(&samples)?;
+                let parameter_x = builder.alloc_patch_value()?;
+                builder.set_patch_default(parameter_x, parameter[0]);
+                let parameter_y = builder.alloc_patch_value()?;
+                builder.set_patch_default(parameter_y, parameter[1]);
+                let placed: Vec<(prism_math::Vec2, PoseSlot)> = samples
+                    .iter()
+                    .zip(inputs.iter())
+                    .map(|(sample, slot)| (sample.position(), *slot))
+                    .collect();
+                builder.blend_space_2d(node.id, &placed, parameter_x, parameter_y, &mesh)
+            }
             NodeKind::Additive { weight, mask } => {
                 let weight_slot = builder.alloc_patch_value()?;
                 builder.set_patch_default(weight_slot, *weight);
@@ -1181,5 +1264,52 @@ mod tests {
         };
         assert_eq!(first.template().instrs(), second.template().instrs());
         assert_eq!(first.template().operands(), second.template().operands());
+    }
+
+    #[test]
+    fn blend_space_2d_rejects_mismatched_positions() {
+        let mut graph = AnimGraph::new();
+        graph
+            .add(NodeDef::sample_clip(node(1), clip(0)))
+            .expect("clip a");
+        graph
+            .add(NodeDef::sample_clip(node(2), clip(1)))
+            .expect("clip b");
+        let error = graph
+            .add(NodeDef::new(
+                node(3),
+                NodeKind::BlendSpace2D {
+                    positions: vec![[0.0, 0.0]],
+                    parameter: [0.0, 0.0],
+                },
+                vec![node(1), node(2)],
+            ))
+            .expect_err("position count");
+        assert!(matches!(error, AnimError::Malformed { .. }));
+    }
+
+    #[test]
+    fn blend_space_2d_rejects_non_finite_positions() {
+        let mut graph = AnimGraph::new();
+        graph
+            .add(NodeDef::sample_clip(node(1), clip(0)))
+            .expect("clip");
+        let error = graph
+            .add(NodeDef::blend_space_2d(
+                node(2),
+                &[([f32::NAN, 0.0], node(1))],
+                [0.0, 0.0],
+            ))
+            .expect_err("not finite");
+        assert!(matches!(error, AnimError::Malformed { .. }));
+    }
+
+    #[test]
+    fn blend_space_2d_is_registered_under_its_own_type_id() {
+        let def = NodeDef::blend_space_2d(node(1), &[], [0.0, 0.0]);
+        assert_eq!(def.kind.type_id(), type_ids::BLEND_SPACE_2D);
+        assert_ne!(type_ids::BLEND_SPACE_2D, type_ids::BLEND_SPACE_1D);
+        assert!(type_ids::BLEND_SPACE_2D < type_ids::FIRST_UNKNOWN);
+        assert!(def.kind.produces_pose());
     }
 }

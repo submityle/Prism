@@ -179,6 +179,64 @@ impl fmt::Display for ClipHandle {
     }
 }
 
+/// Handle to a [`FaceRig`](prism_anim_facial::FaceRig) in
+/// [`FacialAssets`](crate::FacialAssets).
+///
+/// It is a distinct type from the skeletal handles on purpose: a facial rig is
+/// not a skeleton even though both are indexed registries.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct RigHandle(u32);
+
+impl RigHandle {
+    /// The "no rig" sentinel.
+    pub const INVALID: Self = Self(u32::MAX);
+
+    /// Creates a handle from a raw table index.
+    #[must_use]
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// Raw table index.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Returns `true` when this handle refers to no asset.
+    #[must_use]
+    pub const fn is_invalid(self) -> bool {
+        self.0 == u32::MAX
+    }
+}
+
+impl Default for RigHandle {
+    fn default() -> Self {
+        Self::INVALID
+    }
+}
+
+impl fmt::Debug for RigHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_invalid() {
+            f.write_str("RigHandle(invalid)")
+        } else {
+            write!(f, "RigHandle({})", self.0)
+        }
+    }
+}
+
+impl fmt::Display for RigHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_invalid() {
+            f.write_str("rig#invalid")
+        } else {
+            write!(f, "rig#{}", self.0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,7 +253,15 @@ mod tests {
         assert_eq!(SkeletonHandle::new(3).index(), 3);
         assert_eq!(PlanHandle::new(1).index(), 1);
         assert_eq!(ClipHandle::new(7).index(), 7);
+        assert_eq!(RigHandle::new(2).index(), 2);
         assert!(!ClipHandle::new(0).is_invalid());
+        assert!(!RigHandle::new(0).is_invalid());
+    }
+
+    #[test]
+    fn rig_handle_defaults_to_invalid() {
+        assert!(RigHandle::default().is_invalid());
+        assert_eq!(format!("{}", RigHandle::INVALID), "rig#invalid");
     }
 
     #[test]

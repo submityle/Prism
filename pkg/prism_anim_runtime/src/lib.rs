@@ -53,21 +53,32 @@
 #![forbid(unsafe_code)]
 
 pub mod blend;
+pub mod blend_space;
 pub mod clip;
+pub mod crowd;
 pub mod eval;
 pub mod graph;
 pub mod inertialize;
+pub mod lod;
 pub mod phase;
 pub mod plan;
 pub mod root_motion;
 
 pub use blend::{apply_additive, apply_mask, blend_space_weights, blend_two, blend_weighted};
+pub use blend_space::{
+    BlendSpace2D, BlendSpace2DSample, BlendSpace2DWeights, BlendTriangle, SampleWeight,
+};
 pub use clip::{Channel, ClipTrack, PoseClip};
+pub use crowd::{phase_offset, phase_offsets, PHASE_DENOMINATOR};
 pub use eval::{EvalContext, EvalStats, Evaluator};
 pub use graph::{AnimGraph, CompiledPlan, FrozenGraph, NodeDef, NodeKind, type_ids};
 pub use inertialize::{
     DEFAULT_DURATION, InertializeSettings, Inertializer, basis, basis_derivative,
     basis_second_derivative, decay, decay_derivative, velocity_basis, velocity_basis_derivative,
+};
+pub use lod::{
+    JointLod, LodLevel, LodPolicy, LodState, LodTransition, UroBlend, UroDecision, UroScheduler,
+    DESIGN_HYSTERESIS,
 };
 pub use phase::{PhaseSync, RationalPhase, SlotPhases};
 pub use root_motion::{RootMotionDelta, extract, extract_into};

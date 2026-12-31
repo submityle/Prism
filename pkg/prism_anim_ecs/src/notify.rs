@@ -268,7 +268,10 @@ mod tests {
         count += cursor.crossed(DURATION, Tick::new(500_000), false, &notifies(), |_| {});
         assert_eq!(count, 1);
         let repeated = cursor.crossed(DURATION, Tick::new(500_000), false, &notifies(), |_| {});
-        assert_eq!(repeated, 0, "the same frame never re-fires a crossed notify");
+        assert_eq!(
+            repeated, 0,
+            "the same frame never re-fires a crossed notify"
+        );
     }
 
     #[test]
@@ -300,7 +303,13 @@ mod tests {
     fn oversized_window_counts_as_one_pass() {
         let mut cursor = cursor_at(Tick::ZERO);
         let mut count = 0;
-        count += cursor.crossed(DURATION, Tick::new(DURATION.raw() * 3), true, &notifies(), |_| {});
+        count += cursor.crossed(
+            DURATION,
+            Tick::new(DURATION.raw() * 3),
+            true,
+            &notifies(),
+            |_| {},
+        );
         assert_eq!(count, 3);
     }
 

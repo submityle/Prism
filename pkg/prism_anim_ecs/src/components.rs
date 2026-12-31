@@ -436,8 +436,8 @@ mod tests {
     fn evaluator_clock_advances_saturating() {
         let compiled = plan(2);
         let masks = Arc::from(compiled.masks().to_vec().into_boxed_slice());
-        let mut evaluator = AnimationEvaluator::new(PlanHandle::new(0), &compiled, masks)
-            .expect("evaluator");
+        let mut evaluator =
+            AnimationEvaluator::new(PlanHandle::new(0), &compiled, masks).expect("evaluator");
         assert_eq!(evaluator.advance_tick(Tick::new(5)), Tick::new(5));
         evaluator.set_tick(Tick::new(i64::MAX));
         assert_eq!(evaluator.advance_tick(Tick::new(1)), Tick::new(i64::MAX));
