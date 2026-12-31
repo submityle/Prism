@@ -590,18 +590,18 @@ fn a_dropped_humanoid_does_not_explode_and_comes_to_rest() {
         "energy grew: first-half peak {early_peak:.4}, second-half peak {late_peak:.4}"
     );
 
-    // The articulation does NOT hold, and this test says so with numbers instead of
-    // hiding it: anchor pairs stretch to metres. The bound below is only the "does
-    // not diverge" bound — a joint that separated by five metres has failed, it has
-    // not merely softened.
+    // The bound below is the "does not diverge" bound, not the acceptance target:
+    // `a_dropped_humanoid_holds_together` is the test that states the target, and
+    // this one stays deliberately looser so a regression shows up as its own number
+    // here rather than only as that test going red.
     assert!(
         report.worst_separation < 30.0,
         "joint anchors separated by {:.3} m; the articulation diverged",
         report.worst_separation
     );
     println!(
-        "  VERDICT: the articulation dislocates (worst anchor stretch {:.3} m, worst body \
-         {:.3} m); joint solving does not hold a sixteen-body humanoid",
+        "  VERDICT: worst anchor stretch {:.3} m (target 0.25 m), worst body {:.3} m \
+         (target 3 m)",
         report.worst_separation, report.worst_displacement
     );
 
@@ -618,18 +618,19 @@ fn a_dropped_humanoid_does_not_explode_and_comes_to_rest() {
 
     println!(
         "  VERDICT: worst body still moving at {worst_final_speed:.3} m/s at frame {FRAMES}, \
-         asleep {asleep}/{RAGDOLL_BODIES}; the body does not come to rest"
+         asleep {asleep}/{RAGDOLL_BODIES} (the ragdoll model has no joint damping or \
+         friction, so a resting limb keeps a small residual swing)"
     );
 }
 
-/// The result the engine would have to produce for the "GPU ragdolls work" claim.
+/// The result the engine has to produce for the "GPU ragdolls work" claim.
 ///
-/// Ignored on purpose: it fails today, with the numbers printed by the test above,
-/// and it is kept as the executable definition of done rather than deleted or
-/// weakened. Run it with `cargo test -p prism_physics_gpu --test
-/// resident_rigid_ragdoll -- --ignored a_dropped_humanoid_holds_together`.
+/// This was the ignored target until the joint row table was sized for one side
+/// instead of two: a sixteen-body humanoid uses its whole `joint_capacity`, so half
+/// of every joint's rows were silently dropped and the anchors separated by metres.
+/// It runs by default now, at its original thresholds — loosening them was the thing
+/// this test existed to prevent.
 #[test]
-#[ignore = "the joint stage does not hold a sixteen-body humanoid yet; this is the target"]
 fn a_dropped_humanoid_holds_together() {
     let context = context().expect("a GPU adapter is required");
     let bodies = ragdoll_bodies();
