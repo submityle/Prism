@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use prism_render_material::optical::MediumScattering;
 use prism_render_material::spectral::FilmSpectrum;
 
 use crate::{
@@ -86,6 +87,19 @@ pub enum LayerStackEdit {
         parameter: LayerParameter,
         /// Complete typed parameter value.
         value: LayerParameterValue,
+    },
+    /// Set or clear the isotropic single-scatter strength of a layer medium.
+    ///
+    /// Scattering is deliberately not a [`LayerParameter`]: the authored
+    /// parameter set is frozen for document compatibility, so the value is
+    /// carried by the optional `medium_scattering` layer input instead. A
+    /// `Some` value with `sigma_s == 0` normalizes to `None`, which removes the
+    /// input and restores the bit-identical absorption-only program hash.
+    SetMediumScattering {
+        /// Stable layer identity.
+        layer: String,
+        /// Isotropic scattering strength, or `None` to clear it.
+        scattering: Option<MediumScattering>,
     },
 }
 
@@ -493,6 +507,9 @@ fn apply_layer_stack_edit(
             parameter,
             value,
         } => stack.set_parameter(&layer, parameter, value)?,
+        LayerStackEdit::SetMediumScattering { layer, scattering } => {
+            stack.set_medium_scattering(&layer, scattering)?;
+        }
     }
     stack.validate()?;
     stack.apply_to_document(document)?;

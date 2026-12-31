@@ -9,6 +9,7 @@ use prism_render_material::state_graph::{
     MaterialStateGraph, MaterialStateKey, MaterialStateKind, MaterialStateValue,
     MaterialStateValues,
 };
+use prism_render_material::optical::MediumScattering;
 use prism_render_material::spectral::FilmSpectrum;
 use prism_render_material::{ClosureSchemaId, OpticalOp};
 use prism_render_material_authoring::compile_report::{
@@ -47,6 +48,45 @@ const VIEW_MEDIUM_KEY: &str = "material:view:medium";
 /// Width shared by the three view buttons in the existing toolbar row, so the
 /// row stays one line and every row below keeps its historic position.
 const VIEW_BUTTON_WIDTH: f32 = 104.0;
+/// Prefix of the graph-view layer pick, followed by the layer's stable id.
+///
+/// The graph view is a reorder/inspection surface: picking a row only moves the
+/// workbench selection, exactly like clicking a layer row in the layers view.
+const GRAPH_SELECT_PREFIX: &str = "material:view:graph:select:";
+/// Prefix of the medium-view layer pick, followed by the layer's stable id.
+///
+/// The medium steps apply to the selected layer, so the medium view needs its
+/// own pick row: switching views never changes the selection, but a reader of
+/// the medium view must be able to choose a target without leaving it.
+const MEDIUM_SELECT_PREFIX: &str = "material:view:medium:select:";
+/// Graph-view reorder actions. Both move the selected layer one position
+/// through the workbench, so the layer identity and every binding that uses it
+/// survive the move.
+const GRAPH_UP_KEY: &str = "material:view:graph:up";
+const GRAPH_DOWN_KEY: &str = "material:view:graph:down";
+/// Medium-view step actions. Each one is a normal stack edit of the selected
+/// layer's medium, so it bumps the revision, dirties the stack, stales a
+/// recorded validation and enters the undo history.
+const MEDIUM_SCATTERING_UP_KEY: &str = "material:view:medium:scattering:up";
+const MEDIUM_SCATTERING_DOWN_KEY: &str = "material:view:medium:scattering:down";
+const MEDIUM_ABSORPTION_UP_KEY: &str = "material:view:medium:absorption-up";
+const MEDIUM_ABSORPTION_DOWN_KEY: &str = "material:view:medium:absorption-down";
+const MEDIUM_THICKNESS_UP_KEY: &str = "material:view:medium:thickness-up";
+const MEDIUM_THICKNESS_DOWN_KEY: &str = "material:view:medium:thickness-down";
+/// One medium step. The clamps are the authored medium contracts: scattering is
+/// a scattering coefficient, absorption a non-negative coefficient triplet and
+/// thickness a non-negative path length.
+pub(crate) const MEDIUM_STEP: f32 = 0.05;
+pub(crate) const MEDIUM_SCATTERING_MAX: f32 = 4.0;
+pub(crate) const MEDIUM_ABSORPTION_MAX: f32 = 64.0;
+pub(crate) const MEDIUM_THICKNESS_MAX: f32 = 100.0;
+/// Medium values are rounded to this grid so repeated `±0.05` steps land on the
+/// same decimal the rows print instead of accumulating float drift.
+pub(crate) const MEDIUM_STEP_SCALE: f32 = 1_000.0;
+/// Suffix on every editable medium row. It marks which numbers the row accepts
+/// `[+/-]` steps for and is pinned by a test, so the affordance cannot silently
+/// disappear.
+pub(crate) const MEDIUM_EDIT_HINT: &str = "[+/-]";
 /// Prefix of the publish action that also selects a directory for the run.
 const PUBLISH_DIR_PREFIX: &str = "material:publish:";
 /// Prefix of the one-click preset load, followed by the preset's stable tag.
@@ -723,6 +763,19 @@ impl MaterialLayerStackPanel {
         Ok(())
     }
 
+    /// Moves the selected layer one position from the graph view.
+    ///
+    /// The move is the same workbench edit the layers view performs, so the
+    /// layer keeps its identity and an out-of-range request only reports the
+    /// boundary in the status line without touching the document.
+    fn graph_move(&mut self, up: bool) -> Result<(), String> {
+        let Some(id) = self.selected_layer_id() else {
+            self.status = "error: select a layer in the graph view before moving it".to_owned();
+            return Ok(());
+        };
+        self.move_layer(&id, up)
+    }
+
     fn adjust_roughness(&mut self, id: &str, delta: f32) -> Result<(), String> {
         let stack = self
             .workbench
@@ -1380,6 +1433,15 @@ impl MaterialLayerStackPanel {
                 layer.medium_absorption[2],
                 layer.medium_thickness,
             ));
+            // The step affordance is part of the row, not a separate legend:
+            // the scattering value and the `[+/-]` hint are appended after the
+            // historic prefix so every previously pinned row stays a prefix of
+            // what the panel prints.
+            let row = lines.last_mut().expect("row was just pushed");
+            row.push_str(&format!(
+                " scattering={:.3} {MEDIUM_EDIT_HINT}",
+                layer.medium_scattering.unwrap_or(0.0),
+            ));
         }
         let bridge = self
             .layer_stack()
@@ -1408,6 +1470,240 @@ impl MaterialLayerStackPanel {
             Err(error) => lines.push(format!("medium: unavailable ({error})")),
         }
         lines
+    }
+
+    /// Graph-view body: the program summary followed by the editing rows.
+    ///
+    /// The graph view exposes exactly two mutations — pick a layer, and move
+    /// the picked layer one position — and both go through the workbench.
+    /// Reordering keeps [`LayerIdentity`](prism_render_material_authoring::LayerIdentity)
+    /// with its layer, so a state binding recorded against a layer keeps
+    /// targeting that layer after the move instead of the old index.
+    fn graph_view_body(
+        &self,
+        view: &LayerStackWorkbenchView,
+        bindings: &mut Vec<(String, UiTrigger)>,
+    ) -> Element {
+        let mut body = Element::box_()
+            .style(
+                StyleProp::FlexDirection,
+                StyleValue::keyword(Keyword::Column),
+            )
+            .style(StyleProp::RowGap, StyleValue::px(4.0));
+        for row in self.graph_view_lines(view) {
+            body = body.child(Element::text(row));
+        }
+        let selected = view.selected_layer.as_deref();
+        body = body.child(Self::layer_pick_row(view, GRAPH_SELECT_PREFIX, bindings));
+        let mut move_row = Element::box_()
+            .style(StyleProp::FlexDirection, StyleValue::keyword(Keyword::Row))
+            .style(StyleProp::ColumnGap, StyleValue::px(6.0));
+        for (key, label, width) in [
+            (GRAPH_UP_KEY, "Move up", 76.0),
+            (GRAPH_DOWN_KEY, "Move down", 84.0),
+        ] {
+            move_row = move_row.child(button(key, label, width));
+            bindings.push((key.to_owned(), UiTrigger::Activate));
+        }
+        body = body.child(move_row);
+        body = body.child(Element::text(format!(
+            "graph edit: selected={}; a move keeps the layer identity and any binding on it",
+            selected.unwrap_or("none"),
+        )));
+        body
+    }
+
+    /// One pick row: a button per layer, bound to `prism:…:select:<id>`.
+    fn layer_pick_row(
+        view: &LayerStackWorkbenchView,
+        prefix: &str,
+        bindings: &mut Vec<(String, UiTrigger)>,
+    ) -> Element {
+        let selected = view.selected_layer.as_deref();
+        let mut row = Element::box_()
+            .style(StyleProp::FlexDirection, StyleValue::keyword(Keyword::Row))
+            .style(StyleProp::ColumnGap, StyleValue::px(6.0));
+        for layer in &view.layers {
+            let key = format!("{prefix}{}", layer.id);
+            let marker = if selected == Some(layer.id.as_str()) {
+                "[*]"
+            } else {
+                "[ ]"
+            };
+            row = row.child(button(&key, &format!("{marker} {}", layer.id), 120.0));
+            bindings.push((key, UiTrigger::Activate));
+        }
+        row
+    }
+
+    /// Medium-view body: the bridged medium summary plus the step rows.
+    ///
+    /// Every step edits the selected layer's medium through the workbench, so
+    /// it bumps the revision, marks the stack dirty, stales a recorded
+    /// validation and is undoable. Scattering steps down to zero remove the
+    /// authored scattering entirely, which restores the absorption-only
+    /// program hash.
+    fn medium_view_body(
+        &self,
+        view: &LayerStackWorkbenchView,
+        bindings: &mut Vec<(String, UiTrigger)>,
+    ) -> Element {
+        let mut body = Element::box_()
+            .style(
+                StyleProp::FlexDirection,
+                StyleValue::keyword(Keyword::Column),
+            )
+            .style(StyleProp::RowGap, StyleValue::px(4.0));
+        for row in self.medium_view_lines(view) {
+            body = body.child(Element::text(row));
+        }
+        let selected = view.selected_layer.as_deref().unwrap_or("none");
+        body = body.child(Element::text(format!(
+            "medium edit: selected={selected} (steps apply to the selected layer; \
+             {MEDIUM_EDIT_HINT} marks the editable numbers)"
+        )));
+        body = body.child(Self::layer_pick_row(view, MEDIUM_SELECT_PREFIX, bindings));
+        let mut step_row = Element::box_()
+            .style(StyleProp::FlexDirection, StyleValue::keyword(Keyword::Row))
+            .style(StyleProp::ColumnGap, StyleValue::px(6.0));
+        for (key, label, width) in [
+            (MEDIUM_SCATTERING_DOWN_KEY, "Scatter -", 84.0),
+            (MEDIUM_SCATTERING_UP_KEY, "Scatter +", 84.0),
+            (MEDIUM_ABSORPTION_DOWN_KEY, "Absorb -", 84.0),
+            (MEDIUM_ABSORPTION_UP_KEY, "Absorb +", 84.0),
+            (MEDIUM_THICKNESS_DOWN_KEY, "Thick -", 76.0),
+            (MEDIUM_THICKNESS_UP_KEY, "Thick +", 76.0),
+        ] {
+            step_row = step_row.child(button(key, label, width));
+            bindings.push((key.to_owned(), UiTrigger::Activate));
+        }
+        body.child(step_row)
+    }
+
+    /// Layer the medium and graph edit rows act on, if one is selected.
+    fn selected_layer_id(&self) -> Option<String> {
+        self.workbench
+            .view(&self.profile)
+            .ok()
+            .and_then(|view| view.selected_layer)
+    }
+
+    /// Steps the selected layer's isotropic scattering strength.
+    ///
+    /// A step to zero clears the authored scattering instead of writing a zero
+    /// input, so the lowered program returns to the exact absorption-only hash.
+    fn step_medium_scattering(&mut self, delta: f32) -> Result<(), String> {
+        let Some(id) = self.selected_layer_id() else {
+            self.status = "error: select a layer before stepping its medium".to_owned();
+            return Ok(());
+        };
+        let current = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?
+            .layer(&id)
+            .map_err(|error| error.to_string())?
+            .medium_scattering()
+            .map_or(0.0, |scattering| scattering.sigma_s());
+        let next = (((current + delta).clamp(0.0, MEDIUM_SCATTERING_MAX)) * MEDIUM_STEP_SCALE)
+            .round()
+            / MEDIUM_STEP_SCALE;
+        if (next - current).abs() <= f32::EPSILON {
+            self.status = format!(
+                "error: medium scattering of layer {id} is already {current:.3}",
+            );
+            return Ok(());
+        }
+        let scattering = if next == 0.0 {
+            None
+        } else {
+            Some(
+                MediumScattering::isotropic(next)
+                    .map_err(|reason| format!("invalid medium scattering: {reason:?}"))?,
+            )
+        };
+        self.workbench
+            .set_medium_scattering(&id, scattering)
+            .map_err(|error| error.to_string())?;
+        self.status = format!("updated medium scattering of layer {id} to {next:.3}");
+        Ok(())
+    }
+
+    /// Steps all three absorption coefficients of the selected medium together.
+    ///
+    /// The channels move in lockstep so the authored colour keeps its hue; the
+    /// clamp is applied per channel because a channel that already sits at the
+    /// maximum must not drag the others back down.
+    fn step_medium_absorption(&mut self, delta: f32) -> Result<(), String> {
+        let Some(id) = self.selected_layer_id() else {
+            self.status = "error: select a layer before stepping its medium".to_owned();
+            return Ok(());
+        };
+        let (current, _) = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?
+            .layer(&id)
+            .map_err(|error| error.to_string())?
+            .medium();
+        let mut next = [0.0f32; 3];
+        for (slot, value) in next.iter_mut().zip(current) {
+            *slot = (((value + delta).clamp(0.0, MEDIUM_ABSORPTION_MAX)) * MEDIUM_STEP_SCALE).round()
+                / MEDIUM_STEP_SCALE;
+        }
+        if next == current {
+            self.status = format!(
+                "error: medium absorption of layer {id} is already \
+                 [{:.3},{:.3},{:.3}]",
+                current[0], current[1], current[2],
+            );
+            return Ok(());
+        }
+        self.workbench
+            .set_parameter(
+                &id,
+                LayerParameter::MediumAbsorption,
+                LayerParameterValue::Color(next),
+            )
+            .map_err(|error| error.to_string())?;
+        self.status = format!(
+            "updated medium absorption of layer {id} to [{:.3},{:.3},{:.3}]",
+            next[0], next[1], next[2],
+        );
+        Ok(())
+    }
+
+    /// Steps the selected layer's medium thickness.
+    fn step_medium_thickness(&mut self, delta: f32) -> Result<(), String> {
+        let Some(id) = self.selected_layer_id() else {
+            self.status = "error: select a layer before stepping its medium".to_owned();
+            return Ok(());
+        };
+        let (_, current) = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?
+            .layer(&id)
+            .map_err(|error| error.to_string())?
+            .medium();
+        let next = (((current + delta).clamp(0.0, MEDIUM_THICKNESS_MAX)) * MEDIUM_STEP_SCALE)
+            .round()
+            / MEDIUM_STEP_SCALE;
+        if (next - current).abs() <= f32::EPSILON {
+            self.status = format!(
+                "error: medium thickness of layer {id} is already {current:.3}",
+            );
+            return Ok(());
+        }
+        self.workbench
+            .set_parameter(
+                &id,
+                LayerParameter::MediumThickness,
+                LayerParameterValue::Scalar(next),
+            )
+            .map_err(|error| error.to_string())?;
+        self.status = format!("updated medium thickness of layer {id} to {next:.3}");
+        Ok(())
     }
 }
 
@@ -1482,15 +1778,12 @@ impl DesktopPanel for MaterialLayerStackPanel {
         // layer rows already fill.
         let summary = match self.view {
             MaterialPanelView::Layers => None,
-            MaterialPanelView::Graph => Some(self.graph_view_lines(&view)),
-            MaterialPanelView::Medium => Some(self.medium_view_lines(&view)),
+            MaterialPanelView::Graph => Some(self.graph_view_body(&view, &mut bindings)),
+            MaterialPanelView::Medium => Some(self.medium_view_body(&view, &mut bindings)),
         };
-        if let Some(rows) = summary {
-            for row in rows {
-                root = root.child(Element::text(row));
-            }
+        if let Some(body) = summary {
             return Ok(DesktopPanelView {
-                element: root,
+                element: root.child(body),
                 bindings,
             });
         }
@@ -1961,6 +2254,15 @@ impl DesktopPanel for MaterialLayerStackPanel {
             StateAdd,
             StateClear,
             View(MaterialPanelView),
+            PickLayer(String),
+            GraphUp,
+            GraphDown,
+            MediumScatteringUp,
+            MediumScatteringDown,
+            MediumAbsorptionUp,
+            MediumAbsorptionDown,
+            MediumThicknessUp,
+            MediumThicknessDown,
         }
         let action = match target {
             INSERT_TOP_KEY => Action::InsertTop,
@@ -1984,8 +2286,24 @@ impl DesktopPanel for MaterialLayerStackPanel {
             STATE_TIME_KEY => Action::StateTime,
             STATE_BINDING_ADD_KEY => Action::StateAdd,
             STATE_BINDING_CLEAR_KEY => Action::StateClear,
+            GRAPH_UP_KEY => Action::GraphUp,
+            GRAPH_DOWN_KEY => Action::GraphDown,
+            MEDIUM_SCATTERING_UP_KEY => Action::MediumScatteringUp,
+            MEDIUM_SCATTERING_DOWN_KEY => Action::MediumScatteringDown,
+            MEDIUM_ABSORPTION_UP_KEY => Action::MediumAbsorptionUp,
+            MEDIUM_ABSORPTION_DOWN_KEY => Action::MediumAbsorptionDown,
+            MEDIUM_THICKNESS_UP_KEY => Action::MediumThicknessUp,
+            MEDIUM_THICKNESS_DOWN_KEY => Action::MediumThicknessDown,
             _ => {
-                if let Some(rest) = target.strip_prefix(PUBLISH_DIR_PREFIX) {
+                if let Some(id) = target
+                    .strip_prefix(GRAPH_SELECT_PREFIX)
+                    .or_else(|| target.strip_prefix(MEDIUM_SELECT_PREFIX))
+                {
+                    if id.is_empty() {
+                        return Err(format!("unknown material panel target: {target}"));
+                    }
+                    Action::PickLayer(id.to_owned())
+                } else if let Some(rest) = target.strip_prefix(PUBLISH_DIR_PREFIX) {
                     if rest.is_empty() {
                         return Err(format!("unknown material panel target: {target}"));
                     }
@@ -2193,6 +2511,15 @@ impl DesktopPanel for MaterialLayerStackPanel {
                 self.view = view;
                 Ok(())
             }
+            Action::PickLayer(id) => self.select(&id),
+            Action::GraphUp => self.graph_move(true),
+            Action::GraphDown => self.graph_move(false),
+            Action::MediumScatteringUp => self.step_medium_scattering(MEDIUM_STEP),
+            Action::MediumScatteringDown => self.step_medium_scattering(-MEDIUM_STEP),
+            Action::MediumAbsorptionUp => self.step_medium_absorption(MEDIUM_STEP),
+            Action::MediumAbsorptionDown => self.step_medium_absorption(-MEDIUM_STEP),
+            Action::MediumThicknessUp => self.step_medium_thickness(MEDIUM_STEP),
+            Action::MediumThicknessDown => self.step_medium_thickness(-MEDIUM_STEP),
             Action::Parameter { .. } | Action::SubstrateSchema | Action::SubstrateHash => Ok(()),
             Action::ExteriorField(_) => Ok(()),
             Action::StateTime => Ok(()),

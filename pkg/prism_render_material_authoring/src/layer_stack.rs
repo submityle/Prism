@@ -1452,70 +1452,83 @@ impl LayerStack {
             if layer.identity.get() != u64::try_from(index + 1).unwrap_or(u64::MAX) {
                 attributes.insert("id".to_owned(), layer.identity.get().to_string());
             }
+            let mut inputs = vec![
+                typed_input(
+                    "surface_schema",
+                    "string",
+                    layer.surface().schema().get().to_string(),
+                )?,
+                typed_input(
+                    "surface_content_hash",
+                    "string",
+                    layer.surface().content_hash().to_string(),
+                )?,
+                typed_input("interface_eta_a", "float", eta_a.to_string())?,
+                typed_input("interface_eta_b", "float", eta_b.to_string())?,
+                typed_input(
+                    "interface_roughness",
+                    "float",
+                    layer.interface_roughness().to_string(),
+                )?,
+                typed_input(
+                    "normal_variance",
+                    "float",
+                    layer.interface_normal_variance().to_string(),
+                )?,
+                // Static interface anisotropy. Always written so a
+                // round-trip is lossless even at the isotropic default.
+                typed_input(
+                    "interface_anisotropy",
+                    "float",
+                    layer.interface_anisotropy().to_string(),
+                )?,
+                typed_input(
+                    "interface_rotation",
+                    "float",
+                    layer.interface_rotation().to_string(),
+                )?,
+                // Static thin film. Both inputs are always written so a
+                // round-trip is lossless even while no film is authored; a
+                // thickness of `0` removes the film.
+                typed_input("film_ior", "float", layer.film_ior().to_string())?,
+                typed_input(
+                    "film_thickness",
+                    "float",
+                    layer.film_thickness_nm().to_string(),
+                )?,
+                // Static glint mixture. Both inputs are always written so a
+                // round-trip is lossless even at the glint-free defaults.
+                typed_input(
+                    "glint_density",
+                    "float",
+                    layer.glint_density().to_string(),
+                )?,
+                typed_input("glint_scale", "float", layer.glint_scale().to_string())?,
+                typed_input(
+                    "medium_absorption",
+                    "color3",
+                    format!("{}, {}, {}", absorption[0], absorption[1], absorption[2]),
+                )?,
+                typed_input("medium_thickness", "float", thickness.to_string())?,
+            ];
+            // Scattering is the one medium field outside the frozen authored
+            // parameter set. It is written only when a layer actually
+            // scatters, so a scatter-free layer keeps the exact bytes it had
+            // before scattering existed; `sigma_s == 0` normalizes to "absent"
+            // in the model and is therefore never written.
+            if let Some(scattering) = layer.medium_scattering() {
+                inputs.push(typed_input(
+                    "medium_scattering",
+                    "float",
+                    scattering.sigma_s().to_string(),
+                )?);
+            }
             children.push(DocumentElement {
                 category: LAYER_CATEGORY.to_owned(),
                 name: Some(layer.id.clone()),
                 value: None,
                 attributes,
-                inputs: vec![
-                    typed_input(
-                        "surface_schema",
-                        "string",
-                        layer.surface().schema().get().to_string(),
-                    )?,
-                    typed_input(
-                        "surface_content_hash",
-                        "string",
-                        layer.surface().content_hash().to_string(),
-                    )?,
-                    typed_input("interface_eta_a", "float", eta_a.to_string())?,
-                    typed_input("interface_eta_b", "float", eta_b.to_string())?,
-                    typed_input(
-                        "interface_roughness",
-                        "float",
-                        layer.interface_roughness().to_string(),
-                    )?,
-                    typed_input(
-                        "normal_variance",
-                        "float",
-                        layer.interface_normal_variance().to_string(),
-                    )?,
-                    // Static interface anisotropy. Always written so a
-                    // round-trip is lossless even at the isotropic default.
-                    typed_input(
-                        "interface_anisotropy",
-                        "float",
-                        layer.interface_anisotropy().to_string(),
-                    )?,
-                    typed_input(
-                        "interface_rotation",
-                        "float",
-                        layer.interface_rotation().to_string(),
-                    )?,
-                    // Static thin film. Both inputs are always written so a
-                    // round-trip is lossless even while no film is authored; a
-                    // thickness of `0` removes the film.
-                    typed_input("film_ior", "float", layer.film_ior().to_string())?,
-                    typed_input(
-                        "film_thickness",
-                        "float",
-                        layer.film_thickness_nm().to_string(),
-                    )?,
-                    // Static glint mixture. Both inputs are always written so a
-                    // round-trip is lossless even at the glint-free defaults.
-                    typed_input(
-                        "glint_density",
-                        "float",
-                        layer.glint_density().to_string(),
-                    )?,
-                    typed_input("glint_scale", "float", layer.glint_scale().to_string())?,
-                    typed_input(
-                        "medium_absorption",
-                        "color3",
-                        format!("{}, {}, {}", absorption[0], absorption[1], absorption[2]),
-                    )?,
-                    typed_input("medium_thickness", "float", thickness.to_string())?,
-                ],
+                inputs,
                 outputs: Vec::new(),
                 children: Vec::new(),
                 text: None,
@@ -1800,6 +1813,25 @@ impl LayerStack {
                 child_inputs.take("medium_thickness", "float")?,
                 "medium_thickness",
             )?;
+            // Optional isotropic medium scattering. A document written before
+            // scattering existed carries no such input and reads back as the
+            // absorption-only medium, which keeps its exact program hash.
+            let medium_scattering =
+                match child_inputs.take_optional("medium_scattering", "float")? {
+                    Some(raw) => {
+                        let sigma_s = raw.parse::<f32>().map_err(|_| {
+                            LayerStackError::MalformedDocument {
+                                reason: "input 'medium_scattering' must be a float".to_owned(),
+                            }
+                        })?;
+                        Some(MediumScattering::isotropic(sigma_s).map_err(|reason| {
+                            LayerStackError::MalformedDocument {
+                                reason: format!("input 'medium_scattering' is invalid: {reason:?}"),
+                            }
+                        })?)
+                    }
+                    None => None,
+                };
             child_inputs.finish()?;
             let surface = SurfaceIdentity::new(schema, hash).map_err(|error| {
                 LayerStackError::MalformedDocument {
@@ -1839,6 +1871,9 @@ impl LayerStack {
                 LayerParameter::GlintScale,
                 LayerParameterValue::Scalar(glint_scale),
             )?;
+            // Scattering is not a parameter; the setter normalizes `sigma_s ==
+            // 0` to `None` so a zeroed input reads back as no scattering.
+            layer.set_medium_scattering(medium_scattering);
             // A document without `id` attributes is numbered by parse order,
             // so the first child is `L1`. An explicit `id` overrides that
             // synthetic value, which is what lets a reordered or edited

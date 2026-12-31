@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use prism_render_material::instance::{
     InstanceColorSpace, InstanceInvalidation, InstanceUnit, InstanceValueRange,
 };
+use prism_render_material::optical::{MediumModel, MediumScattering};
 use prism_render_material::spectral::FilmSpectrum;
 use prism_render_material::{ClosureSchemaId, OpticalBudget, OpticalNodeId, OpticalOp};
 use prism_render_material_authoring::compile_report::{
@@ -3501,4 +3502,270 @@ fn xml_layer_identity_attribute_is_strict() {
         "{error:?}"
     );
     assert!(error.to_string().contains("hue"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// Single-scatter media (L26).
+//
+// `MediumScattering` is deliberately not a `LayerParameter`: the authored
+// parameter set is frozen, so scattering travels as an optional per-layer input
+// that is written only when it is non-zero. These tests pin the three things
+// that contract depends on: the input round-trips, the lowered program is the
+// same in both directions, and sigma_s == 0 leaves no trace at all.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn medium_scattering_round_trips_and_keeps_the_lowered_program() {
+    let mut stack = two_layer_stack();
+    let profile = capable_profile(&[4]);
+    assert_eq!(stack.medium_model(), MediumModel::AbsorptionOnly);
+
+    // A stack that authors no scattering writes no input at all.
+    let scatter_free_xml = stack.to_xml().unwrap();
+    assert!(
+        !scatter_free_xml.contains("medium_scattering"),
+        "a scatter-free stack must not grow a medium_scattering input: {scatter_free_xml}"
+    );
+    let parsed = LayerStack::from_xml(&scatter_free_xml).unwrap();
+    assert!(parsed.layer("coat").unwrap().medium_scattering().is_none());
+    assert_eq!(parsed.medium_model(), MediumModel::AbsorptionOnly);
+    assert_eq!(parsed, stack);
+
+    stack
+        .set_medium_scattering("coat", Some(MediumScattering::isotropic(0.35).unwrap()))
+        .unwrap();
+    assert_eq!(stack.medium_model(), MediumModel::SingleScatter);
+    assert_eq!(
+        stack
+            .layer("coat")
+            .unwrap()
+            .medium_scattering()
+            .unwrap()
+            .sigma_s(),
+        0.35
+    );
+    assert!(stack.layer("base").unwrap().medium_scattering().is_none());
+    // The absorption and thickness of the layer are untouched by scattering.
+    assert_eq!(stack.layer("coat").unwrap().medium(), ([0.1, 0.2, 0.3], 0.25));
+
+    let in_memory = stack.preview(&profile);
+    let in_memory_hash = in_memory.report.topology_hash.expect("admitted stack");
+    let scatter_free_hash = LayerStack::from_xml(&scatter_free_xml)
+        .unwrap()
+        .preview(&profile)
+        .report
+        .topology_hash
+        .expect("admitted stack");
+    assert_ne!(
+        in_memory_hash, scatter_free_hash,
+        "authored scattering must change the lowered program"
+    );
+
+    let xml = stack.to_xml().unwrap();
+    assert!(
+        xml.contains("<input name=\"medium_scattering\" type=\"float\" value=\"0.35\" />"),
+        "{xml}"
+    );
+    let restored = LayerStack::from_xml(&xml).unwrap();
+    assert_eq!(restored.medium_model(), MediumModel::SingleScatter);
+    assert_eq!(
+        restored
+            .layer("coat")
+            .unwrap()
+            .medium_scattering()
+            .unwrap()
+            .sigma_s(),
+        0.35
+    );
+    assert!(restored.layer("base").unwrap().medium_scattering().is_none());
+    // The parsed stack lowers to the very same program as the authored one.
+    assert_eq!(
+        restored.preview(&profile).report.topology_hash.unwrap(),
+        in_memory_hash
+    );
+    // Serialization stays canonical and deterministic.
+    assert_eq!(restored, stack);
+    assert_eq!(restored.to_xml().unwrap(), xml);
+}
+
+#[test]
+fn zero_medium_scattering_removes_the_input_and_restores_the_program_hash() {
+    let mut stack = two_layer_stack();
+    let profile = capable_profile(&[4]);
+    let baseline = stack.preview(&profile).report.topology_hash.unwrap();
+
+    stack
+        .set_medium_scattering("coat", Some(MediumScattering::isotropic(0.4).unwrap()))
+        .unwrap();
+    assert!(stack.to_xml().unwrap().contains("medium_scattering"));
+
+    // An explicit zero normalizes to "no scattering": no input is written.
+    stack
+        .set_medium_scattering("coat", Some(MediumScattering::isotropic(0.0).unwrap()))
+        .unwrap();
+    assert!(stack.layer("coat").unwrap().medium_scattering().is_none());
+    assert_eq!(stack.medium_model(), MediumModel::AbsorptionOnly);
+    assert!(!stack.to_xml().unwrap().contains("medium_scattering"));
+
+    // Authoring scattering again and removing it returns the exact program.
+    stack
+        .set_medium_scattering("coat", Some(MediumScattering::isotropic(0.4).unwrap()))
+        .unwrap();
+    let scattered = stack.preview(&profile).report.topology_hash.unwrap();
+    assert_ne!(scattered, baseline);
+    stack.set_medium_scattering("coat", None).unwrap();
+    assert_eq!(
+        stack.preview(&profile).report.topology_hash.unwrap(),
+        baseline,
+        "removing scattering must restore the bit-identical absorption-only program"
+    );
+    assert_eq!(
+        stack.to_xml().unwrap().contains("medium_scattering"),
+        false
+    );
+    // The whole stack is byte-identical to the never-scattered one.
+    assert_eq!(stack, two_layer_stack());
+}
+
+#[test]
+fn medium_scattering_input_rejects_malformed_values() {
+    let valid_substrate = "<input name=\"substrate_schema\" type=\"string\" value=\"4\" /><input name=\"substrate_content_hash\" type=\"string\" value=\"10\" />";
+    let layer_with = |scattering: &str| {
+        format!(
+            "<prism_layer name=\"coat\"><input name=\"surface_schema\" type=\"string\" value=\"4\" /><input name=\"surface_content_hash\" type=\"string\" value=\"11\" /><input name=\"interface_eta_a\" type=\"float\" value=\"1\" /><input name=\"interface_eta_b\" type=\"float\" value=\"1.5\" /><input name=\"medium_absorption\" type=\"color3\" value=\"0.1, 0.2, 0.3\" /><input name=\"medium_thickness\" type=\"float\" value=\"0.25\" />{scattering}</prism_layer>"
+        )
+    };
+    let malformed = |scattering: &str, fragment: &str| {
+        let xml = stack_body(&format!("{valid_substrate}{}", layer_with(scattering)));
+        let error = LayerStack::from_xml(&xml).unwrap_err();
+        assert!(
+            matches!(error, LayerStackError::MalformedDocument { .. }),
+            "expected MalformedDocument for '{scattering}', got {error:?}"
+        );
+        let text = error.to_string();
+        assert!(text.contains(fragment), "unexpected error text: {text}");
+    };
+
+    // The shared XML reader rejects non-numeric floats before the stack ever
+    // sees them, so that failure is an `InvalidXml` rather than a malformed
+    // layer stack.
+    let non_numeric = LayerStack::from_xml(&stack_body(&format!(
+        "{valid_substrate}{}",
+        layer_with("<input name=\"medium_scattering\" type=\"float\" value=\"abc\" />")
+    )))
+    .unwrap_err();
+    assert!(
+        matches!(non_numeric, LayerStackError::InvalidXml(_)),
+        "unexpected error {non_numeric:?}"
+    );
+    assert!(non_numeric.to_string().contains("abc"), "{non_numeric}");
+
+    // Negative and non-finite values are refused by the scattering type itself,
+    // so they surface as a malformed document that names the input.
+    malformed(
+        "<input name=\"medium_scattering\" type=\"float\" value=\"-0.5\" />",
+        "medium_scattering",
+    );
+    malformed(
+        "<input name=\"medium_scattering\" type=\"float\" value=\"-0.5\" />",
+        "medium_scattering",
+    );
+    let non_finite = LayerStack::from_xml(&stack_body(&format!(
+        "{valid_substrate}{}",
+        layer_with("<input name=\"medium_scattering\" type=\"float\" value=\"NaN\" />")
+    )))
+    .unwrap_err();
+    assert!(
+        matches!(non_finite, LayerStackError::InvalidXml(_)),
+        "unexpected error {non_finite:?}"
+    );
+    // The input contract is strict about its type as well.
+    malformed(
+        "<input name=\"medium_scattering\" type=\"color3\" value=\"0.1, 0.2, 0.3\" />",
+        "medium_scattering",
+    );
+
+    // A zero value is accepted and means "no scattering".
+    let xml = stack_body(&format!(
+        "{valid_substrate}{}",
+        layer_with("<input name=\"medium_scattering\" type=\"float\" value=\"0\" />")
+    ));
+    let parsed = LayerStack::from_xml(&xml).unwrap();
+    assert!(parsed.layer("coat").unwrap().medium_scattering().is_none());
+    assert_eq!(parsed.medium_model(), MediumModel::AbsorptionOnly);
+}
+
+#[test]
+fn medium_scattering_edit_bumps_the_revision_and_survives_the_document() {
+    let mut workbench = LayerStackWorkbench::from_layer_stack(two_layer_stack()).unwrap();
+    let profile = capable_profile(&[4]);
+    let baseline = workbench.revision();
+    let baseline_hash = workbench
+        .preview(&profile)
+        .unwrap()
+        .report
+        .topology_hash
+        .expect("admitted stack");
+    assert!(!workbench.is_dirty());
+
+    workbench
+        .set_medium_scattering("coat", Some(MediumScattering::isotropic(0.5).unwrap()))
+        .unwrap();
+    assert_eq!(workbench.revision(), baseline + 1);
+    assert!(workbench.is_dirty());
+    assert_eq!(workbench.layer_stack().unwrap().medium_model(), MediumModel::SingleScatter);
+    let scattered_hash = workbench
+        .preview(&profile)
+        .unwrap()
+        .report
+        .topology_hash
+        .expect("admitted scatter stack");
+    assert_ne!(scattered_hash, baseline_hash);
+
+    // The edit lives in the document, so a full export/import keeps it.
+    let exported = workbench.export();
+    assert!(exported.contains("medium_scattering"), "{exported}");
+    let restored = LayerStackWorkbench::from_document(parse_materialx(&exported).unwrap())
+        .expect("reimported workbench");
+    assert_eq!(restored.layer_stack().unwrap().medium_model(), MediumModel::SingleScatter);
+    assert_eq!(
+        restored
+            .layer_stack()
+            .unwrap()
+            .layer("coat")
+            .unwrap()
+            .medium_scattering()
+            .unwrap()
+            .sigma_s(),
+        0.5
+    );
+    assert_eq!(
+        restored
+            .preview(&profile)
+            .unwrap()
+            .report
+            .topology_hash
+            .expect("admitted reimported stack"),
+        scattered_hash
+    );
+
+    // Undo removes the authored scattering and restores the program.
+    assert!(workbench.undo().unwrap());
+    assert!(workbench
+        .layer_stack()
+        .unwrap()
+        .layer("coat")
+        .unwrap()
+        .medium_scattering()
+        .is_none());
+    assert_eq!(workbench.layer_stack().unwrap().medium_model(), MediumModel::AbsorptionOnly);
+    assert_eq!(
+        workbench
+            .preview(&profile)
+            .unwrap()
+            .report
+            .topology_hash
+            .expect("admitted undo stack"),
+        baseline_hash
+    );
 }

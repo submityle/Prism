@@ -50,6 +50,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use prism_render_material::optical::MediumScattering;
 use prism_render_material::spectral::FilmSpectrum;
 use prism_render_shading::layered::LayeredSurfaceProvider;
 
@@ -562,6 +563,24 @@ impl LayerStackWorkbench {
         self.apply_edit(LayerStackEdit::SetFilmSpectrum { spectrum })
     }
 
+    /// Sets or clears the isotropic single-scatter strength of one medium.
+    ///
+    /// The edit is a normal stack edit: it bumps the revision, clears redo,
+    /// enters the undo history and marks a recorded validation stale. Passing
+    /// `None` — or a `Some` value whose `sigma_s` is zero, which the layer
+    /// normalizes — removes the authored input and restores the bit-identical
+    /// absorption-only optical program.
+    pub fn set_medium_scattering(
+        &mut self,
+        layer_id: &str,
+        scattering: Option<MediumScattering>,
+    ) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::SetMediumScattering {
+            layer: layer_id.to_owned(),
+            scattering,
+        })
+    }
+
     /// Loads a built-in AAA preset, replacing the whole stack.
     ///
     /// The load is one normal stack edit: it bumps the revision, clears redo,
@@ -931,6 +950,7 @@ impl LayerStackWorkbench {
             interface_normal_variance: layer.interface_normal_variance(),
             medium_absorption,
             medium_thickness,
+            medium_scattering: layer.medium_scattering().map(|scattering| scattering.sigma_s()),
             parameters,
             dynamic_override_names: overrides,
         })
@@ -1126,6 +1146,12 @@ pub struct LayerStackWorkbenchLayer {
     pub medium_absorption: [f32; 3],
     /// Homogeneous medium thickness in scene units.
     pub medium_thickness: f32,
+    /// Isotropic single-scatter strength of the layer medium, when authored.
+    ///
+    /// `None` is the absorption-only medium; a value of `0.0` is normalized to
+    /// `None` by [`LayerSpec::set_medium_scattering`] and is therefore never
+    /// observable here.
+    pub medium_scattering: Option<f32>,
     /// All eight parameters in declaration order with their descriptors.
     pub parameters: Vec<LayerStackWorkbenchParameter>,
     /// Runtime override names for dynamic parameters, or `None` when lowering

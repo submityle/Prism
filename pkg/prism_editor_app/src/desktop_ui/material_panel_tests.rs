@@ -1,14 +1,15 @@
 //! Headless behavior of the native material layer-stack panel.
 use super::*;
 use crate::desktop_ui::material_panel::{
-    MaterialPanelView, STATE_BINDING_ROUGHNESS_RANGE, STATE_TIME_MAX_MS,
+    MaterialPanelView, MEDIUM_ABSORPTION_MAX, MEDIUM_EDIT_HINT, MEDIUM_SCATTERING_MAX, MEDIUM_STEP,
+    MEDIUM_THICKNESS_MAX, STATE_BINDING_ROUGHNESS_RANGE, STATE_TIME_MAX_MS,
 };
 use prism_render_material::state_graph::MaterialStateKind;
 use prism_render_material::{ClosureSchemaId, OpticalBudget, OpticalOp};
 use prism_render_material_authoring::compile_report::{CompileCapability, CompileReportProfile};
 use prism_render_material_authoring::{
     LayerParameter, LayerParameterValue, LayerSpec, LayerStack, LayerStackWorkbench,
-    StateBindingPrecedence, SurfaceIdentity,
+    StateBindingPrecedence, SurfaceIdentity, sample_and_apply,
 };
 use prism_ui::{Element, Key};
 use std::collections::BTreeSet;
@@ -2343,4 +2344,538 @@ fn material_panel_every_view_binds_only_rendered_keys() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Editable graph and medium views (L26).
+//
+// Both views used to be read-only projections. They now expose a small, closed
+// set of mutations — pick a layer, move it, step a medium value — and every one
+// of them goes through the workbench/session edit flow, so revision, dirty
+// fence, validation staleness and undo history behave exactly like the layer
+// rows of the authoring view.
+// ---------------------------------------------------------------------------
+
+/// Selects a layer through the same action the layer rows use.
+fn select_layer(panel: &mut MaterialLayerStackPanel, id: &str) {
+    panel
+        .event(&format!("material:layer:{id}"), &UiEvent::Activate)
+        .unwrap();
+}
+
+/// Authored isotropic scattering strength of one layer, if any.
+fn medium_scattering_of(panel: &MaterialLayerStackPanel, id: &str) -> Option<f32> {
+    panel
+        .layer_stack()
+        .expect("layer stack")
+        .layer(id)
+        .expect("layer")
+        .medium_scattering()
+        .map(|scattering| scattering.sigma_s())
+}
+
+/// Authored absorption triple and thickness of one layer.
+fn medium_of(panel: &MaterialLayerStackPanel, id: &str) -> ([f32; 3], f32) {
+    panel
+        .layer_stack()
+        .expect("layer stack")
+        .layer(id)
+        .expect("layer")
+        .medium()
+}
+
+/// Admitted optical program hash, which is the byte-fidelity contract.
+fn program_hash(panel: &MaterialLayerStackPanel) -> u64 {
+    panel
+        .preview()
+        .expect("preview")
+        .program
+        .as_ref()
+        .expect("admitted program")
+        .hash()
+        .get()
+}
+
+#[test]
+fn material_panel_medium_scattering_step_bumps_revision_and_undoes() {
+    let mut panel = panel();
+    panel.set_validation_options(white_bounded_options());
+    panel
+        .event("material:validate", &UiEvent::Activate)
+        .unwrap();
+    assert!(panel.validation().is_some());
+    assert!(!panel.validation_is_stale());
+    select_layer(&mut panel, "coat");
+
+    panel
+        .event("material:view:medium:scattering:up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.workbench().revision(), 1);
+    assert!(panel.workbench().is_dirty());
+    // A previously recorded validation is now stale but not re-run.
+    assert!(panel.validation_is_stale());
+    assert_eq!(medium_scattering_of(&panel, "coat"), Some(MEDIUM_STEP));
+    assert_eq!(medium_scattering_of(&panel, "base"), None);
+    assert_eq!(
+        panel.status(),
+        "updated medium scattering of layer coat to 0.050"
+    );
+
+    // The medium view is still the active projection after an edit.
+    assert_eq!(panel.view(), MaterialPanelView::Layers);
+    switch_to(&mut panel, MaterialPanelView::Medium);
+    let text = view_text(&panel.build().unwrap());
+    assert!(
+        text.contains(
+            "medium layer 0 coat: ior=1.500 absorption=[0.100,0.200,0.300] thickness=0.250 \
+             scattering=0.050 [+/-]"
+        ),
+        "{text}"
+    );
+
+    panel.event("material:undo", &UiEvent::Activate).unwrap();
+    assert_eq!(medium_scattering_of(&panel, "coat"), None);
+    assert_eq!(panel.workbench().revision(), 2);
+    assert_eq!(panel.view(), MaterialPanelView::Medium);
+    assert!(view_text(&panel.build().unwrap()).contains("scattering=0.000 [+/-]"));
+}
+
+#[test]
+fn material_panel_medium_scattering_clamps_and_restores_the_no_scattering_hash() {
+    let mut panel = panel();
+    select_layer(&mut panel, "coat");
+    let baseline = program_hash(&panel);
+
+    for _ in 0..80 {
+        panel
+            .event("material:view:medium:scattering:up", &UiEvent::Activate)
+            .unwrap();
+    }
+    assert_eq!(
+        medium_scattering_of(&panel, "coat"),
+        Some(MEDIUM_SCATTERING_MAX)
+    );
+    // Scattering really reaches the optical program.
+    assert_ne!(program_hash(&panel), baseline);
+
+    // A step at the clamp reports the bound and is not an edit.
+    let clamped_revision = panel.workbench().revision();
+    panel
+        .event("material:view:medium:scattering:up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.workbench().revision(), clamped_revision);
+    assert_eq!(
+        panel.status(),
+        "error: medium scattering of layer coat is already 4.000"
+    );
+
+    // Stepping back to zero removes the authored scattering entirely, so the
+    // lowered program returns to the exact absorption-only hash.
+    for _ in 0..80 {
+        panel
+            .event("material:view:medium:scattering:down", &UiEvent::Activate)
+            .unwrap();
+    }
+    assert_eq!(medium_scattering_of(&panel, "coat"), None);
+    assert_eq!(program_hash(&panel), baseline);
+    assert_eq!(
+        panel.status(),
+        "updated medium scattering of layer coat to 0.000"
+    );
+}
+
+#[test]
+fn material_panel_medium_absorption_steps_all_three_channels_and_clamps() {
+    let mut panel = panel();
+    select_layer(&mut panel, "coat");
+    let (before, _) = medium_of(&panel, "coat");
+    assert_eq!(before, [0.1, 0.2, 0.3]);
+
+    panel
+        .event("material:view:medium:absorption-up", &UiEvent::Activate)
+        .unwrap();
+    let (after, _) = medium_of(&panel, "coat");
+    for (next, previous) in after.iter().zip(before) {
+        assert!(
+            (next - previous - MEDIUM_STEP).abs() < 1.0e-3,
+            "{after:?} vs {before:?}"
+        );
+    }
+    // All three channels moved in a single edit.
+    assert_eq!(panel.workbench().revision(), 1);
+    assert_eq!(
+        panel.status(),
+        "updated medium absorption of layer coat to [0.150,0.250,0.350]"
+    );
+
+    // The other layer is untouched: steps only ever target the selection.
+    assert_eq!(medium_of(&panel, "base").0, [0.0, 0.0, 0.0]);
+
+    for _ in 0..2000 {
+        panel
+            .event("material:view:medium:absorption-up", &UiEvent::Activate)
+            .unwrap();
+    }
+    assert_eq!(medium_of(&panel, "coat").0, [MEDIUM_ABSORPTION_MAX; 3]);
+    let clamped_revision = panel.workbench().revision();
+    panel
+        .event("material:view:medium:absorption-up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.workbench().revision(), clamped_revision);
+    assert!(panel.status().starts_with(
+        "error: medium absorption of layer coat is already [64.000,64.000,64.000]"
+    ));
+
+    for _ in 0..2000 {
+        panel
+            .event("material:view:medium:absorption-down", &UiEvent::Activate)
+            .unwrap();
+    }
+    assert_eq!(medium_of(&panel, "coat").0, [0.0; 3]);
+    panel
+        .event("material:view:medium:absorption-down", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(
+        panel.status(),
+        "error: medium absorption of layer coat is already [0.000,0.000,0.000]"
+    );
+}
+
+#[test]
+fn material_panel_medium_thickness_steps_and_clamps() {
+    let mut panel = panel();
+    select_layer(&mut panel, "coat");
+
+    panel
+        .event("material:view:medium:thickness-up", &UiEvent::Activate)
+        .unwrap();
+    assert!((medium_of(&panel, "coat").1 - 0.3).abs() < 1.0e-4);
+    assert_eq!(panel.workbench().revision(), 1);
+    assert_eq!(
+        panel.status(),
+        "updated medium thickness of layer coat to 0.300"
+    );
+    assert_eq!(medium_of(&panel, "base").1, 0.0);
+
+    for _ in 0..2000 {
+        panel
+            .event("material:view:medium:thickness-up", &UiEvent::Activate)
+            .unwrap();
+    }
+    assert_eq!(medium_of(&panel, "coat").1, MEDIUM_THICKNESS_MAX);
+    let clamped_revision = panel.workbench().revision();
+    panel
+        .event("material:view:medium:thickness-up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.workbench().revision(), clamped_revision);
+    assert_eq!(
+        panel.status(),
+        "error: medium thickness of layer coat is already 100.000"
+    );
+
+    for _ in 0..2001 {
+        panel
+            .event("material:view:medium:thickness-down", &UiEvent::Activate)
+            .unwrap();
+    }
+    assert_eq!(medium_of(&panel, "coat").1, 0.0);
+    let floor_revision = panel.workbench().revision();
+    panel
+        .event("material:view:medium:thickness-down", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.workbench().revision(), floor_revision);
+    assert_eq!(
+        panel.status(),
+        "error: medium thickness of layer coat is already 0.000"
+    );
+}
+
+#[test]
+fn material_panel_medium_rows_advertise_the_step_affordance() {
+    let mut panel = panel();
+    switch_to(&mut panel, MaterialPanelView::Medium);
+    let view = panel.build().unwrap();
+    let text = view_text(&view);
+
+    // Every editable medium row carries the hint, so the affordance cannot
+    // silently disappear from the projection.
+    assert!(text.contains("scattering=0.000 [+/-]"), "{text}");
+    assert_eq!(
+        rows_mentioning(&text, "medium layer")
+            .into_iter()
+            .filter(|row| row.contains(MEDIUM_EDIT_HINT))
+            .count(),
+        2,
+        "{text}"
+    );
+    assert!(
+        text.contains("medium edit: selected=none (steps apply to the selected layer; [+/-] marks the editable numbers)"),
+        "{text}"
+    );
+    // A step without a selection reports it and edits nothing.
+    let revision = panel.workbench().revision();
+    panel
+        .event("material:view:medium:scattering:up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(
+        panel.status(),
+        "error: select a layer before stepping its medium"
+    );
+    assert_eq!(panel.workbench().revision(), revision);
+
+    // The six step keys are rendered and bound in this view.
+    let keys = snapshot_keys(&view);
+    for key in [
+        "material:view:medium:scattering:up",
+        "material:view:medium:scattering:down",
+        "material:view:medium:absorption-up",
+        "material:view:medium:absorption-down",
+        "material:view:medium:thickness-up",
+        "material:view:medium:thickness-down",
+        "material:view:medium:select:coat",
+        "material:view:medium:select:base",
+    ] {
+        assert!(keys.contains(key), "missing {key}: {keys:?}");
+    }
+}
+
+#[test]
+fn material_panel_graph_view_selects_and_reorders_keeping_identity() {
+    let mut panel = panel();
+    let coat_identity = panel
+        .layer_stack()
+        .unwrap()
+        .layer("coat")
+        .unwrap()
+        .identity();
+    switch_to(&mut panel, MaterialPanelView::Graph);
+
+    panel
+        .event("material:view:graph:select:coat", &UiEvent::Activate)
+        .unwrap();
+    let text = view_text(&panel.build().unwrap());
+    assert!(text.contains("graph edit: selected=coat"), "{text}");
+    assert!(text.contains("[*] coat"), "{text}");
+    assert!(text.contains("[ ] base"), "{text}");
+
+    panel
+        .event("material:view:graph:down", &UiEvent::Activate)
+        .unwrap();
+    let stack = panel.layer_stack().unwrap();
+    assert_eq!(stack.layer_index("coat"), Some(1));
+    assert_eq!(stack.layer_index("base"), Some(0));
+    // The identity follows the layer through the reorder (L22 guarantee).
+    assert_eq!(stack.layer("coat").unwrap().identity(), coat_identity);
+    assert_eq!(panel.status(), "moved layer coat to index 1");
+    assert_eq!(panel.workbench().revision(), 1);
+    // The view is presentation state and survives the edit.
+    assert_eq!(panel.view(), MaterialPanelView::Graph);
+
+    panel.event("material:undo", &UiEvent::Activate).unwrap();
+    let stack = panel.layer_stack().unwrap();
+    assert_eq!(stack.layer_index("coat"), Some(0));
+    assert_eq!(stack.layer("coat").unwrap().identity(), coat_identity);
+    assert_eq!(panel.view(), MaterialPanelView::Graph);
+}
+
+#[test]
+fn material_panel_graph_reorder_out_of_range_leaves_document_and_reports() {
+    let mut panel = panel();
+    switch_to(&mut panel, MaterialPanelView::Graph);
+
+    // No selection: reported, never an edit.
+    let revision = panel.workbench().revision();
+    panel
+        .event("material:view:graph:up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(
+        panel.status(),
+        "error: select a layer in the graph view before moving it"
+    );
+    assert_eq!(panel.workbench().revision(), revision);
+
+    panel
+        .event("material:view:graph:select:coat", &UiEvent::Activate)
+        .unwrap();
+    let before = format!("{:?}", panel.layer_stack().unwrap());
+    // `coat` is the top layer, so up is out of range.
+    panel
+        .event("material:view:graph:up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.status(), "error: layer coat is already at the top");
+    assert_eq!(panel.workbench().revision(), revision);
+    assert_eq!(format!("{:?}", panel.layer_stack().unwrap()), before);
+
+    // `base` is the bottom layer, so down is out of range.
+    panel
+        .event("material:view:graph:select:base", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:view:graph:down", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.status(), "error: layer base is already at the bottom");
+    assert_eq!(panel.workbench().revision(), revision);
+    assert_eq!(format!("{:?}", panel.layer_stack().unwrap()), before);
+}
+
+#[test]
+fn material_panel_graph_reorder_keeps_the_state_binding_on_its_layer() {
+    let mut panel = panel();
+    // Bind wetness to `coat`'s roughness while `coat` sits at index 0.
+    select_layer(&mut panel, "coat");
+    panel
+        .event("material:state:add", &UiEvent::Activate)
+        .unwrap();
+    let coat_identity = panel
+        .layer_stack()
+        .unwrap()
+        .layer("coat")
+        .unwrap()
+        .identity();
+    let binding = *panel.state_bindings().iter().next().expect("binding");
+    assert_eq!(binding.layer(), coat_identity);
+
+    switch_to(&mut panel, MaterialPanelView::Graph);
+    panel
+        .event("material:view:graph:select:coat", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:view:graph:down", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.layer_stack().unwrap().layer_index("coat"), Some(1));
+
+    // The binding still names the same identity, and the view resolves it to
+    // the new index rather than to whatever layer now sits at the old one.
+    assert_eq!(panel.state_bindings().iter().next().unwrap().layer(), coat_identity);
+    switch_to(&mut panel, MaterialPanelView::Layers);
+    let text = view_text(&panel.build().unwrap());
+    assert!(
+        text.contains(&format!(
+            "state binding wetness -> layer {coat_identity} (index 1) interface_roughness"
+        )),
+        "{text}"
+    );
+
+    // Sampling still drives the moved layer, not the layer that took its index.
+    let graph = panel.state_graph_mut().expect("state graph").clone();
+    let stack = panel.layer_stack().unwrap();
+    let applied = sample_and_apply(&stack, &graph, panel.state_bindings(), 1_000)
+        .expect("sample and apply");
+    assert!(
+        (applied.layer("coat").unwrap().interface_roughness()
+            - STATE_BINDING_ROUGHNESS_RANGE.1)
+            .abs()
+            < 1.0e-4,
+        "{}",
+        applied.layer("coat").unwrap().interface_roughness()
+    );
+    assert_eq!(applied.layer("base").unwrap().interface_roughness(), 0.0);
+}
+
+#[test]
+fn material_panel_view_survives_edit_and_undo() {
+    let mut panel = panel();
+    switch_to(&mut panel, MaterialPanelView::Medium);
+    panel
+        .event("material:view:medium:select:coat", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:view:medium:thickness-up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.view(), MaterialPanelView::Medium);
+    let edited = view_text(&panel.build().unwrap());
+    assert!(
+        edited.contains(
+            "medium layer 0 coat: ior=1.500 absorption=[0.100,0.200,0.300] thickness=0.300"
+        ),
+        "{edited}"
+    );
+    panel.event("material:undo", &UiEvent::Activate).unwrap();
+    assert_eq!(panel.view(), MaterialPanelView::Medium);
+    let undone = view_text(&panel.build().unwrap());
+    assert!(
+        undone.contains(
+            "medium layer 0 coat: ior=1.500 absorption=[0.100,0.200,0.300] thickness=0.250"
+        ),
+        "{undone}"
+    );
+
+    // The same holds for the graph view around a reorder.
+    switch_to(&mut panel, MaterialPanelView::Graph);
+    panel
+        .event("material:view:graph:select:coat", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:view:graph:down", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.view(), MaterialPanelView::Graph);
+    panel.event("material:undo", &UiEvent::Activate).unwrap();
+    assert_eq!(panel.view(), MaterialPanelView::Graph);
+}
+
+#[test]
+fn material_panel_graph_and_medium_edits_are_reachable_at_900px() {
+    let mut ui = ui();
+    ui.mount_native_panel("material", "Material", Box::new(panel()))
+        .unwrap();
+
+    // Graph view: every pick and move button is hit-testable and effective.
+    click(&mut ui, "material:view:graph");
+    click(&mut ui, "material:view:graph:select:coat");
+    click(&mut ui, "material:view:graph:down");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        assert_eq!(panel.view(), MaterialPanelView::Graph);
+        assert_eq!(panel.layer_stack().unwrap().layer_index("coat"), Some(1));
+        assert_eq!(panel.status(), "moved layer coat to index 1");
+    }
+    click(&mut ui, "material:view:graph:up");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        assert_eq!(panel.layer_stack().unwrap().layer_index("coat"), Some(0));
+    }
+
+    // Medium view: the pick row and all six steps are hit-testable and the
+    // clicks really edit the selected medium.
+    //
+    // Every read between clicks is immutable: `native_panel_mut` marks the
+    // panel stale, and the stale guard deliberately consumes the next click.
+    click(&mut ui, "material:view:medium");
+    click(&mut ui, "material:view:medium:select:coat");
+    click(&mut ui, "material:view:medium:thickness-up");
+    click(&mut ui, "material:view:medium:scattering:up");
+    click(&mut ui, "material:view:medium:absorption-up");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        assert_eq!(panel.view(), MaterialPanelView::Medium);
+        assert!((medium_of(panel, "coat").1 - 0.3).abs() < 1.0e-4);
+        assert_eq!(medium_scattering_of(panel, "coat"), Some(MEDIUM_STEP));
+        assert!((medium_of(panel, "coat").0[0] - 0.15).abs() < 1.0e-4);
+    }
+
+    // The down steps land too and bring the medium back to its authored state.
+    click(&mut ui, "material:view:medium:absorption-down");
+    click(&mut ui, "material:view:medium:scattering:down");
+    click(&mut ui, "material:view:medium:thickness-down");
+    {
+        let panel = ui
+            .native_panel::<MaterialLayerStackPanel>("material")
+            .unwrap();
+        assert_eq!(medium_scattering_of(panel, "coat"), None);
+        assert!((medium_of(panel, "coat").1 - 0.25).abs() < 1.0e-4);
+        assert!((medium_of(panel, "coat").0[0] - 0.1).abs() < 1.0e-4);
+    }
+
+    // The projected medium rows carry the edits and the edit affordance.
+    let panel = ui
+        .native_panel_mut::<MaterialLayerStackPanel>("material")
+        .unwrap();
+    let text = view_text(&panel.build().unwrap());
+    assert!(text.contains("thickness=0.250 scattering=0.000 [+/-]"), "{text}");
 }
