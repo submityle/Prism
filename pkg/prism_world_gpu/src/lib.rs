@@ -279,11 +279,17 @@ pub use terrain_cull::{
 
 #[cfg(feature = "planet_terrain_rhi")]
 pub use terrain_hzb::{
-    GpuTerrainHzbChain, TerrainHzbAdmission, TerrainHzbBudget, TerrainHzbChain, TerrainHzbCounters,
-    TerrainHzbError, TerrainHzbLayout, TerrainHzbReadback, TerrainHzbVerdict,
-    TERRAIN_HZB_ABI_VERSION, TERRAIN_HZB_CELL_WORDS, TERRAIN_HZB_DEPTH_FAR, TERRAIN_HZB_LAYOUT_ROW,
-    TERRAIN_HZB_MAX_CELLS, TERRAIN_HZB_MAX_LEVELS, TERRAIN_HZB_QUERY_CELLS,
-    TERRAIN_HZB_REDUCE_ENTRY, TERRAIN_HZB_WGSL, TERRAIN_HZB_WORD_BYTES, TERRAIN_HZB_WORKGROUP,
+    terrain_hzb_depth_sampling_from_target, terrain_hzb_depth_word, GpuTerrainHzbChain,
+    GpuTerrainHzbDepthPrepass, TerrainHzbAdmission, TerrainHzbBudget, TerrainHzbChain,
+    TerrainHzbCounters, TerrainHzbDepthAdmission, TerrainHzbDepthBudget, TerrainHzbDepthCounters,
+    TerrainHzbDepthError, TerrainHzbDepthGraphTarget, TerrainHzbDepthSampling,
+    TerrainHzbDepthTarget, TerrainHzbError, TerrainHzbLayout, TerrainHzbReadback,
+    TerrainHzbVerdict, TERRAIN_HZB_ABI_VERSION, TERRAIN_HZB_CELL_WORDS, TERRAIN_HZB_DEPTH_ENTRY,
+    TERRAIN_HZB_DEPTH_FAR, TERRAIN_HZB_DEPTH_MAX_SAMPLES, TERRAIN_HZB_DEPTH_MAX_SOURCE,
+    TERRAIN_HZB_DEPTH_MSAA_ENTRY, TERRAIN_HZB_DEPTH_MSAA_WGSL, TERRAIN_HZB_DEPTH_UNIFORM_BYTES,
+    TERRAIN_HZB_DEPTH_WGSL, TERRAIN_HZB_LAYOUT_ROW, TERRAIN_HZB_MAX_CELLS, TERRAIN_HZB_MAX_LEVELS,
+    TERRAIN_HZB_QUERY_CELLS, TERRAIN_HZB_REDUCE_ENTRY, TERRAIN_HZB_WGSL, TERRAIN_HZB_WORD_BYTES,
+    TERRAIN_HZB_WORKGROUP,
 };
 
 #[cfg(feature = "gpu")]

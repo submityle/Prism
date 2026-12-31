@@ -98,7 +98,17 @@
 use core::fmt;
 
 #[cfg(feature = "gpu")]
+pub mod depth;
 pub mod stage;
+#[cfg(feature = "gpu")]
+pub use depth::{
+    terrain_hzb_depth_sampling_from_target, terrain_hzb_depth_word, GpuTerrainHzbDepthPrepass,
+    TerrainHzbDepthAdmission, TerrainHzbDepthBudget, TerrainHzbDepthCounters, TerrainHzbDepthError,
+    TerrainHzbDepthGraphTarget, TerrainHzbDepthSampling, TerrainHzbDepthTarget,
+    TERRAIN_HZB_DEPTH_ENTRY, TERRAIN_HZB_DEPTH_MAX_SAMPLES, TERRAIN_HZB_DEPTH_MAX_SOURCE,
+    TERRAIN_HZB_DEPTH_MSAA_ENTRY, TERRAIN_HZB_DEPTH_MSAA_WGSL, TERRAIN_HZB_DEPTH_UNIFORM_BYTES,
+    TERRAIN_HZB_DEPTH_WGSL,
+};
 #[cfg(feature = "gpu")]
 pub use stage::{GpuTerrainHzbChain, TerrainHzbReadback};
 
@@ -834,3 +844,7 @@ impl TerrainHzbCounters {
 #[cfg(test)]
 #[path = "../text/unit/terrain_hzb.rs"]
 mod terrain_hzb_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/terrain_hzb_depth.rs"]
+mod terrain_hzb_depth_tests;
