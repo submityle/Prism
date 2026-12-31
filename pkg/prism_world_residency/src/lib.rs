@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+mod budget;
 mod clipmap;
 mod hlod;
 mod hlod_bake;
@@ -32,6 +33,12 @@ mod scatter_wind;
 mod scheduler;
 mod sdf;
 
+pub use budget::{
+    arbitration_work_bound, BudgetArbiter, BudgetArbiterConfig, BudgetArbiterError, BudgetPlan,
+    BudgetRequest, BudgetWork, GrantReason, TenantAllocation, TenantBudget, TenantConfigError,
+    TenantSpec, ARBITER_BASE_WORK, GUARANTEE_ROUNDS_UPPER_BOUND, WORK_PER_SWEEP_SLOT,
+    WORK_PER_TENANT,
+};
 pub use clipmap::{
     ClipmapAxis, CpuSdfClipmap, SdfClipmapConfig, SdfClipmapError, SdfClipmapUpdate,
     SdfToroidalClipmap,
@@ -101,6 +108,10 @@ pub use sdf::{
     BrickCoord, SdfBounds, SdfBrickExport, SdfError, SdfExportBrick, SdfExportBudget,
     SdfExportResource, SdfQueryConsumer, SdfQueryResult, SparseSdfBrickGrid, SparseSdfQuery,
 };
+
+#[cfg(test)]
+#[path = "../text/unit/budget.rs"]
+mod budget_tests;
 
 #[cfg(test)]
 #[path = "../text/unit/hlod_streaming.rs"]
