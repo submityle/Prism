@@ -316,10 +316,51 @@ impl PrefabChainBudgets {
     }
 }
 
+/// Which header field of a `PCHN` container disagreed with its records.
+///
+/// The label is stable and machine-readable for the same reason
+/// [`PrefabChainError::code`] is: a diagnostic written today must stay
+/// comparable after a release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainHeaderField {
+    /// Number of node records.
+    NodeCount,
+    /// Highest node generation.
+    Generation,
+    /// Declared fields across all nodes.
+    FieldCount,
+    /// Canonical layer-encoding bytes across all nodes.
+    EncodedBytes,
+    /// Payload bytes across all nodes.
+    PayloadBytes,
+    /// The chain fingerprint.
+    Fingerprint,
+}
+
+impl ChainHeaderField {
+    /// Stable machine-readable label (`"node_count"`, …).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NodeCount => "node_count",
+            Self::Generation => "generation",
+            Self::FieldCount => "field_count",
+            Self::EncodedBytes => "encoded_bytes",
+            Self::PayloadBytes => "payload_bytes",
+            Self::Fingerprint => "fingerprint",
+        }
+    }
+}
+
 /// Prefab inheritance failures.
 ///
 /// Every variant is a refusal, never a partial result: a chain that fails to
 /// parse cannot be resolved, and a refused resolve leaves the chain usable.
+///
+/// The variants below [`Self::UnorderedNode`] also cover the `PCHN` container
+/// ([`encode_prefab_chain`](crate::prefab_chain_codec::encode_prefab_chain)):
+/// one error type keeps "this chain is unusable" a single answer, so a caller
+/// cannot accidentally handle a disk fault differently from a parse fault.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrefabChainError {
     /// No node was supplied.
@@ -448,6 +489,63 @@ pub enum PrefabChainError {
         /// Declared row width.
         row_width: u32,
     },
+    /// A `PCHN` container did not start with its magic.
+    BadMagic {
+        /// The four bytes that were found instead.
+        found: [u8; 4],
+    },
+    /// A `PCHN` container declares a container version this build cannot read.
+    UnsupportedVersion {
+        /// The version the container declared.
+        found: u16,
+        /// The only version this build writes and reads.
+        supported: u16,
+    },
+    /// A `PCHN` container ends before a declared field completed.
+    Truncated {
+        /// Byte offset where more input was required.
+        offset: usize,
+    },
+    /// Bytes follow a `PCHN` container's checksum trailer.
+    TrailingBytes {
+        /// How many bytes follow the container.
+        extra: usize,
+    },
+    /// A `PCHN` container's CRC-32 trailer disagrees with its bytes.
+    ChecksumMismatch {
+        /// The trailer's value.
+        expected: u32,
+        /// The recomputed value.
+        actual: u32,
+    },
+    /// A `PCHN` header field disagrees with the records it describes.
+    HeaderMismatch {
+        /// Which field.
+        field: ChainHeaderField,
+        /// The value the header declared.
+        declared: u64,
+        /// The value the records produce.
+        computed: u64,
+    },
+    /// A size does not fit the platform's address space.
+    TooLarge {
+        /// The declared size in bytes or records.
+        bytes: u64,
+    },
+    /// Node records are not in canonical `base → … → leaf` order.
+    ///
+    /// Re-ordering is deliberately *not* performed: the record order is part of
+    /// the format, so a container whose bytes do not already state the chain
+    /// order is refused instead of being repaired on the way in.
+    UnorderedNode {
+        /// Index of the first record out of place.
+        index: usize,
+    },
+    /// The bytes are not the canonical encoding of the chain they decode to.
+    NonCanonical {
+        /// Byte offset of the first difference after re-encoding.
+        offset: usize,
+    },
     /// The underlying layer merge refused the chain.
     Override(PrefabOverrideError),
     /// The typed bridge refused an authored value.
@@ -482,6 +580,15 @@ impl PrefabChainError {
             Self::UnknownComponent { .. } => "prefab_chain/unknown_component",
             Self::RowWidthMismatch { .. } => "prefab_chain/row_width",
             Self::FieldOutOfRow { .. } => "prefab_chain/field_out_of_row",
+            Self::BadMagic { .. } => "prefab_chain/bad_magic",
+            Self::UnsupportedVersion { .. } => "prefab_chain/unsupported_version",
+            Self::Truncated { .. } => "prefab_chain/truncated",
+            Self::TrailingBytes { .. } => "prefab_chain/trailing_bytes",
+            Self::ChecksumMismatch { .. } => "prefab_chain/checksum",
+            Self::HeaderMismatch { .. } => "prefab_chain/header_mismatch",
+            Self::TooLarge { .. } => "prefab_chain/too_large",
+            Self::UnorderedNode { .. } => "prefab_chain/unordered_node",
+            Self::NonCanonical { .. } => "prefab_chain/non_canonical",
             Self::Override(inner) => inner.code(),
             Self::Payload(inner) => inner.code(),
         }
@@ -852,10 +959,7 @@ impl PrefabChain {
     /// Work one resolve of this chain charges.
     #[must_use]
     pub fn work(&self) -> u64 {
-        let fields = self.field_count();
-        parse_work(self.nodes.len(), fields)
-            .saturating_add(fields.saturating_mul(WORK_PER_SCAN))
-            .saturating_add(fields.saturating_mul(WORK_PER_RESOLVED_FIELD))
+        chain_work(self.nodes.len(), self.field_count())
     }
 
     /// The smallest budgets this chain parses and resolves under.
@@ -1283,6 +1387,18 @@ fn parse_work(nodes: usize, fields: u64) -> u64 {
     (nodes as u64)
         .saturating_mul(WORK_PER_NODE)
         .saturating_add(fields.saturating_mul(WORK_PER_FIELD))
+}
+
+/// Work one chain of `nodes` definitions declaring `fields` fields charges for
+/// a parse plus one resolve.
+///
+/// The container decoder charges exactly this from its header, *before* it
+/// reads a record, which is what makes `required_budgets().max_work` a limit a
+/// decoder can honour without allocating the chain first.
+pub(crate) fn chain_work(nodes: usize, fields: u64) -> u64 {
+    parse_work(nodes, fields)
+        .saturating_add(fields.saturating_mul(WORK_PER_SCAN))
+        .saturating_add(fields.saturating_mul(WORK_PER_RESOLVED_FIELD))
 }
 
 /// Refuses a cycle in the parent links, without recursion and without leaning

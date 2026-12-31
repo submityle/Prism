@@ -60,6 +60,7 @@ pub use bandwidth::{
     AoiPlan, AoiReplicationHub, AoiResyncDirective, AoiRetraction, AoiTick, AoiTickStats,
     ConnectionReplication, ReplicationBudget, ReplicationBudgetKind, ReplicationError,
     ReplicationStream, TrafficPriority, DELTA_BODY_HEADER, FRAME_OVERHEAD, MIN_TICK_BYTES,
+    TERRAIN_BODY_HEADER,
 };
 pub use congestion::{
     CongestionBudgetKind, CongestionConfig, CongestionController, CongestionError,

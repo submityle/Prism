@@ -423,6 +423,7 @@ impl IslandScratch {
                     &contact_coloring,
                     &contact_order,
                     alpha_tilde,
+                    h,
                 );
             }
         } else {

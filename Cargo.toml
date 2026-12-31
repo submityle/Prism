@@ -49,6 +49,7 @@ members = [
   "pkg/prism_ecs",
   # Derive macros (Component/Bundle/SystemSet) for the ECS kernel.
   "pkg/prism_ecs_macros",
+  "pkg/prism_environment",
   # Prism in-house application shell (App/SubApp/Plugin/schedules/runner).
   "pkg/prism_app",
   # Prism's authority / replication kernel (multiplayer core: command sequencing, state deltas).

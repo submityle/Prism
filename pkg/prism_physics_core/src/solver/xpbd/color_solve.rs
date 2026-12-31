@@ -118,7 +118,7 @@ fn lift(
 
 /// Solves one isolated contact on a private two-body view and reports the
 /// result. This runs the exact same kernel as the serial path.
-fn solve_isolated(work: IsolatedContact, alpha_tilde: f32) -> SolvedContact {
+fn solve_isolated(work: IsolatedContact, alpha_tilde: f32, h: f32) -> SolvedContact {
     let IsolatedContact {
         index,
         slot_a,
@@ -171,7 +171,7 @@ fn solve_isolated(work: IsolatedContact, alpha_tilde: f32) -> SolvedContact {
 
     let a_dynamic = view.is_dynamic(0);
     let b_dynamic = view.is_dynamic(1);
-    contact_constraint::solve_constraint_positions(&mut view, &mut constraint, alpha_tilde);
+    contact_constraint::solve_constraint_positions(&mut view, &mut constraint, alpha_tilde, h);
 
     // Restore the real island slots so the scattered constraint stays valid.
     constraint.slot_a = slot_a;
@@ -224,6 +224,7 @@ pub(super) fn solve_contacts_parallel(
     coloring: &ConstraintColoring,
     order: &[usize],
     alpha_tilde: f32,
+    h: f32,
 ) {
     for colour in 0..coloring.color_count() as usize {
         let members = &order[coloring.color_range(colour)];
@@ -236,7 +237,7 @@ pub(super) fn solve_contacts_parallel(
         let work: Vec<IsolatedContact> = members.iter().map(|&i| lift(view, contacts, i)).collect();
         let solved: Vec<SolvedContact> = work
             .into_par_iter()
-            .map(|w| solve_isolated(w, alpha_tilde))
+            .map(|w| solve_isolated(w, alpha_tilde, h))
             .collect();
         for s in solved {
             scatter(view, contacts, s);
@@ -358,7 +359,14 @@ mod tests {
             let mut view = s.solver_view_mut();
             let mut contacts = ContactConstraint::build(&view, &ms);
             for _ in 0..config.position_iterations {
-                solve_contacts_parallel(&mut view, &mut contacts, &coloring, &order, alpha_tilde);
+                solve_contacts_parallel(
+                    &mut view,
+                    &mut contacts,
+                    &coloring,
+                    &order,
+                    alpha_tilde,
+                    h,
+                );
             }
             (view.positions.to_vec(), view.orientations.to_vec())
         };

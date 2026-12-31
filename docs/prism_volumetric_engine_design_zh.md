@@ -223,6 +223,8 @@ octave scattering（§7）是廉价近似；v2 补一条**物理更准的多次�
 - **降水耦合**：积雨云降水强度写入 → 触发雨/雪（与 Ember 粒子 + 水体 §9e 湿润/涟漪联动），闪电作为动态光源（§12）；
 - **风场**：全局风向风速驱动平流 + curl 扰动；风暴系统局部增强。
 
+> **权威归属（2026-12-31 修订）**：本节描述的 weather map 平流与天气状态机是**表现层数值内核**，权威状态归 `prism_environment`（见 [prism_environment_engine_design_zh.md](prism_environment_engine_design_zh.md) §3）。渲染侧只消费 `EnvironmentFrame`，不拥有 time/weather；`volumetric/weather.rs` 的数值内核迁出 core crate，迁移步骤见该文档 §1.2（缺陷 D1/D2）与 §13.6。本节其余内容（云受 weather map 驱动的方式）仍然有效。
+
 ---
 
 ## 9b. 风暴系统与积雨云垂直发育（v2 新增）
@@ -325,7 +327,7 @@ octave scattering（§7）是廉价近似；v2 补一条**物理更准的多次�
 - **雨/雪粒子** → Ember 粒子；本引擎只发降水强度信号（§9）。
 - **水体** → 水面可反射云（水体消费云的受光结果做反射），本引擎不管水。
 - **大气散射/雾** → 共享基底服务，本引擎消费 LUT 不重写。
-- **物理/风场** → 全局风参数可来自 gameplay/天气；本引擎只做云平流。
+- **物理/风场** → 全局风参数来自 `EnvironmentFrame.wind`（权威在 `prism_environment`，见 [prism_environment_engine_design_zh.md](prism_environment_engine_design_zh.md) §6.4 帧 ABI 与 §6.5 接缝表）；本引擎只做云平流与 curl 扰动，**不写回**风。
 
 ---
 

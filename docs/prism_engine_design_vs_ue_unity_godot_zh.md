@@ -943,6 +943,8 @@ PRISM_REQUIRE_GPU=1 cargo test -p prism_render_app --lib   # 绿
 - **crate 切法**：`prism_environment`（core，无 render 依赖）、`prism_environment_render`（天空/云/雾绑定）、`prism_environment_authoring`（profile/timeline 编辑器）。
 - **验收判据**：网络/回放只靠 `EnvironmentState` 能复现同一天气；render/audio/physics/vegetation 都不再各自维护 time/weather；删掉环境系统时这些消费者编译失败，而不是静默用默认值。
 
+> **2026-12-31 落地**：以上仍是**假设边界**，其可执行契约已单独成文于 [prism_environment_engine_design_zh.md](prism_environment_engine_design_zh.md)：两层权威（`ClimateTruth` / `WeatherTruth`）、命令事务语义与冲突裁决、`EnvironmentFrame` 逐字段 ABI、T0–T3 预算与 L0–L4 降级、五类扩展点。本节"删掉环境系统时消费者编译失败"由该文档 §13.3 的 trybuild 门禁落实；"只靠 `EnvironmentState` 复现天气"由 §5 的黄金回放落实。E.7 的判词保留为历史决策，不再作为实现依据。
+
 ## 附录 F：案例拆解——Cozy: Stylized Weather 3
 
 > 样本：`/Users/wangkailong/Documents/GitHub/Weather`（Distant Lands，Unity Asset Store 商业资产，Unity Asset Store EULA 授权，**不可直接移植代码**）。选它是因为它正好是「天气归渲染」的成熟形态：产品完成度高，架构反例典型。

@@ -267,7 +267,7 @@ P2G → 压力泊松解（不可压缩投影）→ G2P；APIC 仿射速度场保
 - **湿润掩膜**：水位以上一段高度按毛细上升生成湿润带，反照率变暗 + 粗糙度降低 + 法线细节增强（湿沙/湿石），退潮/水位下降后按干燥速率衰减；
 - **岸线过渡**：浅水深度渐变（水深→颜色/透明/泡沫），可行走浅水 waterline；
 - **积水/水坑**：地形凹陷积水（高度场阈值），接入 SWE 微涟漪；
-- **天气耦合**：雨滴 → SWE/动态贴图注入涟漪 + 表面湿润扩散 + 溅射飞沫（Ember）；风 → 波谱风速风向驱动。
+- **天气耦合**：降水强度与风**只从 `EnvironmentFrame` 读**（`surface.wetness` / `weather.precip` / `wind`，权威在 `prism_environment`，见 [prism_environment_engine_design_zh.md](prism_environment_engine_design_zh.md) §6）；雨滴 → SWE/动态贴图注入涟漪 + 表面湿润扩散 + 溅射飞沫（Ember）；风 → 波谱风速风向驱动。**当前实现里的裸 `f32 rain_rate` 入参（`water/wetness.rs:163-170`）属于待替换的临时接口**。
 
 ---
 

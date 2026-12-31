@@ -1019,6 +1019,9 @@ impl SessionDriver {
                 tick,
                 &self.authority_scene,
                 &self.authority_residency,
+                // This driver models subject replication only; terrain edits
+                // reach a connection through its own authority feed.
+                &[],
                 &self.subjects,
             )
             .map_err(classify)?;
@@ -1031,6 +1034,7 @@ impl SessionDriver {
                         tick,
                         &self.authority_scene,
                         &self.authority_residency,
+                        &[],
                         &self.subjects,
                     )
                     .map_err(classify)?;
@@ -1041,7 +1045,8 @@ impl SessionDriver {
         let frames = plan
             .scene_frames()
             .len()
-            .saturating_add(plan.residency_frames().len());
+            .saturating_add(plan.residency_frames().len())
+            .saturating_add(plan.terrain_frames().len());
         let in_flight = self.data.in_flight();
         let requested = in_flight.saturating_add(frames);
         if requested > self.budget.max_in_flight_chunks() {

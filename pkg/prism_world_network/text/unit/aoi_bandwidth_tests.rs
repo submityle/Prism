@@ -160,7 +160,7 @@ fn seeded(
     subjects: &[AoiSubject],
 ) -> Result<ConnectionReplication, TestFailure> {
     let mut connection = ConnectionReplication::new(observer()?);
-    connection.resync(budget, 1, scene_state, residency_state, subjects)?;
+    connection.resync(budget, 1, scene_state, residency_state, &[], subjects)?;
     Ok(connection)
 }
 
@@ -277,13 +277,7 @@ fn hysteresis_bounce_never_emits_frames() -> Result<(), TestFailure> {
             vec![(tree(1), vec![binding(100, 1), binding(101, 2)])],
         )?;
         let subjects = vec![subject(100, x)?, subject(101, x)?];
-        let plan = plan_of(connection.plan(
-            &budget,
-            tick,
-            &bounce_scene,
-            &bounce_residency,
-            &subjects,
-        )?)?;
+        let plan = plan_of(connection.plan(&budget, tick, &bounce_scene, &bounce_residency, &[], &subjects)?)?;
         assert_eq!(plan.stats().offered_ops(), 0, "round {round} produced ops");
         assert!(plan.retractions().is_empty(), "round {round} retracted");
         assert_eq!(plan.stats().deferred_ops(), 0, "round {round} deferred");
@@ -330,7 +324,7 @@ fn budget_keeps_the_highest_priority_op() -> Result<(), TestFailure> {
     );
 
     let planned =
-        plan_of(connection.plan(&budget, 2, &changed_scene, &changed_residency, &near)?)?;
+        plan_of(connection.plan(&budget, 2, &changed_scene, &changed_residency, &[], &near)?)?;
     let delta = planned
         .scene_tree()
         .ok_or(TestFailure::Fixture("expected one scene frame"))?;
@@ -348,7 +342,7 @@ fn budget_keeps_the_highest_priority_op() -> Result<(), TestFailure> {
         vec![(tree(1), vec![instance_with_variant(1, 5)?, instance(2)?])],
     )?;
     let follow_residency = residency(3, vec![(tree(1), vec![binding(100, 1), binding(102, 2)])])?;
-    let catch_up = plan_of(connection.plan(&wide, 3, &follow_scene, &follow_residency, &near)?)?;
+    let catch_up = plan_of(connection.plan(&wide, 3, &follow_scene, &follow_residency, &[], &near)?)?;
     let delta = catch_up
         .scene_tree()
         .ok_or(TestFailure::Fixture("expected the deferred frame"))?;
@@ -375,7 +369,7 @@ fn culling_never_emits_a_phantom_remove() -> Result<(), TestFailure> {
     let same_scene = scene(2, vec![(tree(1), vec![instance(1)?, instance(2)?])])?;
     let same_residency = residency(2, vec![(tree(1), vec![binding(100, 1), binding(101, 2)])])?;
     let only_100 = vec![subject(100, 50)?, subject(101, 50_000)?];
-    let culled = plan_of(connection.plan(&budget, 2, &same_scene, &same_residency, &only_100)?)?;
+    let culled = plan_of(connection.plan(&budget, 2, &same_scene, &same_residency, &[], &only_100)?)?;
 
     assert!(scene_removals(culled.scene_tree()).is_empty());
     assert!(culled.retractions().contains(&AoiRetraction::Instance {
@@ -399,7 +393,7 @@ fn culling_never_emits_a_phantom_remove() -> Result<(), TestFailure> {
     // two, it re-enters as a plain add instead of add/remove/add churn.
     let back_scene = scene(3, vec![(tree(1), vec![instance(1)?, instance(2)?])])?;
     let back_residency = residency(3, vec![(tree(1), vec![binding(100, 1), binding(101, 2)])])?;
-    let returned = plan_of(connection.plan(&budget, 3, &back_scene, &back_residency, &both)?)?;
+    let returned = plan_of(connection.plan(&budget, 3, &back_scene, &back_residency, &[], &both)?)?;
     assert!(scene_removals(returned.scene_tree()).is_empty());
     assert_eq!(
         scene_additions(returned.scene_tree()),
@@ -411,7 +405,7 @@ fn culling_never_emits_a_phantom_remove() -> Result<(), TestFailure> {
     // Tick four: the instance is really gone. This one must be a `remove`.
     let gone_scene = scene(4, vec![(tree(1), vec![instance(1)?])])?;
     let gone_residency = residency(4, vec![(tree(1), vec![binding(100, 1)])])?;
-    let gone = plan_of(connection.plan(&budget, 4, &gone_scene, &gone_residency, &both)?)?;
+    let gone = plan_of(connection.plan(&budget, 4, &gone_scene, &gone_residency, &[], &both)?)?;
     assert_eq!(scene_removals(gone.scene_tree()), vec![reference(2)]);
     assert!(gone.retractions().is_empty());
     assert_eq!(gone.stats().selected(TrafficPriority::LeaveNotification), 1);
@@ -428,7 +422,7 @@ fn unknown_view_requires_resync() -> Result<(), TestFailure> {
     let first_residency = residency(1, vec![(tree(1), vec![binding(100, 1)])])?;
     let mut connection = ConnectionReplication::new(observer()?);
 
-    let tick = connection.plan(&budget, 1, &first_scene, &first_residency, &near)?;
+    let tick = connection.plan(&budget, 1, &first_scene, &first_residency, &[], &near)?;
     let directive = match tick {
         AoiTick::ResyncRequired(directive) => directive,
         AoiTick::Plan(_) => return Err(TestFailure::Fixture("first contact must resync")),
@@ -438,7 +432,7 @@ fn unknown_view_requires_resync() -> Result<(), TestFailure> {
     assert_eq!(connection.published(), 0);
     assert_eq!(connection.scene().tree_count(), 0);
 
-    let snapshot = connection.resync(&budget, 1, &first_scene, &first_residency, &near)?;
+    let snapshot = connection.resync(&budget, 1, &first_scene, &first_residency, &[], &near)?;
     let delta = snapshot
         .scene_tree()
         .ok_or(TestFailure::Fixture("resync must carry a delta"))?;
@@ -468,7 +462,7 @@ fn unknown_view_requires_resync() -> Result<(), TestFailure> {
     connection.mark_unknown();
     let second_scene = scene(2, vec![(tree(1), vec![instance(1)?])])?;
     let second_residency = residency(2, vec![(tree(1), vec![binding(100, 1)])])?;
-    match connection.plan(&budget, 2, &second_scene, &second_residency, &near)? {
+    match connection.plan(&budget, 2, &second_scene, &second_residency, &[], &near)? {
         AoiTick::ResyncRequired(directive) => assert!(directive.any()),
         AoiTick::Plan(plan) => {
             assert!(plan.is_empty(), "unknown view must not send frames");
@@ -477,7 +471,7 @@ fn unknown_view_requires_resync() -> Result<(), TestFailure> {
     }
     assert_eq!(connection.published(), 1);
 
-    let recovered = connection.resync(&budget, 2, &second_scene, &second_residency, &near)?;
+    let recovered = connection.resync(&budget, 2, &second_scene, &second_residency, &[], &near)?;
     let delta = recovered
         .scene_tree()
         .ok_or(TestFailure::Fixture("resync must carry a delta"))?;
@@ -530,7 +524,7 @@ fn every_budget_dimension_fails_closed() -> Result<(), TestFailure> {
     let mut narrow = ConnectionReplication::new(observer()?);
     let two_interest = ReplicationBudget::new(8, 2, 16 * 1024, 8);
     let refused = narrow
-        .plan(&two_interest, 1, &three_instances, &three_bindings, &near)
+        .plan(&two_interest, 1, &three_instances, &three_bindings, &[], &near)
         .err()
         .ok_or(TestFailure::Fixture("interest overrun must be refused"))?;
     assert_eq!(
@@ -563,13 +557,7 @@ fn every_budget_dimension_fails_closed() -> Result<(), TestFailure> {
     let exact = FRAME_OVERHEAD + DELTA_BODY_HEADER + cost;
     let mut refuses = tick_bytes.clone();
     let refused = refuses
-        .plan(
-            &ReplicationBudget::new(8, 8, exact - 1, 8),
-            2,
-            &changed_single,
-            &changed_single_residency,
-            &single,
-        )
+        .plan(&ReplicationBudget::new(8, 8, exact - 1, 8), 2, &changed_single, &changed_single_residency, &[], &single)
         .err()
         .ok_or(TestFailure::Fixture("tick byte underrun must be refused"))?;
     assert!(
@@ -584,13 +572,7 @@ fn every_budget_dimension_fails_closed() -> Result<(), TestFailure> {
     );
     assert_eq!(refuses.published(), 1);
     assert_eq!(refuses.scene(), tick_bytes.scene());
-    let accepted = plan_of(tick_bytes.plan(
-        &ReplicationBudget::new(8, 8, exact, 8),
-        2,
-        &changed_single,
-        &changed_single_residency,
-        &single,
-    )?)?;
+    let accepted = plan_of(tick_bytes.plan(&ReplicationBudget::new(8, 8, exact, 8), 2, &changed_single, &changed_single_residency, &[], &single)?)?;
     assert_eq!(accepted.stats().selected_ops(), 1);
     assert_eq!(accepted.stats().deferred_ops(), 0);
     assert!(accepted.stats().bytes_used() <= exact);
@@ -625,25 +607,13 @@ fn every_budget_dimension_fails_closed() -> Result<(), TestFailure> {
         + DELTA_BODY_HEADER
         + scene_op_cost(&SceneOp::VariantUpdate(raw.sections().variant_updates[0]))?;
     let mut tolerant = base.clone();
-    let partial = plan_of(tolerant.plan(
-        &ReplicationBudget::new(8, 32, one_op, 2),
-        2,
-        &changed,
-        &changed_bindings,
-        &near,
-    )?)?;
+    let partial = plan_of(tolerant.plan(&ReplicationBudget::new(8, 32, one_op, 2), 2, &changed, &changed_bindings, &[], &near)?)?;
     assert_eq!(partial.stats().selected_ops(), 1);
     assert_eq!(partial.stats().deferred_ops(), 2);
 
     let mut strict = base.clone();
     let refused = strict
-        .plan(
-            &ReplicationBudget::new(8, 32, one_op, 1),
-            2,
-            &changed,
-            &changed_bindings,
-            &near,
-        )
+        .plan(&ReplicationBudget::new(8, 32, one_op, 1), 2, &changed, &changed_bindings, &[], &near)
         .err()
         .ok_or(TestFailure::Fixture("pending overrun must be refused"))?;
     assert_eq!(
@@ -764,7 +734,7 @@ fn planning_is_deterministic() -> Result<(), TestFailure> {
         ],
     )?;
 
-    let first = hub_forward.tick(&budget, 3, &scene_grown, &residency_grown, &map_forward)?;
+    let first = hub_forward.tick(&budget, 3, &scene_grown, &residency_grown, &BTreeMap::new(), &map_forward)?;
     for id in [SessionId(1), SessionId(2)] {
         let plan = first
             .get(&id)
@@ -778,12 +748,12 @@ fn planning_is_deterministic() -> Result<(), TestFailure> {
     }
     assert!(
         hub_forward
-            .tick(&budget, 3, &scene_grown, &residency_grown, &map_forward)
+            .tick(&budget, 3, &scene_grown, &residency_grown, &BTreeMap::new(), &map_forward)
             .is_err(),
         "a repeated generation must not be planned twice"
     );
 
-    let reordered = hub_backward.tick(&budget, 3, &scene_grown, &residency_grown, &map_backward)?;
+    let reordered = hub_backward.tick(&budget, 3, &scene_grown, &residency_grown, &BTreeMap::new(), &map_backward)?;
 
     for id in [SessionId(1), SessionId(2)] {
         let left = first.get(&id).ok_or(TestFailure::Fixture("missing plan"))?;
@@ -822,7 +792,7 @@ fn planning_is_deterministic() -> Result<(), TestFailure> {
         )?,
         &budget,
     )?;
-    let again = replay.tick(&budget, 3, &scene_grown, &residency_grown, &map_forward)?;
+    let again = replay.tick(&budget, 3, &scene_grown, &residency_grown, &BTreeMap::new(), &map_forward)?;
     assert_eq!(first, again);
     Ok(())
 }
@@ -840,7 +810,7 @@ fn pin_and_unpin_override_geometry() -> Result<(), TestFailure> {
     assert_eq!(connection.scene().tree_count(), 0);
 
     connection.filter_mut().pin(AoiTarget::Entity(100))?;
-    let with_pin = plan_of(connection.plan(&budget, 2, &scene_state, &residency_state, &far)?)?;
+    let with_pin = plan_of(connection.plan(&budget, 2, &scene_state, &residency_state, &[], &far)?)?;
     assert_eq!(scene_additions(with_pin.scene_tree()), vec![reference(1)]);
     assert_eq!(
         with_pin.stats().selected(TrafficPriority::NewlyEntered),
@@ -853,7 +823,7 @@ fn pin_and_unpin_override_geometry() -> Result<(), TestFailure> {
         .clear_override(AoiTarget::Entity(100)));
     let same_scene = scene(3, vec![(tree(1), vec![instance(1)?])])?;
     let same_residency = residency(3, vec![(tree(1), vec![binding(100, 1)])])?;
-    let dropped = plan_of(connection.plan(&budget, 3, &same_scene, &same_residency, &far)?)?;
+    let dropped = plan_of(connection.plan(&budget, 3, &same_scene, &same_residency, &[], &far)?)?;
     assert!(scene_removals(dropped.scene_tree()).is_empty());
     assert!(dropped
         .retractions()
@@ -864,7 +834,7 @@ fn pin_and_unpin_override_geometry() -> Result<(), TestFailure> {
     let near_residency = residency(4, vec![(tree(1), vec![binding(100, 1)])])?;
     let near = vec![subject(100, 50)?];
     connection.filter_mut().unpin(AoiTarget::Entity(100))?;
-    let suppressed = plan_of(connection.plan(&budget, 4, &near_scene, &near_residency, &near)?)?;
+    let suppressed = plan_of(connection.plan(&budget, 4, &near_scene, &near_residency, &[], &near)?)?;
     assert_eq!(suppressed.stats().offered_ops(), 0);
     assert!(suppressed.retractions().is_empty());
 
@@ -886,7 +856,7 @@ fn client_state_follows_every_frame() -> Result<(), TestFailure> {
     let first_residency = residency(1, vec![(tree(1), vec![binding(100, 1), binding(101, 2)])])?;
 
     let mut connection = ConnectionReplication::new(observer()?);
-    let snapshot = connection.resync(&budget, 1, &first_scene, &first_residency, &near)?;
+    let snapshot = connection.resync(&budget, 1, &first_scene, &first_residency, &[], &near)?;
     let mut client = SceneTreeState::empty(SceneTreeVersion::EMPTY);
     client.apply(&decode_scene(
         snapshot.scene_frames(),
@@ -920,7 +890,7 @@ fn client_state_follows_every_frame() -> Result<(), TestFailure> {
         (3u64, &settled_scene, &settled_residency, &budget),
     ];
     for (tick, scene_state, residency_state, active) in rounds {
-        let plan = plan_of(connection.plan(active, tick, scene_state, residency_state, &near)?)?;
+        let plan = plan_of(connection.plan(active, tick, scene_state, residency_state, &[], &near)?)?;
         if !plan.scene_frames().is_empty() {
             let delta = decode_scene(plan.scene_frames(), &scene_protocol(active))?;
             client.apply(&delta)?;

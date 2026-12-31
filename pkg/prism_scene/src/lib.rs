@@ -99,6 +99,7 @@ pub mod picking;
 pub mod plan;
 pub mod plan_codec;
 pub mod prefab_chain;
+pub mod prefab_chain_codec;
 pub mod prefab_override;
 #[cfg(feature = "materialize")]
 pub mod property_apply;
@@ -223,8 +224,12 @@ pub use plan_codec::{
     PlanDecodeLimits, PlanView,
 };
 pub use prefab_chain::{
-    ChainInstance, FieldOrigin, PrefabChain, PrefabChainBudgets, PrefabChainError, PrefabId,
-    PrefabNode, ResolvedField, ResolvedFields, INSTANCE_DEPTH,
+    ChainHeaderField, ChainInstance, FieldOrigin, PrefabChain, PrefabChainBudgets,
+    PrefabChainError, PrefabId, PrefabNode, ResolvedField, ResolvedFields, INSTANCE_DEPTH,
+};
+pub use prefab_chain_codec::{
+    decode_prefab_chain, encode_prefab_chain, prefab_chain_frame_len, CHAIN_FORMAT_VERSION,
+    CHAIN_HEADER_LEN, CHAIN_MAGIC, CHAIN_TRAILER_LEN,
 };
 pub use prefab_override::{
     decode_override_layers, encode_override_layers, merge_override_layers,
@@ -340,8 +345,12 @@ pub mod prelude {
         PlanDecodeLimits, PlanView,
     };
     pub use crate::prefab_chain::{
-        ChainInstance, FieldOrigin, PrefabChain, PrefabChainBudgets, PrefabChainError, PrefabId,
-        PrefabNode, ResolvedFields, INSTANCE_DEPTH,
+        ChainHeaderField, ChainInstance, FieldOrigin, PrefabChain, PrefabChainBudgets,
+        PrefabChainError, PrefabId, PrefabNode, ResolvedFields, INSTANCE_DEPTH,
+    };
+    pub use crate::prefab_chain_codec::{
+        decode_prefab_chain, encode_prefab_chain, prefab_chain_frame_len, CHAIN_FORMAT_VERSION,
+        CHAIN_HEADER_LEN, CHAIN_MAGIC, CHAIN_TRAILER_LEN,
     };
     pub use crate::prefab_override::{
         merge_override_layers, retain_across_plans, retain_override_set, retain_override_set_with,
@@ -491,6 +500,10 @@ mod prefab_override_tests;
 #[cfg(test)]
 #[path = "../text/unit/prefab_chain.rs"]
 mod prefab_chain_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/prefab_chain_codec.rs"]
+mod prefab_chain_codec_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/property_apply.rs"]

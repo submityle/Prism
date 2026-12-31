@@ -1,4 +1,12 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "content": "Prism 子代理任务：不执行任何 git 写操作（由 root 提交），只改被分配的 crate 目录。",
+      "created_at": "2026-12-31T00:34:14.128Z",
+      "updated_at": "2026-12-31T00:34:14.128Z",
+      "target": "memory",
+      "importance": "normal"
+    }
+  ]
 }

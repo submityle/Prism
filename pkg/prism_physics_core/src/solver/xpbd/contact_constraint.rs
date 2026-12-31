@@ -45,6 +45,44 @@ const PARALLEL_BUILD_MIN: usize = 1024;
 /// numerically zero.
 const SOLVE_EPS: f32 = 1.0e-9;
 
+/// Upper bound on the depenetration speed a contact may inject in a single
+/// sub-step, in metres per second.
+///
+/// The position solve resolves penetration by moving the pair apart along the
+/// contact normal, and [`recover_velocities`](super::integrate::recover_velocities)
+/// then turns that pose change into a velocity. Without a bound, resolving an
+/// `x`-metre overlap in one step of length `h` injects `x / h` metres per
+/// second: a body that starts 30 cm inside a collider is launched at 30 m/s by
+/// a 10 ms step, and a body that tunnels 2 cm into a 2 cm slab is pushed out of
+/// the far side at 2 m/s. Bounding the correction to a physically plausible
+/// separation speed keeps the pose correction while making the injected
+/// velocity independent of penetration depth.
+///
+/// The budget is a *rate*, not a per-step distance, so the same overlap always
+/// resolves at the same speed regardless of sub-step length. Each sub-step
+/// removes at most `MAX_RECOVERY_SPEED * h` of the remaining penetration, so
+/// penetration still decreases monotonically to zero instead of stalling.
+pub(crate) const MAX_RECOVERY_SPEED: f32 = 3.0;
+
+/// Per-sub-step depenetration budget in metres for a sub-step of length `h`.
+///
+/// `separating_speed` is the pair's current closing speed along the normal
+/// (positive when they are moving apart), so the budget only ever *tops up* the
+/// separation speed to [`MAX_RECOVERY_SPEED`]. Without that term a body that
+/// stays penetrating for several sub-steps would gain the budget again on every
+/// sub-step, and the pose-derived velocity recovery would stack those gains into
+/// an unbounded launch speed.
+///
+/// Non-positive `h` yields an unbounded budget so a degenerate step keeps the
+/// old behaviour instead of freezing every contact.
+pub(crate) fn recovery_budget(h: f32, separating_speed: f32) -> f32 {
+    if h > 0.0 {
+        (MAX_RECOVERY_SPEED - separating_speed).max(0.0) * h
+    } else {
+        f32::INFINITY
+    }
+}
+
 /// Per-point working state for a single contact within a constraint.
 #[derive(Clone, Copy, Debug, Default)]
 struct PointState {
@@ -333,6 +371,7 @@ pub(crate) fn solve_constraint_positions(
     view: &mut BodySolverView<'_>,
     constraint: &mut ContactConstraint,
     alpha_tilde: f32,
+    h: f32,
 ) {
     let slot_a = constraint.slot_a;
     let slot_b = constraint.slot_b;
@@ -348,6 +387,7 @@ pub(crate) fn solve_constraint_positions(
             friction,
             index,
             alpha_tilde,
+            h,
         );
     }
 }
@@ -366,7 +406,7 @@ pub fn solve_positions(
 ) {
     let alpha_tilde = contact_alpha_tilde(config, h);
     for constraint in constraints.iter_mut() {
-        solve_constraint_positions(view, constraint, alpha_tilde);
+        solve_constraint_positions(view, constraint, alpha_tilde, h);
     }
 }
 
@@ -387,7 +427,7 @@ pub fn solve_positions_indexed(
     let alpha_tilde = contact_alpha_tilde(config, h);
     for &i in indices {
         if let Some(constraint) = constraints.get_mut(i) {
-            solve_constraint_positions(view, constraint, alpha_tilde);
+            solve_constraint_positions(view, constraint, alpha_tilde, h);
         }
     }
 }
@@ -406,6 +446,7 @@ fn solve_point(
     friction: f32,
     index: usize,
     alpha_tilde: f32,
+    h: f32,
 ) {
     let (inv_mass_a, inv_mass_b) = (
         inv_mass_world_for(view, slot_a),
@@ -426,6 +467,16 @@ fn solve_point(
     if penetration <= 0.0 {
         return;
     }
+    // Resolve at most `MAX_RECOVERY_SPEED` worth of separation per sub-step,
+    // and only top up the separation speed that is already there.
+    // `normal_lambda` accumulates across the position iterations of this
+    // sub-step (`w_sum * lambda` is the separation already applied), so the
+    // budget is spent over the whole sub-step rather than once per iteration.
+    // The remaining overlap is handled by the following sub-steps, so a deep
+    // overlap is pushed out over several steps instead of being launched out in
+    // one (see `MAX_RECOVERY_SPEED`).
+    let lambda = constraint.points[index].normal_lambda;
+    let separating_speed = (-constraint.points[index].normal_velocity_pre).max(0.0);
 
     let w_a = generalized_inverse_mass(inv_mass_a, inertia_a, r_a, normal);
     let w_b = generalized_inverse_mass(inv_mass_b, inertia_b, r_b, normal);
@@ -434,7 +485,12 @@ fn solve_point(
         return;
     }
 
-    let lambda = constraint.points[index].normal_lambda;
+    let budget_left = recovery_budget(h, separating_speed) - w_sum * lambda;
+    if budget_left <= 0.0 {
+        return;
+    }
+    let penetration = penetration.min(budget_left);
+
     let delta_lambda = (penetration - alpha_tilde * lambda) / (w_sum + alpha_tilde);
     if delta_lambda <= 0.0 {
         return;
