@@ -1,0 +1,16 @@
+[package]
+name = "prism_environment"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+description = "Deterministic environment/weather truth: state, frame ABI and point resolution for Prism."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = []
+
+[dependencies]
+
+[lints]
+workspace = true
