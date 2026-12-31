@@ -1088,3 +1088,107 @@ P3 的上采样是**逐像素**的（`composite_gi_bilateral`），不是逐 cel
 - **`lighting_m1_acceptance` 已 4/4**：§11.4 记的 4 红已由 §12.2 关闭，不再单列；它留下的真问题是"集成目标不在 CI"，已入 §32.3。
 
 盘点口径：本轮只读代码与本文档，未跑 `cargo test`，未跑 git。§32.1/§32.2 的每一行都能用 `grep`/`read` 在表内给出的位置复核；§32.3 的六条工程债要靠流程决定（CI 编排、验证族补齐），不是改一处 shader 就能关闭的项。
+
+## §33 聚光阴影：把 spot 从"标量可见度"变成自己的 atlas 层（2026-12-31）
+
+### 33.1 为什么先做聚光
+
+§32.1 记的第一条缺口是"点光/聚光完全没有阴影"：composite 的 punctual 分支把
+`composite_make_direct_light(..., 1.0)` 的最后一个实参写成常数，于是聚光锥穿过墙还是亮的。
+两类里聚光是单张透视板（一个锥 = 一个投影），点光要先有 cube 策略与六面布局；
+所以本轮先落聚光，点光 cube 另开（见 §33.6）。
+
+### 33.2 层带与 ABI
+
+`pkg/prism_render_app/src/shadow/composite.rs` 的 atlas 变成三带：
+
+| 层 | 用途 | 常量 |
+| --- | --- | --- |
+| 0..16 | 方向光级联 | `SHADOW_CASCADE_SLOTS = 16` |
+| 16..24 | 聚光 | `SHADOW_SPOT_LAYER_BASE = 16`、`SHADOW_SPOT_SLOTS = 8` |
+| 24..32 | 区域光（上移） | `SHADOW_AREA_LAYER_BASE = 24`、`AREA_SHADOW_SLOTS = 8` |
+
+`SHADOW_TOTAL_SLOTS = SHADOW_MATRIX_COUNT = 32`，uniform 块
+`16 + 16*32 + 8*32 + 8*32 = 1040` 字节（聚光槽从 528 起、区域槽从 784 起）。
+聚光计数放在 `flags` 的 bit 12..16，与区域计数（8..12）、PCF 位（0）、
+normal-offset 位（1）互不重叠 —— `flags` 的低半字是唯一还能扩的地方，因为
+header 必须保持 16 字节，否则级联数组失去 16 字节对齐。
+
+`ShadowSpotSlot` 与另两带同 stride（32 字节）：
+`{light_index, layer, enabled, cos_outer, far, texel_world_size, depth_bias, normal_bias}`。
+任务书原本还要求把灯的位置/轴向和 near 存进槽里，实现时**故意没有**：
+位置与轴向按 `light_index` 从 `lights.punctuals[i]` 现读，`near` 由
+`point_near_plane(far)` 现算 —— 同一盏灯的几何在两处各存一份就是两个会漂移的事实，
+而且 32 字节装不下这两组额外字段。这与区域光槽的约定一致，代价是采样端多一次
+`lights.punctuals` 读取。
+
+### 33.3 拟合：反解 shader 的锥形 ramp，不另立一套角度表示
+
+shader 的锥衰减是 `cone = clamp(dot(axis, -to_light) * spot_scale + spot_offset, 0, 1)`，
+两边取 1 与 0 得到 `cos_inner = (1 - spot_offset) / spot_scale`、
+`cos_outer = -spot_offset / spot_scale`（`shadow_point::spot_cone_cosines`）。
+第一版把 inner 写成 `-(offset + 1) / scale`，被 0.9/0.8 那条测试当场抓住 —— 这是
+"同一事实在两处各写一遍"的又一次代价，所以现在只有架构侧那一个反解函数。
+
+- `fov = 2 * acos(cos_outer)`，`far = punctual_far_plane(range)`（`range <= 0` 用 64）。
+- **宽锥是合法的**：`cos_outer` 可以是负数（>90° 的锥），不 clamp。只有 `fov >= 170°`
+  拒绝投影，因为没有任何透视板能覆盖半球 —— 拒绝就会让那盏灯退回标量路径，
+  而不是被悄悄掐成 90°。
+- 点光（`spot_scale == 0`）产生不了 cosines，`ShadowSpotLight::new` 返回 `None`，
+  planner 用 `inactive()` 占住它的索引（否则后面的灯会整体错位一格），不占层。
+
+### 33.4 门控必须在读纹素之前
+
+`shadow_spot_visibility` 的返回顺序是：点光 → 无槽 → 退化投影 → **锥外** →
+**超 range** → uv 越界，这六条都在读纹理之前 `return 1.0`。顺序不是风格问题：
+如果先在锥外读图再决定返回 1.0，帧还是对的，但采样成本与"无聚光时逐位不变"这两条
+保证都会失效，而且没有任何一个像素级断言能看出区别。所以镜像测试数的是**纹素读取次数**，
+不是只看返回值。
+
+通过门控之后才是 normal offset、按斜率放大的 bias
+（`slope = sqrt(1 - ndotl²) / max(ndotl, 0.15)`，与级联同口径）和
+3×3 `textureSampleCompareLevel`。两个 punctual arm（NPR 与 principled）都把它作为
+sample 的 visibility 乘入 —— `brdf.wesl` 是线性乘，所以传 `1.0` 与改动前逐位相同。
+AOV 的阴影平面按 `intensity * attenuation` 权重累加同一个可见度：被预算丢掉、
+或本像素没覆盖到的聚光记 1.0（未阴影），不是记 0（黑）—— 通道的口径是
+"照度加权的平均可见度"，不是"最坏情况"。
+
+### 33.5 证据
+
+| 证据 | 数字 |
+| --- | --- |
+| `PRISM_REQUIRE_GPU=1 cargo test -p prism_render_app --lib -- shadow` | **90 passed / 0 failed / 41.80s**（改动前 78） |
+| `-- area` / `-- composite` | 47/0（197.5s）、58/0（39.8s） |
+| `-- spot_mirror`（新增 D1 10 条） | 10/0 |
+| D2 `physical_gpu_spot_light_shadow_darkens_its_receiver` | `blocked = 0.000`、`open = 0.36914`、`ratio = 0.000` |
+| D2 诊断 | `spot_slots=1 spot_refused=0 layers=17 passes=1 caster_draws=2 caster_skipped=0 spot_taps=72` |
+| 遮挡体移出锥外那一帧 | 四通道与无遮挡帧 `to_bits()` 逐位相同 |
+| 锥外剖面（x=2.0，17 点） | 两帧都是 0.000；同位置再放一盏**点光**后该点 `> 0.02` ⇒ 锥门控只门控聚光，点光仍走标量路径 |
+
+夹具坑（值得记）：这批 GPU 夹具的 mesh 顶点本身就是世界坐标，`publish_quad` 的
+bounds 只影响剔除包围盒 —— 想"把遮挡体挪走"必须改顶点，改 bounds 是无效动作。
+
+### 33.6 仍未完成
+
+| 项 | 为什么 | 锚点 |
+| --- | --- | --- |
+| 点光 cube 阴影 | 需要六面/层预算与另一套采样；架构侧策略、面矩阵、深度双射已落库（§33.7） | task-42 在跑 |
+| 聚光没有 PCSS/变核 | 只有 3×3 硬 PCF，斜射边缘仍偏硬；聚光是小发射体，软化需求低但不是零 | `SHADOW_SPOT_PCF_TAPS`、`SHADOW_SPOT_TAP_BUDGET` |
+| 聚光与区域光同帧的层竞争 | 只做了"聚光先占 16..23、区域落 24..31、都满则区域被拒"的布局保证，没有混帧 D2 | `ShadowFramePlan::layer_mask` |
+| `light_index` 依赖 punctual 表槽位顺序 | 重建/压缩的那一帧可能错位；与区域光通路是同一条既有限制 | `shadow_spot_light_from` |
+
+### 33.7 点光 cube 的策略层（已落库，GPU 未接）
+
+`pkg/prism_render_architecture/src/lighting/shadow_point.rs` 先给出不依赖 GPU 的合同：
+
+- `CubeFace` 用硬件层序 `+X, -X, +Y, -Y, +Z, -Z`（cube map 的 face 顺序，也是
+  层偏移的分配顺序），`of_direction` 按主轴选面、并列按 `ALL` 序、零/非有限返回 `None`。
+- `point_face_projection` 给 `uv`（v 向下）、`axis_distance`；`axis_distance <= near`
+  或 `> far` 返回 `None` 而**不是** clamp —— clamp 正是自阴影 acne 的来源。
+- `point_face_matrix` = `look_at_rh` × `perspective_rh(90°)`，与解析投影共用同一个
+  `point_near_plane(far)`；`point_hardware_depth` / `point_linearize_depth` 是它的双射。
+- 这里抓到并修掉一个真 bug：`CubeFace::right()` 原本写 `up × forward`，但右手相机看
+  `forward` 时 +X 是 `forward × up`；旧符号让矩阵把接收点投到 uv 0.7 而解析投影说 0.3，
+  即阴影镜像落在接收者另一侧。新测试逐面比矩阵与解析投影（uv 与深度各 1e-4）。
+- 21 条 D1：面选择/并列/退化、右手三轴、uv 覆盖 9³ 网格 702 点、near/far 拒绝、
+  深度单调与往返、bias 上限、遮挡 oracle 与 bias 吸收接触遮挡体。
