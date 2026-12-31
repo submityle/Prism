@@ -420,3 +420,80 @@ $ cargo clippy -p prism_world_terrain --features mesh --offline
 见 §6：runtime 适配层、跨 face、河网拓扑、侵蚀物理、重建接线与跨 LOD morph、撤销栈、全局水面。
 它们的共同点是**都需要调用方的语境**（仿真口径、球面重采样、帧预算、撤销命令边界），塞进本模块
 会让「一个纯几何写回」变成「半个运行时」。
+
+## §9 跨 face reach 重投影与汇流级别（v2 追加）
+
+> 本节追加于 §1–§8 之后，**不改写历史条目**：§6.2「跨 face 未做」与 §6.3「不做支流级别」记录的是 v1 的
+> 边界，自 `RIVER_CARVE_VERSION = 2` 起由本节取代。其余未完成项（runtime 适配层、侵蚀物理、重建接线、
+> 撤销栈、全局水面）仍然成立。
+
+### 9.1 只复用 `face_seam` 这一套映射
+
+- 沿棱坐标一律走 `face_seam` 的 30 位定点：`FaceEdge::new(face, edge)` → `face_seam_neighbor` →
+  `map_lattice`（内部是 `from_lattice` → `map_param` → `to_lattice`）。方向位由 `map_param` 的
+  `reversed` 处理，本层不写第二张表、不做第二种取整。
+- 哪条棱是共享棱由 `face_seam_neighbor` 决定（24 条有向棱、对合）；本层只负责「按 `TileEdge::ALL` 的
+  固定序找第一条使两面相邻的棱」，答案唯一故可复现。
+- 非邻接面（含正对的两面）没有共享棱，返回 `CarveError::CrossFaceNotAdjacent{from, to}`，**不**退化成
+  「最近的棱」。
+- 反向配对自检：`back.face() != target || back.edge() != edge.edge()` 时同样拒绝。它挡的是「映射表被
+  改坏而恰好还能算出数」这一类静默错位。
+
+### 9.2 两个坐标都要带：沿棱 + 到棱的格距
+
+- 沿棱：`p[src_axis]` 经 30 位定点映射到邻居面。`from_lattice`/`to_lattice` 不取整（要求
+  `raw % step == 0`），故格点到格点精确；落不进对侧格点才 `ParamNotRepresentable`。
+- 跨棱：到共享棱的格距。两面关于棱所在平面互为镜像，**距离不变、侧位翻转**：
+  `across = |p[perp] - const_src|`，目标侧 `const_dst == 0 ? across : segments - across`
+  （`const_*` 是 `FaceEdge::constant_index`）。
+- 两个坐标都保留 ⇒ 映射是格点上的双射，`A→B→A` 逐位恒等。备选实现「只保留沿棱坐标」会把所有不在棱上
+  的点折到棱上、往返不恒等——这条被 `a_seam_projection_round_trips_every_lattice_point` 排除。
+
+### 9.3 一条 reach 仍是一条河
+
+- 每个点无论作者标的是本面还是邻面都重投影到 store 的面上，整条折线产出**一条** `CarveReach`，中途
+  不切开：`FACE→NEIGHBOR→FACE` 是一条连续河道，而不是「两段 + 一段丢掉」。
+- 连续重复格点去重（只碰一下棱的 reach 恰好结束在棱上，不多出零长度尾巴）；投影后退化为单点则跳过
+  （没有方向，不产生下切）。
+- 语义边界：邻面深处（离棱 `d` 格）会镜射到本面同样 `d` 格处。这是镜像对称的直接后果，不是插值；
+  要「沿球面越走越远」需要球面弧长，属 §9.7。
+
+### 9.4 汇流级别：整数、越大越深、扣在前缀最小之后
+
+- `CarveReach::with_order(u32)` / `CarveFaceReach::with_order(u32)`，`order = 0` 是源头。
+- 深度 `order_depth_mm(order) = min(order, CARVE_ORDER_MAX) * CARVE_ORDER_DEPTH_MM`，
+  `CARVE_ORDER_DEPTH_MM = 250`、`CARVE_ORDER_MAX = 8`。饱和是刻意的：outlet 编号再大也不会无限加深。
+- 扣减位置在 `channel_caps`：**先**取前缀最小 `prefix_min`，**再** `cap.checked_sub(order_depth)`。
+  三条理由：① 非增序列减同一常数仍非增 ⇒ 下游 cap 不高于上游；② `min` 与常量平移可交换 ⇒ 多 reach
+  顺序无关；③ 若在每个站位都从「当前 cap」再减一次，深度会按站位线性叠加，把河床压成与设计无关的斜坡。
+- 只作用于走廊内样本，河岸逐位不动（测试断言 `(9,1)`、`(1,2)` 等于基态）。
+- 与既有 `min` 合并一致：更深级别与更浅的重叠，取更深的那条。
+
+### 9.5 新的一维预算，仍 fail-closed
+
+- `CarveLimits::max_cross_face_points` 由 `CarveLimits::new` 置 **0**（默认拒绝任何面标签 reach，
+  opt-in），用 `with_cross_face_points(n)` 显式放开。
+- 检查在**任何重投影之前**：先把所有面标签 reach 的点数 `checked_add` 求和，超限即
+  `CrossFaceLimit{points, limit}`——此时还没映射、没合并、没扫描，store 逐位不变。
+- 准入后逐 reach 计 `charge_work(len)` 与 `charge_bytes(len * 32)`（与既有 work/byte 同一本账）。
+- 另外两处拒绝：`face_side > FACE_SEAM_PARAM_ONE`（30 位装不下该 LOD 的格点）→
+  `SeamLodOutOfRange{segments}`；单个索引越面边 → `Seam(ParamNotRepresentable)`。
+
+### 9.6 验证证据（无容差）
+
+要点：4 条棱 × 17 × 17 = 1156 点往返恒等；逐点「到棱等距」+ 距离带点数两侧相等 + 沿棱索引是置换
+（不是折叠）；跨面 reach 与同面等价 reach 的账本除两个新字段外逐字段相等、提交后 16 个 tile 的 `i16`
+样本全等；order `0/1/2/8/15` 河床 `200/−50/−300/−1800/−1800`；`monotone_mm == applied_mm == −5850`；
+预算 limit 0/1 各拒一次且 `{points, limit}` 精确、指纹与 `revision` 不变；两遍 `fingerprint()`/
+`ledger()`/全 store 逐位相同。完整数字见 `docs/version/v0.1.0.md` 的「`river_carve` v2」段与 §5。
+
+### 9.7 已知边界（本切片的诚实边界）
+
+1. 只支持**同 level、同间距**的邻面（`CarveFaceReach` 的索引与 store 的 `segments` 同一口径）。
+   `map_lattice` 本身已带 `source_segments`/`neighbor_segments`，支持跨 LOD 只差「`CarveGeometry` 持有
+   两面各自的 lattice」，接入点属下一刀。
+2. 跨棱方向是镜像而非球面弧长（见 9.3）。真正的球面重采样需要球面几何，不在本层。
+3. 只支持一跳相邻面。`FACE→NEIGHBOR→OTHER`（OTHER 与本面不邻）在 OTHER 那个点被拒绝，不做链式投影。
+4. 级别只缩放深度，不改宽度、流量、弯曲度；汇流点判定与 Strahler 编号仍由调用方给，本层只吃整数。
+5. `RIVER_CARVE_VERSION` 1 → 2 仅因为 `CarveLedger` 多了两个字段（指纹覆盖它们）；`face_seam.rs`
+   **零改动**（只读复用），它既有的 20 项测试逐项未变。

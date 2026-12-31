@@ -65,6 +65,9 @@ mod rebake;
 mod representation;
 mod river_carve;
 #[cfg(test)]
+#[path = "../text/unit/river_carve_face_tests.rs"]
+mod river_carve_face_tests;
+#[cfg(test)]
 #[path = "../text/unit/river_carve_tests.rs"]
 mod river_carve_tests;
 #[cfg(feature = "scatter")]
@@ -226,9 +229,9 @@ pub use representation::{
     TerrainRepresentationSelector, VoxelSpec,
 };
 pub use river_carve::{
-    apply_carve, prepare_carve, revert_carve, CarveBounds, CarveCommit, CarveError, CarveLedger,
-    CarveLimits, CarvePlan, CarveReach, CarveRequest, CarveRevert, CarveSample, CarveSampleKind,
-    RIVER_CARVE_VERSION,
+    apply_carve, prepare_carve, revert_carve, CarveBounds, CarveCommit, CarveError, CarveFacePoint,
+    CarveFaceReach, CarveLedger, CarveLimits, CarvePlan, CarveReach, CarveRequest, CarveRevert,
+    CarveSample, CarveSampleKind, CARVE_ORDER_DEPTH_MM, CARVE_ORDER_MAX, RIVER_CARVE_VERSION,
 };
 #[cfg(feature = "scatter")]
 pub use scatter_deletion::{filter_heightfield_scatter, DeletionFilteredHeightfieldScatter};

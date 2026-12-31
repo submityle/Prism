@@ -22,7 +22,10 @@
 //!    is directed upstream to downstream, so the resulting bed is monotone
 //!    (`h[i] >= h[i + 1]`): no reverse slope, no dead water. Caps from several
 //!    reaches combine with `min`, which makes the outcome independent of reach
-//!    order.
+//!    order. A reach also carries a confluence *order*: every order step below the
+//!    headwaters lowers its whole cap by [`CARVE_ORDER_DEPTH_MM`], so a downstream
+//!    reach never keeps a bed above its upstream one, while the bonus saturates at
+//!    [`CARVE_ORDER_MAX`] and can never invert the prefix minimum itself.
 //! 4. **Clamp and write.** The result is clamped to the lattice's elevation range
 //!    and expanded onto *every* tile that owns a sample. A sample on a tile
 //!    border is owned by both tiles, so both sides move together and the seam
@@ -31,6 +34,28 @@
 //!    [`HeightfieldEditStore::prepare_sample_writes`], i.e. the same
 //!    preflight/apply/revert transaction the brush path uses. A refusal changes
 //!    nothing, and a revert restores the exact integer pre-image.
+//!
+//! # Cube-face seams
+//!
+//! A reach that leaves one cube face continues on a neighbouring face as a
+//! [`CarveFaceReach`]: every point is tagged with the face it was authored on.
+//! Before anything is merged or splatted, such a reach is reprojected onto the
+//! lattice of the store's face through the `face_seam` module's 30-bit
+//! fixed-point `SeamParam` — the parameter the mesh weld already uses, so the crate keeps
+//! exactly one seam mapping instead of a second, drift-prone one.
+//!
+//! The along-seam coordinate is carried by `map_lattice` together with the
+//! pairing's direction bit; the across-seam coordinate collapses onto the shared
+//! edge, because a point strictly inside the other face has no exact image here.
+//! The projection is therefore the closest point of the seam, and it is an exact
+//! involutive map on seam points: `A -> B -> A` returns the input bits, and the
+//! sub-reach a cross-face reach carves on one face is bit-identical to the
+//! same-face reach written out by hand.
+//!
+//! One store owns one face, so a cross-face reach writes only this store's side
+//! of the seam; the other side is that face's store and comes from the same
+//! projection there. Faces that share no edge are refused rather than
+//! approximated.
 //!
 //! # Ledger identities
 //!
@@ -69,14 +94,34 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::face_seam::{
+    face_seam_neighbor, FaceAxis, FaceEdge, FaceSeamError, FACE_SEAM_PARAM_ONE,
+};
 use crate::heightfield_edit::{
     HeightEditCommit, HeightEditError, HeightEditInvalidation, HeightEditLattice, HeightEditLimits,
     HeightEditPlan, HeightEditRevert, HeightEditSampleWrite, HeightfieldEditStore,
 };
-use crate::{CubeFace, TileError, TileKey};
+use crate::{CubeFace, TileEdge, TileError, TileKey};
 
 /// Revision of the carve, ledger and write-back contract.
-pub const RIVER_CARVE_VERSION: u32 = 1;
+///
+/// Version `2` adds cross-face reach reprojection and confluence order scaling;
+/// both are folded into [`CarvePlan::fingerprint`].
+pub const RIVER_CARVE_VERSION: u32 = 2;
+
+/// Cut depth one confluence order step adds below the reach's own bed.
+///
+/// Millimetres per order, so order `k` cuts `k * CARVE_ORDER_DEPTH_MM` deeper than
+/// the headwaters of the same network. The step is a whole number of millimetres,
+/// so no level ever introduces a fraction.
+pub const CARVE_ORDER_DEPTH_MM: i64 = 250;
+
+/// Highest confluence order that still deepens the cut.
+///
+/// Orders past this saturate instead of running away: a caller that numbers its
+/// network `0..=255` gets at most `CARVE_ORDER_MAX * CARVE_ORDER_DEPTH_MM` of extra
+/// depth, which keeps the bonus far below any plausible elevation range.
+pub const CARVE_ORDER_MAX: u32 = 8;
 
 /// One in Q16, i.e. the weight of a whole cell.
 const WEIGHT_ONE: u32 = 1 << 16;
@@ -167,14 +212,20 @@ impl CarveSample {
 /// Reaches carry no ordering between themselves — the carve combines their
 /// constraints with `min` — but the order of the points inside one reach is
 /// semantic: it is the flow direction the monotone constraint follows.
+///
+/// A reach also carries a *confluence order*. Order `0` is a headwater reach and
+/// cuts exactly at its own prefix minimum; every order above that deepens the
+/// whole channel by [`CARVE_ORDER_DEPTH_MM`], so a trunk reach can be sunk into
+/// the bed its tributaries already cut without a second pass.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CarveReach {
     points: Vec<[i64; 2]>,
     width_mm: u32,
+    order: u32,
 }
 
 impl CarveReach {
-    /// Creates a reach from at least two points and a positive corridor width.
+    /// Creates a headwater reach from at least two points and a positive width.
     pub fn new(points: &[[i64; 2]], width_mm: u32) -> Result<Self, CarveError> {
         if points.len() < 2 || width_mm == 0 {
             return Err(CarveError::InvalidReach);
@@ -195,7 +246,17 @@ impl CarveReach {
         Ok(Self {
             points: owned,
             width_mm,
+            order: 0,
         })
+    }
+
+    /// Replaces the confluence order of this reach.
+    ///
+    /// The order is a free-form integer level (stride order, Strahler order, or
+    /// the caller's own numbering): only `0..=CARVE_ORDER_MAX` changes the cut, so
+    /// an unbounded numbering stays inside the documented depth window.
+    pub fn with_order(self, order: u32) -> Self {
+        Self { order, ..self }
     }
 
     /// The reach polyline, upstream first.
@@ -206,6 +267,99 @@ impl CarveReach {
     /// Full corridor width, millimetres.
     pub const fn width_mm(&self) -> u32 {
         self.width_mm
+    }
+
+    /// Confluence order: `0` at the headwaters, larger further downstream.
+    pub const fn order(&self) -> u32 {
+        self.order
+    }
+}
+
+/// One reach point tagged with the cube face whose lattice it was authored on.
+///
+/// Seam parameters are defined on lattice rails, not on millimetres, so a
+/// cross-face reach is expressed in lattice indices: index `[u32; 2]` of `face`,
+/// with both components in `0..=segments`, exactly like
+/// [`CarveGeometry::nearest_index`] produces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CarveFacePoint {
+    face: CubeFace,
+    index: [u32; 2],
+}
+
+impl CarveFacePoint {
+    /// Creates a face-tagged lattice point.
+    pub const fn new(face: CubeFace, index: [u32; 2]) -> Self {
+        Self { face, index }
+    }
+
+    /// The face the point was authored on.
+    pub const fn face(self) -> CubeFace {
+        self.face
+    }
+
+    /// The lattice index on that face.
+    pub const fn index(self) -> [u32; 2] {
+        self.index
+    }
+}
+
+/// A directed reach whose points may sit on different cube faces.
+///
+/// Consecutive points on different faces describe one reach that crosses a seam;
+/// the pair must name faces that share an edge, and each point is reprojected
+/// onto the store's face with the seam parameter of
+/// [`face_seam_neighbor`] before the carve sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CarveFaceReach {
+    points: Vec<CarveFacePoint>,
+    width_mm: u32,
+    order: u32,
+}
+
+impl CarveFaceReach {
+    /// Creates a face-tagged reach from at least two points and a positive width.
+    pub fn new(points: &[CarveFacePoint], width_mm: u32) -> Result<Self, CarveError> {
+        if points.len() < 2 || width_mm == 0 {
+            return Err(CarveError::InvalidReach);
+        }
+        let mut owned: Vec<CarveFacePoint> = reserve(points.len())?;
+        owned.extend_from_slice(points);
+        let mut total_sq = 0i128;
+        for pair in owned.windows(2) {
+            let squared = segment_squared_length(lattice_of(pair[0]), lattice_of(pair[1]))?;
+            total_sq = total_sq
+                .checked_add(squared)
+                .ok_or(CarveError::CoordinateOverflow)?;
+        }
+        if total_sq == 0 {
+            return Err(CarveError::InvalidReach);
+        }
+        Ok(Self {
+            points: owned,
+            width_mm,
+            order: 0,
+        })
+    }
+
+    /// Replaces the confluence order of this reach; see [`CarveReach::with_order`].
+    pub fn with_order(self, order: u32) -> Self {
+        Self { order, ..self }
+    }
+
+    /// The reach polyline, upstream first, in authoring-face indices.
+    pub fn points(&self) -> &[CarveFacePoint] {
+        &self.points
+    }
+
+    /// Full corridor width, millimetres.
+    pub const fn width_mm(&self) -> u32 {
+        self.width_mm
+    }
+
+    /// Confluence order: `0` at the headwaters, larger further downstream.
+    pub const fn order(&self) -> u32 {
+        self.order
     }
 }
 
@@ -229,6 +383,12 @@ pub struct CarveLimits {
     pub max_work_units: usize,
     /// Maximum logical peak payload.
     pub max_bytes: usize,
+    /// Maximum face-tagged reach points the seam projection may admit.
+    ///
+    /// Defaults to `0` for a limit built by [`CarveLimits::new`]: cross-face
+    /// reprojection is opt-in, so a caller that never authored a
+    /// [`CarveFaceReach`] cannot start paying for one by accident.
+    pub max_cross_face_points: usize,
 }
 
 impl CarveLimits {
@@ -244,6 +404,15 @@ impl CarveLimits {
             max_grid_points,
             max_work_units,
             max_bytes,
+            max_cross_face_points: 0,
+        }
+    }
+
+    /// Sets the seam-projection limit of a batch that carries face-tagged reaches.
+    pub const fn with_cross_face_points(self, max_cross_face_points: usize) -> Self {
+        Self {
+            max_cross_face_points,
+            ..self
         }
     }
 }
@@ -253,6 +422,7 @@ impl CarveLimits {
 pub struct CarveRequest<'a> {
     samples: &'a [CarveSample],
     reaches: &'a [CarveReach],
+    face_reaches: &'a [CarveFaceReach],
     bounds: CarveBounds,
 }
 
@@ -262,6 +432,7 @@ impl<'a> CarveRequest<'a> {
         Self {
             samples,
             reaches,
+            face_reaches: &[],
             bounds: CarveBounds::Reject,
         }
     }
@@ -269,6 +440,14 @@ impl<'a> CarveRequest<'a> {
     /// Replaces the out-of-lattice policy.
     pub const fn with_bounds(self, bounds: CarveBounds) -> Self {
         Self { bounds, ..self }
+    }
+
+    /// Adds reaches that may cross cube-face seams.
+    pub const fn with_face_reaches(self, face_reaches: &'a [CarveFaceReach]) -> Self {
+        Self {
+            face_reaches,
+            ..self
+        }
     }
 
     /// Input samples, in caller order.
@@ -279,6 +458,11 @@ impl<'a> CarveRequest<'a> {
     /// Reach polylines.
     pub const fn reaches(&self) -> &'a [CarveReach] {
         self.reaches
+    }
+
+    /// Face-tagged reach polylines.
+    pub const fn face_reaches(&self) -> &'a [CarveFaceReach] {
+        self.face_reaches
     }
 
     /// Out-of-lattice policy.
@@ -327,6 +511,10 @@ pub struct CarveLedger {
     pub monotone_adjusted_samples: usize,
     /// Lattice samples the height range clamped.
     pub range_clamped_samples: usize,
+    /// Face-tagged reach points the seam projection admitted.
+    pub cross_face_points: usize,
+    /// Sub-reaches the seam projection carved on this store's face.
+    pub cross_face_reaches: usize,
     /// Work units charged against [`CarveLimits`].
     pub work_units: usize,
     /// Logical peak payload charged against [`CarveLimits`].
@@ -557,6 +745,27 @@ pub enum CarveError {
         /// Admitted bytes.
         limit: usize,
     },
+    /// The seam-projection budget would be exceeded.
+    CrossFaceLimit {
+        /// Face-tagged reach points submitted.
+        points: usize,
+        /// Admitted face-tagged reach points.
+        limit: usize,
+    },
+    /// Two reach points name faces that do not share an edge.
+    CrossFaceNotAdjacent {
+        /// Face of the first point.
+        from: CubeFace,
+        /// Face of the second point.
+        to: CubeFace,
+    },
+    /// A face lattice is too dense for the 30-bit seam parameter.
+    SeamLodOutOfRange {
+        /// Cells along one face edge.
+        segments: u32,
+    },
+    /// The seam parameter of a lattice point was refused.
+    Seam(FaceSeamError),
     /// A sample spills outside the lattice and the batch refuses to clip.
     OutsideLattice {
         /// Position of the offending merged sample.
@@ -625,6 +834,19 @@ impl fmt::Display for CarveError {
                 formatter,
                 "river carve needs {bytes} bytes but the limit is {limit}"
             ),
+            Self::CrossFaceLimit { points, limit } => write!(
+                formatter,
+                "river carve reprojects {points} seam points but the limit is {limit}"
+            ),
+            Self::CrossFaceNotAdjacent { from, to } => write!(
+                formatter,
+                "river carve cannot reproject {from:?} onto {to:?}: the faces share no edge"
+            ),
+            Self::SeamLodOutOfRange { segments } => write!(
+                formatter,
+                "river carve cannot index {segments} cells per face edge in 30 seam bits"
+            ),
+            Self::Seam(error) => write!(formatter, "river carve seam parameter refused: {error:?}"),
             Self::OutsideLattice { position_mm } => write!(
                 formatter,
                 "river carve sample at {position_mm:?} spills outside the lattice"
@@ -677,19 +899,23 @@ pub fn prepare_carve(
     budget.charge_work(request.samples().len())?;
     budget.charge_bytes(request.samples().len() * 40)?;
 
+    // The seam projection is the only step that reads a face other than the
+    // store's, and it is the one new budget dimension, so it runs before any
+    // merge or sweep can allocate: a refused seam batch leaves the store
+    // bit-unchanged instead of half-swept.
+    let projected = project_face_reaches(&geometry, request.face_reaches(), &mut budget)?;
+    let mut local: Vec<CarveReach> = reserve(request.reaches().len() + projected.reaches.len())?;
+    local.extend_from_slice(request.reaches());
+    local.extend(projected.reaches.iter().cloned());
+
     let merged = merge_samples(request.samples())?;
     let requested_mm = merged.values().copied().sum::<i128>();
 
     let mut splat = splat_samples(&geometry, &merged, request.bounds(), &mut budget)?;
     let splat_mm = splat.allocations.values().copied().sum::<i128>();
 
-    let (caps, stations, corridor_points) = channel_caps(
-        store,
-        &geometry,
-        request.reaches(),
-        &splat.allocations,
-        &mut budget,
-    )?;
+    let (caps, stations, corridor_points) =
+        channel_caps(store, &geometry, &local, &splat.allocations, &mut budget)?;
 
     let mut ledger = CarveLedger {
         samples: request.samples().len(),
@@ -698,6 +924,8 @@ pub fn prepare_carve(
         stations,
         corridor_points,
         out_of_lattice_samples: splat.out_of_lattice_samples,
+        cross_face_points: projected.points,
+        cross_face_reaches: projected.reaches.len(),
         requested_mm,
         splatted_mm: splat_mm,
         dropped_mm: splat.dropped_mm,
@@ -849,6 +1077,196 @@ impl CarveGeometry {
     fn tile(self, x: u32, z: u32) -> Result<TileKey, CarveError> {
         Ok(TileKey::new(self.face, self.level, x, z)?)
     }
+}
+
+/// Depth a confluence order adds below the reach's own upstream bed.
+///
+/// The map is monotone and saturating: `order <= CARVE_ORDER_MAX` is linear at
+/// [`CARVE_ORDER_DEPTH_MM`] per step, and every larger order returns the same
+/// depth, so an unbounded network numbering cannot push a bed through the
+/// elevation range by accident.
+pub(crate) fn order_depth_mm(order: u32) -> i64 {
+    i64::from(order.min(CARVE_ORDER_MAX)) * CARVE_ORDER_DEPTH_MM
+}
+
+/// The index pair of a face-tagged point, widened for the integer helpers.
+fn lattice_of(point: CarveFacePoint) -> [i64; 2] {
+    [i64::from(point.index()[0]), i64::from(point.index()[1])]
+}
+
+/// Lattice axis of a [`FaceAxis`], as an index component.
+pub(crate) const fn axis_index(axis: FaceAxis) -> usize {
+    match axis {
+        FaceAxis::U => 0,
+        FaceAxis::V => 1,
+    }
+}
+
+/// Rejects a lattice index past the end of a `segments`-cell face edge.
+pub(crate) fn check_lattice_index(segments: u32, index: [u32; 2]) -> Result<(), CarveError> {
+    if index[0] > segments || index[1] > segments {
+        return Err(CarveError::Seam(FaceSeamError::ParamNotRepresentable));
+    }
+    Ok(())
+}
+
+/// The edge of `face` that pairs with `neighbor`, if the two faces share one.
+///
+/// The search walks [`TileEdge::ALL`] in its fixed order, so the answer is
+/// canonical; opposite faces share no edge and are reported instead of being
+/// approximated by the nearest one.
+pub(crate) fn seam_edge_between(
+    face: CubeFace,
+    neighbor: CubeFace,
+) -> Result<FaceEdge, CarveError> {
+    for edge in TileEdge::ALL {
+        let candidate = FaceEdge::new(face, edge);
+        if face_seam_neighbor(candidate).face() == neighbor {
+            return Ok(candidate);
+        }
+    }
+    Err(CarveError::CrossFaceNotAdjacent {
+        from: face,
+        to: neighbor,
+    })
+}
+
+/// Projects a lattice point of one face onto the lattice of another face.
+///
+/// The along-seam coordinate travels through `SeamParam`: the source lattice index
+/// becomes a 30-bit parameter, the pairing's direction bit mirrors it, and the
+/// neighbour's lattice step turns it back into an index. Because `map_lattice` is
+/// the same call the mesh weld uses, a seam point and a welded seam vertex cannot
+/// disagree — there is no second mapping to drift.
+///
+/// The across-seam coordinate is the distance from the shared edge, in cells. The
+/// two faces are mirror images about the seam plane, so that distance is the same
+/// on both sides and only the side it is measured from flips; carrying it over
+/// makes the projection a lattice bijection, so `A -> B -> A` returns the exact
+/// bits it started from instead of folding every off-seam point onto the edge.
+pub(crate) fn project_seam_index(
+    target: CubeFace,
+    segments: u32,
+    point: CarveFacePoint,
+) -> Result<[u32; 2], CarveError> {
+    if point.face() == target {
+        return Ok(point.index());
+    }
+    let edge = seam_edge_between(target, point.face())?;
+    let pairing = face_seam_neighbor(edge);
+    // `face_seam_neighbor` is involutive, so pairing the neighbour's edge again
+    // gives the map that carries the source face's parameters onto `target`.
+    let source_edge = FaceEdge::new(point.face(), pairing.edge());
+    let back = face_seam_neighbor(source_edge);
+    if back.face() != target || back.edge() != edge.edge() {
+        return Err(CarveError::CrossFaceNotAdjacent {
+            from: point.face(),
+            to: target,
+        });
+    }
+    let source_axis = axis_index(source_edge.axis());
+    let target_axis = axis_index(edge.axis());
+    let along = point.index()[source_axis];
+    if along > segments {
+        return Err(CarveError::Seam(FaceSeamError::ParamNotRepresentable));
+    }
+    let mapped = back
+        .map_lattice(along, segments, segments)
+        .map_err(CarveError::Seam)?;
+    // The two faces are mirror images about the seam plane, so a point's distance
+    // from the shared edge is the same on both; only the side it is measured from
+    // flips, which is exactly the edge's constant index. Keeping that distance is
+    // what makes the map invertible: collapsing it onto the edge would lose every
+    // point that is not already on the seam.
+    let across = point.index()[1 - source_axis].abs_diff(source_edge.constant_index(segments));
+    if across > segments {
+        return Err(CarveError::Seam(FaceSeamError::ParamNotRepresentable));
+    }
+    let across = if edge.constant_index(segments) == 0 {
+        across
+    } else {
+        segments - across
+    };
+    let mut index = [0u32; 2];
+    index[target_axis] = mapped;
+    index[1 - target_axis] = across;
+    Ok(index)
+}
+
+/// Sub-reaches one face-tagged list contributes to a single store.
+struct ProjectedReaches {
+    reaches: Vec<CarveReach>,
+    points: usize,
+}
+
+/// Reprojects every face-tagged reach onto the store's face before any sweep.
+///
+/// The seam budget is checked first, so a batch that is too large is refused
+/// before a single point is mapped; per-point work and payload are charged only
+/// once the batch is admitted.
+fn project_face_reaches(
+    geometry: &CarveGeometry,
+    reaches: &[CarveFaceReach],
+    budget: &mut CarveBudget,
+) -> Result<ProjectedReaches, CarveError> {
+    let mut points = 0usize;
+    for reach in reaches {
+        points = points
+            .checked_add(reach.points().len())
+            .ok_or(CarveError::SizeOverflow)?;
+    }
+    if points > budget.limits.max_cross_face_points {
+        return Err(CarveError::CrossFaceLimit {
+            points,
+            limit: budget.limits.max_cross_face_points,
+        });
+    }
+    let segments = geometry.face_side;
+    if segments > FACE_SEAM_PARAM_ONE {
+        return Err(CarveError::SeamLodOutOfRange { segments });
+    }
+    let mut projected: Vec<CarveReach> = reserve(reaches.len())?;
+    for reach in reaches {
+        budget.charge_work(reach.points().len())?;
+        budget.charge_bytes(reach.points().len() * 32)?;
+        project_one_reach(geometry, reach, &mut projected)?;
+    }
+    Ok(ProjectedReaches {
+        reaches: projected,
+        points,
+    })
+}
+
+/// Projects one face-tagged reach onto the store's face as one polyline.
+///
+/// Every point is reprojected, whether it was authored on the store's face or on a
+/// neighbour, so a reach that starts here, leaves over a seam, and comes back stays
+/// one continuous river instead of being cut into unrelated pieces. Consecutive
+/// duplicate lattice points are dropped — a reach that merely touches the seam ends
+/// exactly on it rather than gaining a zero-length tail — and a reach that collapses
+/// to a single point carries no direction, so it is skipped.
+fn project_one_reach(
+    geometry: &CarveGeometry,
+    reach: &CarveFaceReach,
+    out: &mut Vec<CarveReach>,
+) -> Result<(), CarveError> {
+    let face = geometry.face;
+    let segments = geometry.face_side;
+    let mut points: Vec<[i64; 2]> = reserve(reach.points().len())?;
+    let mut previous: Option<[u32; 2]> = None;
+    for point in reach.points() {
+        check_lattice_index(segments, point.index())?;
+        let index = project_seam_index(face, segments, *point)?;
+        if previous == Some(index) {
+            continue;
+        }
+        previous = Some(index);
+        points.push(geometry.position_of([i64::from(index[0]), i64::from(index[1])])?);
+    }
+    if points.len() >= 2 {
+        out.push(CarveReach::new(&points, reach.width_mm())?.with_order(reach.order()));
+    }
+    Ok(())
 }
 
 /// Four-dimensional, fail-closed admission accounting.
@@ -1092,6 +1510,13 @@ fn splat_samples(
 /// still cutting the whole cross-section to one water level. Caps from several
 /// reaches combine with `min`, so the outcome does not depend on the order the
 /// reaches were submitted in.
+///
+/// The confluence order is applied *after* the running minimum: the prefix
+/// minimum follows the bed, and the order's depth is subtracted from the whole
+/// cap. Subtracting a per-reach constant therefore keeps the bed monotone (a
+/// non-increasing sequence stays non-increasing), keeps two reaches independent
+/// (`min` of shifted caps is the shift of the `min`), and makes a deeper order
+/// strictly deeper everywhere instead of only at the first station.
 fn channel_caps(
     store: &HeightfieldEditStore,
     geometry: &CarveGeometry,
@@ -1109,6 +1534,7 @@ fn channel_caps(
         let radius_sq = radius
             .checked_mul(radius)
             .ok_or(CarveError::CoordinateOverflow)?;
+        let order_depth = order_depth_mm(reach.order());
         let cells = if radius == 0 {
             0i64
         } else {
@@ -1209,6 +1635,9 @@ fn channel_caps(
                 Some(current) => current.min(minimum),
             };
             prefix_min = Some(cap);
+            let cap = cap
+                .checked_sub(order_depth)
+                .ok_or(CarveError::CoordinateOverflow)?;
             for point in &points {
                 match caps.get_mut(point) {
                     Some(existing) => {
@@ -1472,6 +1901,8 @@ fn fingerprint(bounds: CarveBounds, ledger: &CarveLedger, writes: &[HeightEditSa
         ledger.out_of_lattice_samples as u64,
         ledger.monotone_adjusted_samples as u64,
         ledger.range_clamped_samples as u64,
+        ledger.cross_face_points as u64,
+        ledger.cross_face_reaches as u64,
     ] {
         state = fold_u64(state, value);
     }
