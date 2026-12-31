@@ -172,14 +172,14 @@ impl RuntimePatchDescriptor {
         if bytes.len() < HEADER_LEN + HASH_LEN {
             return Err(PatchDescriptorError::Truncated);
         }
-        if bytes[..8] != PATCH_MAGIC {
+        if read_fixed::<8>(bytes, 0)? != PATCH_MAGIC {
             return Err(PatchDescriptorError::BadMagic);
         }
-        let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let version = u16::from_le_bytes(read_fixed::<2>(bytes, 8)?);
         if version != PATCH_VERSION {
             return Err(PatchDescriptorError::UnsupportedVersion(version));
         }
-        if bytes[10..12] != [0, 0] {
+        if read_fixed::<2>(bytes, 10)? != [0, 0] {
             return Err(PatchDescriptorError::InvalidFormat);
         }
         let body_end = bytes
@@ -189,8 +189,7 @@ impl RuntimePatchDescriptor {
         if blake3::hash(&bytes[..body_end]).as_bytes() != &bytes[body_end..] {
             return Err(PatchDescriptorError::HashMismatch);
         }
-        let count =
-            u32::from_le_bytes(bytes[HEADER_LEN - 4..HEADER_LEN].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(read_fixed::<4>(bytes, HEADER_LEN - 4)?) as usize;
         let guid_bytes = count
             .checked_mul(16)
             .ok_or(PatchDescriptorError::InvalidFormat)?;
@@ -212,18 +211,18 @@ impl RuntimePatchDescriptor {
                 .checked_add(16)
                 .ok_or(PatchDescriptorError::InvalidFormat)?;
             removed_guids.push(StableGuid::from_u128(u128::from_le_bytes(
-                bytes[cursor..end].try_into().unwrap(),
+                read_fixed::<16>(bytes, cursor)?,
             )));
             cursor = end;
         }
         let descriptor = Self {
-            base_revision: u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
-            target_revision: u64::from_le_bytes(bytes[20..28].try_into().unwrap()),
-            base_build_manifest_hash: bytes[28..60].try_into().unwrap(),
-            target_build_manifest_hash: bytes[60..92].try_into().unwrap(),
-            base_runtime_manifest_hash: bytes[92..124].try_into().unwrap(),
-            target_runtime_manifest_hash: bytes[124..156].try_into().unwrap(),
-            patch_runtime_manifest_hash: bytes[156..188].try_into().unwrap(),
+            base_revision: u64::from_le_bytes(read_fixed::<8>(bytes, 12)?),
+            target_revision: u64::from_le_bytes(read_fixed::<8>(bytes, 20)?),
+            base_build_manifest_hash: read_fixed::<32>(bytes, 28)?,
+            target_build_manifest_hash: read_fixed::<32>(bytes, 60)?,
+            base_runtime_manifest_hash: read_fixed::<32>(bytes, 92)?,
+            target_runtime_manifest_hash: read_fixed::<32>(bytes, 124)?,
+            patch_runtime_manifest_hash: read_fixed::<32>(bytes, 156)?,
             removed_guids,
         };
         descriptor.validate()?;
@@ -231,57 +230,14 @@ impl RuntimePatchDescriptor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn descriptor_round_trips_and_is_canonical() {
-        let descriptor = RuntimePatchDescriptor::new(
-            4,
-            5,
-            [1; 32],
-            [2; 32],
-            [3; 32],
-            [4; 32],
-            [5; 32],
-            vec![StableGuid::from_u128(3), StableGuid::from_u128(9)],
-        )
-        .unwrap();
-        let encoded = descriptor.encode().unwrap();
-        assert_eq!(
-            RuntimePatchDescriptor::decode(&encoded).unwrap(),
-            descriptor
-        );
-    }
-
-    #[test]
-    fn descriptor_rejects_rollback_duplicate_and_tampering() {
-        assert_eq!(
-            RuntimePatchDescriptor::new(5, 5, [0; 32], [0; 32], [0; 32], [0; 32], [0; 32], vec![]),
-            Err(PatchDescriptorError::TargetNotNewer { base: 5, target: 5 })
-        );
-        assert_eq!(
-            RuntimePatchDescriptor::new(
-                1,
-                2,
-                [0; 32],
-                [0; 32],
-                [0; 32],
-                [0; 32],
-                [0; 32],
-                vec![StableGuid::from_u128(2), StableGuid::from_u128(2)],
-            ),
-            Err(PatchDescriptorError::NonCanonicalGuids)
-        );
-        let descriptor =
-            RuntimePatchDescriptor::new(1, 2, [0; 32], [0; 32], [0; 32], [0; 32], [0; 32], vec![])
-                .unwrap();
-        let mut encoded = descriptor.encode().unwrap();
-        encoded[20] ^= 1;
-        assert_eq!(
-            RuntimePatchDescriptor::decode(&encoded),
-            Err(PatchDescriptorError::HashMismatch)
-        );
-    }
+/// Reads exactly `N` bytes at `at`, reporting `Truncated` instead of panicking.
+fn read_fixed<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], PatchDescriptorError> {
+    bytes
+        .get(at..at + N)
+        .and_then(|slice| <[u8; N]>::try_from(slice).ok())
+        .ok_or(PatchDescriptorError::Truncated)
 }
+
+#[cfg(test)]
+#[path = "../text/unit/patch_descriptor.rs"]
+mod patch_descriptor_tests;
