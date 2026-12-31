@@ -123,7 +123,7 @@ mod heightfield_capsule_manifold_gpu;
 mod heightfield_gpu;
 mod heightfield_obb_manifold;
 mod heightfield_obb_manifold_gpu;
-mod layout;
+pub(crate) mod layout;
 mod manifold;
 mod minkowski;
 mod obb;

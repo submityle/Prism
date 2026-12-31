@@ -86,6 +86,7 @@ pub mod radix;
 pub mod rigid;
 pub mod runtime;
 pub mod scan;
+pub mod terrain_contact;
 pub mod vbd;
 pub mod xpbd;
 
@@ -226,6 +227,14 @@ pub use runtime::{
     MpmRuntimeConfig, MpmRuntimeError,
 };
 pub use scan::{cpu_compact, cpu_exclusive_scan, GpuScan};
+pub use terrain_contact::{
+    cpu_terrain_triangle_contacts, quantise_q16, quantise_um, um_to_m, GpuTerrainContact,
+    TerrainBackendPolicy, TerrainBox, TerrainContactClass, TerrainContactConfig,
+    TerrainContactError, TerrainContactPlan, TerrainContactReport, TerrainContactRequest,
+    TerrainContactRuntime, TerrainFallbackReason, TerrainPair, TerrainRoute, TerrainTriangle,
+    TerrainTriangleContact, TERRAIN_MAX_CANDIDATES, TERRAIN_MAX_CENTER_UM, TERRAIN_MAX_POINTS,
+    TERRAIN_MAX_REACH_UM, TERRAIN_ONE_Q16, TERRAIN_ORDINAL_BASE, TERRAIN_WORK_PER_PAIR,
+};
 pub use vbd::{build_vbd_prep, cpu_vbd, GpuSpring, GpuVbd, VbdPrep};
 pub use xpbd::{
     cpu_solve, cpu_solve_warm, tgs_solve, Colouring, DistanceCache, DistanceConstraint,

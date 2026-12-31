@@ -26,8 +26,8 @@
 use glam::{Quat, Vec3};
 
 use crate::narrowphase::{
-    Obb, ObbObbPair, ObbPlanePair, Plane, SphereObbPair, cpu_obb_halfspace_manifold,
-    cpu_obb_narrowphase, cpu_obb_obb_manifold,
+    cpu_obb_halfspace_manifold, cpu_obb_narrowphase, cpu_obb_obb_manifold, Obb, ObbObbPair,
+    ObbPlanePair, Plane, SphereObbPair,
 };
 
 use super::scene::{ResidentBody, ResidentShape};
@@ -183,12 +183,7 @@ fn closest_on_segment(point: Vec3, start: Vec3, end: Vec3) -> Vec3 {
 }
 
 /// Closest point pair between two segments, clamped Ericson routine.
-fn closest_pt_segment_segment(
-    p1: Vec3,
-    q1: Vec3,
-    p2: Vec3,
-    q2: Vec3,
-) -> (Vec3, Vec3) {
+fn closest_pt_segment_segment(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
     let d1 = q1 - p1;
     let d2 = q2 - p2;
     let r = p1 - p2;
@@ -454,7 +449,12 @@ fn clip_segment_to_rect(
 ) -> Option<(f32, f32)> {
     let du = p1u - p0u;
     let dv = p1v - p0v;
-    let edges = [(-du, p0u + half_u), (du, half_u - p0u), (-dv, p0v + half_v), (dv, half_v - p0v)];
+    let edges = [
+        (-du, p0u + half_u),
+        (du, half_u - p0u),
+        (-dv, p0v + half_v),
+        (dv, half_v - p0v),
+    ];
     let mut enter = 0.0_f32;
     let mut leave = 1.0_f32;
     for (p, q) in edges {
@@ -626,9 +626,12 @@ pub fn resident_manifold(a: &ResidentBody, b: &ResidentBody) -> Option<ResidentM
                 return None;
             }
             let normal = delta / distance;
-            let point = (a.position - normal * radius_of(a) + b.position + normal * radius_of(b))
-                * 0.5;
-            Some(ResidentManifold::new(normal, vec![(point, radius - distance)]))
+            let point =
+                (a.position - normal * radius_of(a) + b.position + normal * radius_of(b)) * 0.5;
+            Some(ResidentManifold::new(
+                normal,
+                vec![(point, radius - distance)],
+            ))
         }
         (ResidentShape::Sphere { .. }, ResidentShape::Halfspace { .. }) => {
             let (plane_normal, offset) = plane_of(b);
@@ -644,7 +647,9 @@ pub fn resident_manifold(a: &ResidentBody, b: &ResidentBody) -> Option<ResidentM
         }
         (
             ResidentShape::Halfspace { .. },
-            ResidentShape::Sphere { .. } | ResidentShape::Capsule { .. } | ResidentShape::Box { .. },
+            ResidentShape::Sphere { .. }
+            | ResidentShape::Capsule { .. }
+            | ResidentShape::Box { .. },
         ) => {
             // The normal is reversed and the roles are exchanged, so the pair is
             // answered by the other shape's first branch with `b` and `a` swapped.
@@ -736,7 +741,10 @@ pub fn resident_manifold(a: &ResidentBody, b: &ResidentBody) -> Option<ResidentM
             let contacts = cpu_obb_narrowphase(&[sphere], std::slice::from_ref(&obb), &pairs);
             let contact = contacts.first()?.as_ref()?;
             // Sphere toward box is `a` toward `b`; the resident normal reverses.
-            Some(ResidentManifold::new(-contact.normal, vec![(contact.point, contact.depth)]))
+            Some(ResidentManifold::new(
+                -contact.normal,
+                vec![(contact.point, contact.depth)],
+            ))
         }
         (ResidentShape::Box { .. }, ResidentShape::Sphere { .. }) => {
             let sphere = crate::broadphase::Particle::new(b.position, radius_of(b));
@@ -744,7 +752,10 @@ pub fn resident_manifold(a: &ResidentBody, b: &ResidentBody) -> Option<ResidentM
             let pairs = [SphereObbPair::new(0, 0)];
             let contacts = cpu_obb_narrowphase(&[sphere], std::slice::from_ref(&obb), &pairs);
             let contact = contacts.first()?.as_ref()?;
-            Some(ResidentManifold::new(contact.normal, vec![(contact.point, contact.depth)]))
+            Some(ResidentManifold::new(
+                contact.normal,
+                vec![(contact.point, contact.depth)],
+            ))
         }
         // Two halfspaces are the one pair the resident world rejects at
         // construction, so there is no manifold to mirror.

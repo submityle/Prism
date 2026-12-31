@@ -22,3 +22,15 @@ default = []
 
 [lints]
 workspace = true
+
+[[test]]
+name = "terrain_contact_plan"
+path = "text/unit/terrain_contact_plan.rs"
+
+[[test]]
+name = "terrain_contact_cpu"
+path = "text/unit/terrain_contact_cpu.rs"
+
+[[test]]
+name = "terrain_contact_parity"
+path = "text/integration/terrain_contact_parity.rs"
