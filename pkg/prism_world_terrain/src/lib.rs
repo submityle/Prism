@@ -88,6 +88,10 @@ mod terrain_collision_switch_tests;
 #[cfg(test)]
 #[path = "../text/unit/terrain_collision_tests.rs"]
 mod terrain_collision_tests;
+mod terrain_lod_audit;
+#[cfg(test)]
+#[path = "../text/unit/terrain_lod_audit_tests.rs"]
+mod terrain_lod_audit_tests;
 mod terrain_material;
 #[cfg(test)]
 #[path = "../text/unit/terrain_material_tests.rs"]
@@ -249,6 +253,14 @@ pub use terrain_collision_switch::{
     CollisionSwitchState, RegionClosestPoint, RegionCollisionError, RegionCollisionRepresentation,
     RegionCollisionSwitchError, SwitchAnswer, SwitchHeightSample, SwitchRayHit,
     TERRAIN_COLLISION_SWITCH_VERSION,
+};
+pub use terrain_lod_audit::{
+    audit_terrain_lod, AuditedTile, DisplaySurface, DisplayTileLod, NavSourceField,
+    TerrainLodAuditError, TerrainLodAuditFinding, TerrainLodAuditInput, TerrainLodAuditLimits,
+    TerrainLodAuditReport, AUDIT_BYTES_PER_NAV_SAMPLE, AUDIT_BYTES_PER_TILE,
+    AUDIT_BYTES_PER_VERTEX, AUDIT_WORK_PER_NEIGHBOR, AUDIT_WORK_PER_SAMPLE,
+    AUDIT_WORK_PER_SEAM_PAIR_TEST, AUDIT_WORK_PER_SEAM_VERTEX, AUDIT_WORK_PER_TILE,
+    TERRAIN_LOD_AUDIT_MAX_NEIGHBOR_DELTA, TERRAIN_LOD_AUDIT_TAG, TERRAIN_LOD_AUDIT_VERSION,
 };
 pub use terrain_material::{
     HeightBand, MaterialBatch, MaterialBudget, MaterialError, MaterialLayer, MaterialLayerRule,
