@@ -374,6 +374,8 @@ pub use heightfield_placement_deletion::{
 
 pub mod water_surface;
 
+pub mod water_render_graph;
+
 #[cfg(feature = "gpu")]
 mod water_surface_gpu;
 

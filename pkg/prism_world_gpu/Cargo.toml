@@ -234,6 +234,15 @@ path = "text/integration/water_surface_gpu.rs"
 required-features = ["gpu"]
 
 [[test]]
+name = "water_render_graph"
+path = "text/unit/water_render_graph.rs"
+
+[[test]]
+name = "water_render_graph_gpu"
+path = "text/integration/water_render_graph_gpu.rs"
+required-features = ["gpu"]
+
+[[test]]
 name = "wgsl_compile"
 path = "text/integration/wgsl_compile.rs"
 
