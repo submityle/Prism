@@ -4934,3 +4934,38 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 * 每次解析都在 `catch_unwind` 里跑，panic 会被重抛成带原始文档的断言失败——这条测试的价值一半在于把 panic 变成可读报告。
 * 三处“接受”分支都要求再序列化幂等，避免出现“能解出对象但写不回去”的半个解析器。
 * `ThinFilm::new(4.5, ..)` 与 `set_parameter(FilmIor, 4.5)` 的分歧被写成断言：几何构造器只保证物理可表示，`1.0..=4.0` 属于作者侧文档范围。
+
+## 8.102 2026-12-31 L39 分层 CPU 求值的优化档实测
+
+8.102.1 怎么跑
+
+```
+CARGO_TARGET_DIR=$PWD/target CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 \
+  cargo test --offline --release -p prism_render_shading --lib --jobs 1 \
+  probe_layered_cpu_cost -- --ignored --nocapture
+```
+
+release 冷构建耗时 **17 分 02 秒**；探针本身 **35.41 s**；`1 passed; 0 failed; 3547 filtered`。
+
+8.102.2 结果（每次采样）
+
+| 层数 | 模式 | test profile | release | 加速 |
+| --- | --- | --- | --- | --- |
+| 2 | 无膜 | 195 µs | 60.1 µs | 3.24× |
+| 2 | 膜三通道 | 255 µs | 52.1 µs | 4.90× |
+| 2 | 膜光谱 | 579 µs | 62.0 µs | 9.34× |
+| 3 | 无膜 | 2458 µs | 599.0 µs | 4.10× |
+| 3 | 膜三通道 | 1911 µs | 314.6 µs | 6.07× |
+| 3 | 膜光谱 | 3737 µs | 805.6 µs | 4.64× |
+| 4 | 无膜 | 21468 µs | 3926.1 µs | 5.47× |
+| 4 | 膜三通道 | 21338 µs | 5449.2 µs | 3.92× |
+| 4 | 膜光谱 | （超时未跑完） | 6332.3 µs | — |
+
+`prepare`（release）：2 层 107–243 µs、3 层 354–1823 µs、4 层 1751–7595 µs。
+
+8.102.3 说明
+
+* 两个 profile 用同一探针、同一栈、同样 2 000 次采样，只有 `--release` 不同，因此比值可以直接引用。
+* 加速比 3–9 倍说明代码没有“忘了优化”的结构性问题，但 4 层仍落在毫秒级——成本来自 `8^N` 的展开量（73 / 585 / 4681 作用域），属于设计选择。
+* 结论落点是用法而不是性能：生产采样走 GPU（循环 8 次而非 8 份文本），CPU 分层求值只做验证与作者预览；栈要预热一次（`prepare` 也是毫秒级），不要每次采样重新编译。
+* 门禁 `layered_cpu_cost_stays_within_the_recorded_envelope` 保持按 test profile 的宽松上界，因为它跑在 debug 构建上；release 数字只入文档，不收紧门禁。
