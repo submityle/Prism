@@ -1331,3 +1331,54 @@ evaluator 的 storage buffer 用量：group 0 两个（trace hits、evaluations�
 3. **history 失效**：遮挡关系变化不会改 `radiance_revision`，所以要给
    `HistoryEpochs` 加一个遮挡 epoch（阴影槽位分配变化、caster 集合变化、atlas 重建）。
    否则移动遮挡体会在若干帧里留下旧 GI（§34 就写了这条）。
+
+## §37 击点阴影：帧图顺序与后缀发布已落地，采样仍是下一步（2026-12-31）
+
+### 37.1 这轮修掉的真问题：caster 记在 GI trace 之后
+
+`pkg/prism_render_app/src/frame.rs` 里阴影 caster pass 原本紧接在 composite 之前
+（注释写着 "recorded immediately before the composite that samples them"）。而 GI 的
+trace / temporal / denoise 全都在它**之前**，所以同一帧里 GI 只能采到上一帧的 atlas，
+首帧只能采到一张空图。**这是顺序错误，不是采样器缺失**——先修顺序，采样才有意义。
+
+`fcdf1b6366` 把整段 caster 上移到 GI 链路之前：caster 只读 CPU 队列、不读任何已渲染
+输出，所以上移没有依赖代价；atlas 内容现在在同一帧里先于 GI 与 composite 存在。
+
+### 37.2 后缀现在真的带阴影表了
+
+同一笔提交给 `NativeGiMaterialEvaluatorInput` 加了 `frame_shadow: Option<ShadowFramePlan>`，
+`systems.rs` 在 `pass.shadow_texture.is_some() && pass.shadow_plan.is_active()` 时用
+`with_frame_shadow` 传入；打包时把 `ShadowFramePlan` 转成 `ShadowPublication`
+（`shadow_publication()`，计 spot/area/point 时只数 `enabled > 0` 的槽）并走
+`append_with_shadow`。没有活图时**不发块**：发一个空块等于宣称帧有它没有的阴影能力。
+
+shader 侧只学会了"容忍"：word 5 的 bit0 决定块长（`select(0u,932u,(flags&1u)==1u)`），
+其余位保留且必须为 0，声明了块却没带够字仍会被拒。**没有任何着色变化**，这正是它能
+单独落库的原因。
+
+### 37.3 证据
+
+- 新 `lighting_trace_gpu::shadow_suffix_tests` 两条：① 活 plan 发布会话——内部行
+  逐字不变、只有 flag 字从 0 变 1、总长 = 行 + 932，`read_shadow_block` 往返的两张表
+  与 `ShadowFramePlan` 的字节相等；② shader 侧的块长表达式与主机常量
+  `SHADOW_BLOCK_WORDS` 字面一致（`932` 是**对拍**而不是各写一份）。
+- `PRISM_REQUIRE_GPU=1 -- shadow` = **111 passed / 0 failed（76.45s）**，含 38 层 atlas
+  的全部 GPU 用例；`-- physical_gpu_offscreen_host_graph_traces_builds_gi_and_composites`
+  在新顺序下仍通过。
+
+### 37.4 采样还差什么（已核实的接口位置）
+
+1. **采样器要暴露**：`ShadowGpuResources` 有 `array_view()`（`shadow/map.rs:377`）但
+   `sampler` 是私有字段，需要一个 `pub fn sampler()`。
+2. **evaluator 需要两个绑定**：`texture_depth_2d_array`（binding 9）+
+   `sampler_comparison`（binding 10）。storage 仍是 8/8（带树 9），采样资源 2/16。
+   绑定项要跟 `frame_shadow` 一起动态生成，否则在没有活图的帧上会声明一个没绑的纹理。
+3. **`SHADOW_SAMPLING_WGSL` 不能直接复用**：它是 `const &str`，里面写死 `@group(3)` 的
+   绑定号。要在 evaluator 里用，得先把它参数化成 `fn shadow_sampling_wgsl(group, ...)`
+   —— 这是下一次改动的第一个动作，不参数化就得抄一份，那两份迟早漂移。
+4. **采样数学**：点光按 `CubeFace::of_direction` 选面、层 = `point_base_layer + face`，
+   用 `textureSampleCompareLevel`（显式 LOD 0，compute 不能用隐式导数版）；聚光/区域按
+   各自槽位的层与矩阵。CPU 侧镜像已经有（`shadow_point`/`shadow_area` 两个模块与
+   `text/unit/shadow_*_mirror.rs`），D2 应当对它们做对拍而不是另写一套期望值。
+5. **遮挡 epoch**：仍然是 §34 那条——`radiance_revision` 不随遮挡变化，
+   需要给 `HistoryEpochs` 增加遮挡项，否则移动遮挡体会留旧 GI。
