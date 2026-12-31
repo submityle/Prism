@@ -5806,11 +5806,23 @@ L12 硬化了层栈 XML，L18/L22 硬化了状态绑定文档，L28 硬化了预
 
 新增测试 `material_panel_reads_a_reformatted_manifest_without_trusting_layout` 覆盖三件事：清单压成一行仍与原文解析出同样的八字段；`layered_costs` 里注入 `"revision": 7, "material": "shadow"` 后顶层 `revision` 仍是 0、`material` 仍是 `smooth`；去掉末尾 `}` 后报错而不是给出半个包。
 
-17.7.86.5 仍未完成
+17.7.86.5 把成本表读回来（同日第二修订）
+
+打开包时不再丢掉清单里的成本表：解析器把 `layered_costs` 的每个成员记成 `(label, 原始 JSON 片段)`，`MaterialPublishedPackage::recorded_costs` 暴露它，打开状态行列出资源名。
+
+刻意只保留**标签与原始片段**，不把 `observation`/`value`/`budget`/`limit` 展平：
+
+1. 展平就要重新定义“哪个数字算值”，而清单里的数字是发布时的**主张**，不是当前测量；
+2. 保留原文让读者能一眼看出包记了什么，也让“面板显示的成本”和“当前预览的成本”天然可区分——前者来自文件，后者来自重编译；
+3. 状态行只列标签（`recorded costs: transport operations, …`），避免一行塞进五段 JSON。
+
+新增断言：真实发布包的 `recorded_costs` 恰好是 `LAYERED_COST_RESOURCES` 的五个标签且顺序一致，每个值都是对象片段（以 `{` 开头）。
+
+17.7.86.6 仍未完成
 
 1. 没有按钮：`material:package:open` 目前只有动作键（与 `material:publish:<dir>` 一致），面板工具栏没有“Open”按钮，也没有目录选择器。
-2. 没有反向写入：打开后不把清单里的 `layered_costs` 读回面板（读取时整体跳过）。
-3. 解析器只服务于这一个形状（顶层标量 + 可跳过嵌套），不是通用 JSON 实现；数组内的同类字段也不会被发现，若有天清单改成数组承载多材质，需要先改这里。
+2. 成本表只进状态行，没有进图视图的逐行展示；也无法与当前重编译的成本对照（需要把两侧同标签并排）。
+3. 解析器只服务于这一个形状（顶层标量 + 一层成本表），不是通用 JSON 实现；数组内的同类字段不会被发现，若清单改成数组承载多材质，需要先改这里。
 
 ### 17.8 核心分层之后的次时代升级路线
 

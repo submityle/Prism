@@ -5009,3 +5009,16 @@ release 冷构建耗时 **17 分 02 秒**；探针本身 **35.41 s**；`1 passed
 * 字段重名不再“取第一个”：读函数返回全部出现，出现两次直接报错。手改清单时静默选择信任哪个哈希是更坏的结果。
 * 包被改过时仍可打开，哈希不一致只进状态行——拒绝打开会让操作者无从取证“到底哪里变了”。
 * 打开动作清空验证状态与状态图/时间轴（它们属于旧会话），并保留 `publish_dir` 指向包目录，方便随后继续编辑再发布。
+
+8.103.3 成本表读回（同日第二修订）
+
+`-p prism_editor_app --lib` **158 passed / 0 failed**。
+
+| 检查 | 结果 |
+| --- | --- |
+| `recorded_costs` 标签集合 | 与 `LAYERED_COST_RESOURCES` 五个标签、顺序完全一致 |
+| 值的形状 | 每项都是清单里的对象片段（以 `{` 开头），未被展平 |
+| 打开状态行 | `opened package smooth rev 0 (hash ok; recorded costs: transport operations, transport nodes, transport scopes, terminal evaluations, leaf branches)` |
+| 嵌套同名成员 | `layered_costs` 内注入 `"revision": 7` / `"material": "shadow"` 后，顶层字段仍是 0 / `smooth`，注入项以记录成本身份出现 |
+
+为什么只保留原文：清单里的数字是发布时的**主张**，不是当前测量。展平会诱导读者把它们当作现在的成本；保留片段则让“文件里记的”与“重编译得到的”天然可区分。
