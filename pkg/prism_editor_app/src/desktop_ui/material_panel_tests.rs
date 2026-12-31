@@ -1065,7 +1065,9 @@ fn material_panel_edit_fields_commit_through_focus_and_enter() {
 // malformed escapes instead of matching substrings.
 // ---------------------------------------------------------------------------
 
-use super::material_panel::MaterialPublishOutcome;
+use super::material_panel::{
+    read_published_package, MaterialPublishOutcome, OPEN_PACKAGE_KEY,
+};
 use prism_render_material_authoring::compile_report::{CompileObservation, CompileResource};
 use prism_render_material_authoring::LayerStackPublishRejection;
 use std::fs;
@@ -3315,4 +3317,106 @@ fn material_panel_reorders_from_the_medium_view_with_the_same_contract() {
     assert_eq!(stack.layer("coat").unwrap().identity(), coat_identity);
     assert_eq!(panel.workbench().revision(), revision + 1);
     assert_eq!(panel.view(), MaterialPanelView::Medium);
+}
+
+// ---------------------------------------------------------------------------
+// Reading a published package back: the manifest is data, the stack is truth.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn material_panel_opens_the_package_it_published() {
+    let dir = Directory::new("open");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    let expected_hash = panel
+        .preview()
+        .unwrap()
+        .program
+        .as_ref()
+        .expect("admitted preview carries a program")
+        .hash()
+        .get();
+    let expected_bytes = panel.export_xml().unwrap().len();
+    assert!(matches!(
+        panel.publish(),
+        MaterialPublishOutcome::Published { .. }
+    ));
+    let package = dir.path().join("smooth");
+
+    let summary = read_published_package(&package).expect("read the published package");
+    assert_eq!(summary.material, "smooth");
+    assert_eq!(summary.revision, 0);
+    assert_eq!(summary.validation_status, "passed");
+    assert_eq!(
+        summary.film_spectrum,
+        prism_render_material::spectral::FilmSpectrum::ThreeChannel.as_str()
+    );
+    assert_eq!(summary.medium_model, "absorption_only");
+    assert_eq!(summary.program_hash, Some(expected_hash));
+    assert_eq!(summary.xml_bytes, expected_bytes);
+
+    // A fresh panel opens the package and re-derives the recorded hash.
+    let mut fresh = smooth_panel_with_white_provider();
+    fresh.set_publish_dir(Some(package.clone()));
+    fresh
+        .event(OPEN_PACKAGE_KEY, &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(
+        fresh.status(),
+        "opened package smooth rev 0 (hash ok)"
+    );
+    assert_eq!(fresh.workbench().revision(), 0);
+    assert!(!fresh.fenced());
+    assert!(fresh.validation().is_none());
+    assert_eq!(fresh.publish_dir(), Some(package.as_path()));
+}
+
+#[test]
+fn material_panel_rejects_a_package_that_does_not_match_its_manifest() {
+    let dir = Directory::new("open-mismatch");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    assert!(matches!(
+        panel.publish(),
+        MaterialPublishOutcome::Published { .. }
+    ));
+    let package = dir.path().join("smooth");
+    let xml_path = package.join(PUBLISH_XML_FILE);
+
+    // A stack that grew after packaging must not pass the byte-length check.
+    let original = read_file(&xml_path);
+    let mut extended = original.clone();
+    extended.push('\n');
+    fs::write(&xml_path, extended).expect("extend stack.xml");
+    let error = read_published_package(&package).expect_err("byte length must be checked");
+    assert!(
+        error.contains("declares"),
+        "the mismatch must name the manifest claim, got: {error}"
+    );
+    fs::write(&xml_path, original).expect("restore stack.xml");
+
+    // A field named twice is ambiguous, not "first one wins".
+    let manifest_path = package.join(PUBLISH_MANIFEST_FILE);
+    let manifest = read_file(&manifest_path);
+    let duplicated = manifest.replace(
+        "  \"revision\": 0,\n",
+        "  \"revision\": 0,\n  \"revision\": 7,\n",
+    );
+    fs::write(&manifest_path, duplicated).expect("duplicate a manifest field");
+    let error = read_published_package(&package).expect_err("duplicate fields are ambiguous");
+    assert!(
+        error.contains("more than once"),
+        "the reader must refuse an ambiguous manifest, got: {error}"
+    );
+
+    // An unsupported version is refused before any field is trusted.
+    let manifest = read_file(&manifest_path).replace("\"version\": 1", "\"version\": 9");
+    fs::write(&manifest_path, manifest).expect("bump the manifest version");
+    let error = read_published_package(&package).expect_err("unknown versions are refused");
+    assert!(
+        error.contains("unsupported publish manifest version 9"),
+        "the reader must name the refused version, got: {error}"
+    );
 }

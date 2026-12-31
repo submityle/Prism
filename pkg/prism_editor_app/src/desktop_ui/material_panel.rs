@@ -123,6 +123,10 @@ const PUBLISH_MANIFEST_VERSION: u32 = 1;
 /// artefacts, and the directory is swapped in with a single `rename`. Two files
 /// in a shared directory can never be made atomic, so the package carries its
 /// own consistency instead of asking readers to poll two names.
+/// Action key that opens the package in the configured publish directory.
+pub(crate) const OPEN_PACKAGE_KEY: &str = "material:package:open";
+/// Prefix for [`OPEN_PACKAGE_KEY`] with an explicit directory.
+pub(crate) const PACKAGE_OPEN_PREFIX: &str = "material:package:open:";
 pub(crate) const PUBLISH_XML_FILE: &str = "stack.xml";
 pub(crate) const PUBLISH_MANIFEST_FILE: &str = "publish.json";
 /// Panel status for a publish run without any recorded validation.
@@ -684,6 +688,50 @@ impl MaterialLayerStackPanel {
                 MaterialPublishOutcome::Failed { message }
             }
         }
+    }
+
+    /// Opens a package written by [`Self::publish`].
+    ///
+    /// The manifest is treated as data, never as authority: the stack is
+    /// re-parsed from `stack.xml`, its byte length must match the manifest, and
+    /// the program hash recorded at publish time is compared against the hash
+    /// this panel recompiles. A mismatch lands in the status line but the stack
+    /// still opens, so an operator can inspect a package that drifted instead
+    /// of being locked out of it.
+    pub fn open_package(&mut self, dir: &Path) -> Result<MaterialPublishedPackage, String> {
+        let package = read_published_package(dir)?;
+        let xml_path = dir.join(PUBLISH_XML_FILE);
+        let xml = std::fs::read_to_string(&xml_path)
+            .map_err(|error| format!("{}: {error}", xml_path.display()))?;
+        let stack = LayerStack::from_xml(&xml).map_err(|error| error.to_string())?;
+        self.workbench =
+            LayerStackWorkbench::from_layer_stack(stack).map_err(|error| error.to_string())?;
+        self.validation = None;
+        self.validation_error = None;
+        self.validated_revision = None;
+        self.state_graph = None;
+        self.state_bindings = StateBindingSet::new();
+        self.state_time_ms = 0;
+        self.publish_dir = Some(dir.to_path_buf());
+        let recompiled = self
+            .preview()
+            .ok()
+            .and_then(|preview| preview.program.as_ref().map(|program| program.hash().get()));
+        let verdict = match (package.program_hash, recompiled) {
+            (Some(declared), Some(found)) if declared == found => "hash ok".to_owned(),
+            (Some(declared), Some(found)) => {
+                format!("hash mismatch: manifest {declared}, recompiled {found}")
+            }
+            (Some(declared), None) => {
+                format!("hash unverified: manifest {declared}, no admitted program")
+            }
+            (None, _) => "hash not recorded".to_owned(),
+        };
+        self.status = format!(
+            "opened package {} rev {} ({verdict})",
+            package.material, package.revision
+        );
+        Ok(package)
     }
 
     fn select(&mut self, id: &str) -> Result<(), String> {
@@ -2491,6 +2539,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Validate,
             Publish(Option<PathBuf>),
             Report,
+            OpenPackage(Option<PathBuf>),
             InsertRelative {
                 id: String,
                 below: bool,
@@ -2550,6 +2599,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             VALIDATE_KEY => Action::Validate,
             PUBLISH_KEY => Action::Publish(None),
             REPORT_KEY => Action::Report,
+            OPEN_PACKAGE_KEY => Action::OpenPackage(None),
             PRESETS_KEY => Action::ListPresets,
             VIEW_LAYERS_KEY => Action::View(MaterialPanelView::Layers),
             VIEW_GRAPH_KEY => Action::View(MaterialPanelView::Graph),
@@ -2590,6 +2640,11 @@ impl DesktopPanel for MaterialLayerStackPanel {
                         return Err(format!("unknown material panel target: {target}"));
                     }
                     Action::Publish(Some(PathBuf::from(rest)))
+                } else if let Some(rest) = target.strip_prefix(PACKAGE_OPEN_PREFIX) {
+                    if rest.is_empty() {
+                        return Err(format!("unknown material panel target: {target}"));
+                    }
+                    Action::OpenPackage(Some(PathBuf::from(rest)))
                 } else if let Some(tag) = target.strip_prefix(PRESET_PREFIX) {
                     match preset_by_tag(tag) {
                         Some(preset) => Action::Preset(preset),
@@ -2773,6 +2828,17 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Action::RoughnessDown(id) => self.adjust_roughness(&id, -ROUGHNESS_STEP),
             Action::RoughnessUp(id) => self.adjust_roughness(&id, ROUGHNESS_STEP),
             Action::Report => self.report(),
+            Action::OpenPackage(dir) => {
+                if dir.is_some() {
+                    self.set_publish_dir(dir);
+                }
+                let Some(dir) = self.publish_dir.clone() else {
+                    return Err(
+                        "no publish directory configured (see set_publish_dir)".to_owned()
+                    );
+                };
+                self.open_package(&dir).map(|_| ())
+            }
             Action::InsertRelative { id, below } => self.insert_relative(&id, below),
             Action::Copy(id) => self.copy_layer(&id),
             Action::ListPresets => self.list_presets(),
@@ -3340,6 +3406,122 @@ fn layered_cost_json(report: &CompileReport, resource: CompileResource) -> Strin
 }
 
 /// Publish manifest: the evidence a published XML export belongs to.
+/// Manifest summary of a package written by [`MaterialLayerStackPanel::publish`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterialPublishedPackage {
+    /// Material name recorded at publish time.
+    pub material: String,
+    /// Stack revision that was validated and admitted.
+    pub revision: u64,
+    /// Validation verdict recorded by the gate.
+    pub validation_status: String,
+    /// Film integration mode the admitted program used.
+    pub film_spectrum: String,
+    /// Medium model tier the admitted program used.
+    pub medium_model: String,
+    /// Compile-report decision of the admitted preview.
+    pub decision: String,
+    /// Program hash recorded at publish time, absent when nothing was admitted.
+    pub program_hash: Option<u64>,
+    /// Byte length the manifest claims for `stack.xml`.
+    pub xml_bytes: usize,
+}
+
+/// Reads `<dir>/publish.json` and cross-checks it against `<dir>/stack.xml`.
+///
+/// Only the byte length is cross-checked here; the program hash needs a
+/// recompile, so [`MaterialLayerStackPanel::open_package`] compares it after the
+/// stack is open. Every field is parsed as text: a published package can be
+/// copied from anywhere, so a malformed manifest is an error rather than a
+/// partially trusted summary.
+pub fn read_published_package(dir: &Path) -> Result<MaterialPublishedPackage, String> {
+    let manifest_path = dir.join(PUBLISH_MANIFEST_FILE);
+    let manifest = std::fs::read_to_string(&manifest_path)
+        .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+    let field = |key: &str| -> Result<&str, String> {
+        let mut values: Vec<&str> = manifest_field(&manifest, key).collect();
+        match values.len() {
+            0 => Err(format!(
+                "{} is missing the \"{key}\" field",
+                manifest_path.display()
+            )),
+            1 => Ok(values.remove(0)),
+            _ => Err(format!(
+                "{} names the \"{key}\" field more than once",
+                manifest_path.display()
+            )),
+        }
+    };
+    let version: u32 = field("version")?
+        .parse()
+        .map_err(|_| format!("{} has a non-numeric version", manifest_path.display()))?;
+    if version != PUBLISH_MANIFEST_VERSION {
+        return Err(format!(
+            "unsupported publish manifest version {version} (expected {PUBLISH_MANIFEST_VERSION})"
+        ));
+    }
+    let xml_file = field("xml_file")?;
+    if xml_file != PUBLISH_XML_FILE {
+        return Err(format!(
+            "{} names \"{xml_file}\" but a package holds only \"{PUBLISH_XML_FILE}\"",
+            manifest_path.display()
+        ));
+    }
+    let xml_path = dir.join(xml_file);
+    let xml = std::fs::read_to_string(&xml_path)
+        .map_err(|error| format!("{}: {error}", xml_path.display()))?;
+    let declared_bytes: usize = field("xml_bytes")?
+        .parse()
+        .map_err(|_| format!("{} has a non-numeric xml_bytes", manifest_path.display()))?;
+    if declared_bytes != xml.len() {
+        return Err(format!(
+            "{} holds {} bytes but publish.json declares {declared_bytes}",
+            xml_path.display(),
+            xml.len()
+        ));
+    }
+    let program_hash = match field("program_hash")? {
+        "null" => None,
+        text => Some(
+            text.parse::<u64>()
+                .map_err(|_| format!("{} has a non-numeric program_hash", manifest_path.display()))?,
+        ),
+    };
+    let revision: u64 = field("revision")?
+        .parse()
+        .map_err(|_| format!("{} has a non-numeric revision", manifest_path.display()))?;
+    Ok(MaterialPublishedPackage {
+        material: field("material")?.to_owned(),
+        revision,
+        validation_status: field("validation_status")?.to_owned(),
+        film_spectrum: field("film_spectrum")?.to_owned(),
+        medium_model: field("medium_model")?.to_owned(),
+        decision: field("decision")?.to_owned(),
+        program_hash,
+        xml_bytes: declared_bytes,
+    })
+}
+
+/// Every `"key": value` line of the flat part of a publish manifest.
+///
+/// The writer emits one field per line and never nests a scalar under another
+/// key, so a line scan cannot confuse `layered_costs` entries (which carry the
+/// resource labels as keys, not these field names) with the fields above. The
+/// reader still returns *every* match instead of the first: a hand-edited
+/// manifest that names a field twice is ambiguous, and picking one of the two
+/// would silently choose which hash to trust.
+fn manifest_field<'a>(
+    manifest: &'a str,
+    key: &str,
+) -> impl Iterator<Item = &'a str> + 'a {
+    let needle = format!("\"{key}\":");
+    manifest.lines().filter_map(move |line| {
+        let rest = line.trim().strip_prefix(needle.as_str())?;
+        let rest = rest.trim().trim_end_matches(',').trim();
+        Some(rest.trim_matches('"'))
+    })
+}
+
 fn publish_manifest(
     name: &str,
     revision: u64,
