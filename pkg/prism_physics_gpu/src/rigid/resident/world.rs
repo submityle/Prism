@@ -100,6 +100,11 @@ const COUNTER_BYTES: u64 = (COUNTER_ARRAY_LEN * 4) as u64;
 /// Bytes of one indirect dispatch-argument block.
 const ARGS_BYTES: u64 = 4 * 4;
 
+/// Rows a joint contributes to the per-body row table, matching `MAX_ROWS` in
+/// `resident_rigid_joint.wgsl`. The row index is packed into four bits, so this
+/// may not exceed 16.
+const JOINT_ROWS: u32 = 8;
+
 /// Bytes per packed joint table slot.
 const JOINT_BYTES: u64 = size_of::<GpuJoint>() as u64;
 
@@ -207,6 +212,22 @@ struct BboxParams {
     pad0: u32,
     /// Padding to a 16-byte boundary.
     pad1: u32,
+}
+
+/// Uniform parameters of the joint kernels, mirroring `JointParams` in
+/// `resident_rigid_joint.wgsl`.
+///
+/// Every lane is known at construction and never changes: the joint table is
+/// immutable, the row budget is derived from it, and the substep time step is
+/// fixed by the configuration. This block is therefore written once and read by
+/// every joint pass, with no device-side rewrite.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct JointParams {
+    /// x joint count, y body count, z row capacity, w rows per joint.
+    counts: [u32; 4],
+    /// x position-projection factor, yzw reserved.
+    info: [f32; 4],
 }
 
 /// A host-side view of one body, as read back by
@@ -413,6 +434,31 @@ fn scan_layout(device: &Device, label: &str) -> BindGroupLayout {
     })
 }
 
+/// The bind-group layout every joint kernel shares.
+///
+/// One uniform block plus eight storage buffers: bodies, the joint table, the
+/// accumulated impulse, the per-row applied impulse, the row table, its offsets,
+/// its fill cursors and the per-body joint fanout. The bodies buffer is the same
+/// one the contact group binds; binding it twice is how the joint passes read and
+/// write the velocities the contact passes just updated without the two groups
+/// having to know about each other.
+fn joint_layout(device: &Device, label: &str) -> BindGroupLayout {
+    device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[
+            buffer_entry(0, BufferBindingType::Uniform),
+            buffer_entry(1, BufferBindingType::Storage { read_only: false }),
+            buffer_entry(2, BufferBindingType::Storage { read_only: true }),
+            buffer_entry(3, BufferBindingType::Storage { read_only: false }),
+            buffer_entry(4, BufferBindingType::Storage { read_only: false }),
+            buffer_entry(5, BufferBindingType::Storage { read_only: false }),
+            buffer_entry(6, BufferBindingType::Storage { read_only: false }),
+            buffer_entry(7, BufferBindingType::Storage { read_only: false }),
+            buffer_entry(8, BufferBindingType::Storage { read_only: false }),
+        ],
+    })
+}
+
 /// Builds a compute-visible buffer binding layout entry for `binding`.
 fn buffer_entry(binding: u32, ty: BufferBindingType) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
@@ -473,6 +519,9 @@ struct Pipelines {
     /// Kept alive so the motion gate pipeline it produced stays valid.
     #[expect(dead_code, reason = "kept alive so its pipeline stays valid")]
     motion_args_module: ShaderModule,
+    /// Kept alive so the joint pipelines it produced stay valid.
+    #[expect(dead_code, reason = "kept alive so its pipelines stay valid")]
+    joint_module: ShaderModule,
 
     reset_scratch: ComputePipeline,
     capture_frame_pose: ComputePipeline,
@@ -494,6 +543,17 @@ struct Pipelines {
     relax_impulse: ComputePipeline,
     restitution_impulse: ComputePipeline,
     gather_apply: ComputePipeline,
+
+    joint_clear: ComputePipeline,
+    joint_row_count: ComputePipeline,
+    joint_row_fill: ComputePipeline,
+    joint_row_sort: ComputePipeline,
+    joint_warm_start: ComputePipeline,
+    joint_project: ComputePipeline,
+    joint_solve: ComputePipeline,
+    joint_relax: ComputePipeline,
+    joint_apply_position: ComputePipeline,
+    joint_apply: ComputePipeline,
 
     clear_bounds: ComputePipeline,
     build_bounds: ComputePipeline,
@@ -544,6 +604,9 @@ pub struct GpuResidentRigidWorld {
     /// placeholder slot when the feature is off, so the joint bind group is
     /// always total while every joint dispatch stays zero-sized.
     joint_slots: u32,
+    /// Number of applied-impulse rows the joint table can address, i.e.
+    /// `joint_slots * JOINT_ROWS`.
+    joint_row_capacity: u32,
     /// Number of leaves in the hierarchy (equal to the body count).
     leaf_count: u32,
     /// Number of interior hierarchy nodes.
@@ -571,6 +634,18 @@ pub struct GpuResidentRigidWorld {
     joints: Buffer,
     /// Per-joint accumulated impulses, warm started by stable joint slot.
     joint_impulses: Buffer,
+    /// The joint kernels' parameter block: counts, row budget, substep time.
+    joint_params: Buffer,
+    /// Applied joint impulses, indexed `(joint * JOINT_ROWS) + row`.
+    joint_pairs: Buffer,
+    /// The packed `(joint, row, side)` row table.
+    joint_rows: Buffer,
+    /// Per-body joint-row histogram, scanned into slab offsets.
+    joint_row_counts: Buffer,
+    /// Per-body joint-row write tails.
+    joint_row_tails: Buffer,
+    /// Per-body number of incident joints, for the row-set relaxation.
+    joint_fanout: Buffer,
     /// Per-leaf candidate-pair histogram, scanned into slab offsets.
     leaf_counts: Buffer,
     /// Per-body incidence histogram, scanned into slab offsets.
@@ -607,11 +682,15 @@ pub struct GpuResidentRigidWorld {
     bg_clear: BindGroup,
     /// Bind group over the bounds pass's parameters and inputs.
     bg_bbox: BindGroup,
+    /// Bind group over the joint table, its impulses and its row table.
+    bg_joint: BindGroup,
 
     /// The per-leaf pair histogram scan.
     leaf_scan: ScanChain,
     /// The per-body incidence histogram scan.
     body_scan: ScanChain,
+    /// The per-body joint-row histogram scan.
+    joint_row_scan: ScanChain,
 
     /// The asynchronous metrics ring.
     metrics: MetricsRing,
@@ -838,6 +917,46 @@ impl GpuResidentRigidWorld {
             "resident-rigid-joint-impulses",
             u64::from(joint_slots) * JOINT_IMPULSE_BYTES,
         );
+        // Every joint contributes a fixed row set to both of its bodies, so the
+        // row table is sized from the configured capacity rather than from the
+        // authored count: the table is addressed by slot and a shorter table
+        // would have to be resized the moment a scene is re-authored.
+        let joint_row_capacity = joint_slots.saturating_mul(JOINT_ROWS);
+        let joint_params_value = JointParams {
+            counts: [
+                joint_count,
+                body_count,
+                joint_row_capacity,
+                JOINT_ROWS,
+            ],
+            info: [1.0, 0.0, 0.0, 0.0],
+        };
+        let joint_params = buffer::uniform(&device, "resident-rigid-joint-params", &joint_params_value);
+        let joint_rows = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-joint-rows",
+            u64::from(joint_row_capacity) * 4,
+        );
+        let joint_row_counts = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-joint-row-counts",
+            u64::from(body_capacity) * 4,
+        );
+        let joint_row_tails = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-joint-row-tails",
+            u64::from(body_capacity) * 4,
+        );
+        let joint_fanout = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-joint-fanout",
+            u64::from(body_capacity) * 4,
+        );
+        let joint_pairs = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-joint-pairs",
+            u64::from(joint_row_capacity) * IMPULSE_BYTES,
+        );
         let leaf_counts = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-leaf-counts",
@@ -969,6 +1088,12 @@ impl GpuResidentRigidWorld {
             bind_group_layouts: &[Some(&args_layout)],
             immediate_size: 0,
         });
+        let joint_bind_layout = joint_layout(&device, "resident-rigid-joint-layout");
+        let joint_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("resident-rigid-joint-pipeline-layout"),
+            bind_group_layouts: &[Some(&joint_bind_layout)],
+            immediate_size: 0,
+        });
 
         // ---- shader modules ------------------------------------------------
         let resident_module = device.create_shader_module(ShaderModuleDescriptor {
@@ -997,6 +1122,12 @@ impl GpuResidentRigidWorld {
             label: Some("prism_resident_rigid_args"),
             source: ShaderSource::Wgsl(
                 include_str!("../../shaders/resident_rigid_args.wgsl").into(),
+            ),
+        });
+        let joint_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("prism_resident_rigid_joint"),
+            source: ShaderSource::Wgsl(
+                include_str!("../../shaders/resident_rigid_joint.wgsl").into(),
             ),
         });
 
@@ -1149,6 +1280,76 @@ impl GpuResidentRigidWorld {
                 "resident-gather-apply",
                 "gather_apply",
             ),
+            joint_clear: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-clear",
+                "joint_clear",
+            ),
+            joint_row_count: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-row-count",
+                "joint_row_count",
+            ),
+            joint_row_fill: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-row-fill",
+                "joint_row_fill",
+            ),
+            joint_row_sort: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-row-sort",
+                "joint_row_sort",
+            ),
+            joint_warm_start: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-warm-start",
+                "joint_warm_start",
+            ),
+            joint_project: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-project",
+                "joint_project",
+            ),
+            joint_solve: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-solve",
+                "joint_solve",
+            ),
+            joint_relax: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-relax",
+                "joint_relax",
+            ),
+            joint_apply_position: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-apply-position",
+                "joint_apply_position",
+            ),
+            joint_apply: compile(
+                &device,
+                &joint_module,
+                &joint_pl_layout,
+                "resident-joint-apply",
+                "joint_apply",
+            ),
             clear_bounds: compile(
                 &device,
                 &clear_module,
@@ -1197,6 +1398,7 @@ impl GpuResidentRigidWorld {
             scan_module,
             args_module,
             motion_args_module,
+            joint_module,
         };
 
         // ---- bind groups ---------------------------------------------------
@@ -1330,6 +1532,21 @@ impl GpuResidentRigidWorld {
             layout: &args_layout,
             entries: &[entry(0, &motion_params), entry(1, &counters), entry(2, &args_motion)],
         });
+        let bg_joint = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("resident-rigid-joint-bind"),
+            layout: &joint_bind_layout,
+            entries: &[
+                entry(0, &joint_params),
+                entry(1, &bodies_buf),
+                entry(2, &joints_buf),
+                entry(3, &joint_impulses),
+                entry(4, &joint_pairs),
+                entry(5, &joint_rows),
+                entry(6, &joint_row_counts),
+                entry(7, &joint_row_tails),
+                entry(8, &joint_fanout),
+            ],
+        });
 
         // ---- scans ---------------------------------------------------------
         let leaf_scan = ScanChain::new(
@@ -1342,6 +1559,16 @@ impl GpuResidentRigidWorld {
             &device,
             "resident-rigid-body-scan",
             body_counts.clone(),
+            body_capacity as usize,
+        );
+        // The joint row table uses the same count/scan/fill shape as the contact
+        // incidence table, so it reuses the same scan chain; the level-0 buffer
+        // is the joint row count array, and element `body_count` ends up holding
+        // the total, exactly as the contact table relies on.
+        let joint_row_scan = ScanChain::new(
+            &device,
+            "resident-rigid-joint-row-scan",
+            joint_row_counts.clone(),
             body_capacity as usize,
         );
 
@@ -1372,6 +1599,7 @@ impl GpuResidentRigidWorld {
             joint_count,
             joint_capacity: config.joint_capacity,
             joint_slots,
+            joint_row_capacity,
             leaf_count,
             num_internal,
             params,
@@ -1385,6 +1613,12 @@ impl GpuResidentRigidWorld {
             impulses,
             joints: joints_buf,
             joint_impulses,
+            joint_params,
+            joint_pairs,
+            joint_rows,
+            joint_row_counts,
+            joint_row_tails,
+            joint_fanout,
             leaf_counts,
             body_counts,
             body_tails,
@@ -1401,8 +1635,10 @@ impl GpuResidentRigidWorld {
             bg_motion,
             bg_clear,
             bg_bbox,
+            bg_joint,
             leaf_scan,
             body_scan,
+            joint_row_scan,
             metrics: MetricsRing { slots, next: 0 },
             latest: None,
             parity: 0,
@@ -1447,6 +1683,12 @@ impl GpuResidentRigidWorld {
     #[must_use]
     pub fn joint_capacity(&self) -> u32 {
         self.joint_capacity
+    }
+
+    /// The number of joint rows the world holds: eight per joint table slot.
+    #[must_use]
+    pub fn joint_row_capacity(&self) -> u32 {
+        self.joint_row_capacity
     }
 
     /// The number of joint table slots actually allocated: the configured
@@ -1494,6 +1736,12 @@ impl GpuResidentRigidWorld {
             &self.impulses,
             &self.joints,
             &self.joint_impulses,
+            &self.joint_params,
+            &self.joint_pairs,
+            &self.joint_rows,
+            &self.joint_row_counts,
+            &self.joint_row_tails,
+            &self.joint_fanout,
             &self.leaf_counts,
             &self.body_counts,
             &self.body_tails,
@@ -1505,7 +1753,7 @@ impl GpuResidentRigidWorld {
         .map(Buffer::size)
         .sum::<u64>();
 
-        let scans = [&self.leaf_scan, &self.body_scan]
+        let scans = [&self.leaf_scan, &self.body_scan, &self.joint_row_scan]
             .into_iter()
             .map(|chain| {
                 chain.values.iter().map(Buffer::size).sum::<u64>()
@@ -1769,6 +2017,38 @@ impl GpuResidentRigidWorld {
             parity,
         );
 
+        // Joint rows: the same count / scan / fill / sort shape as the contact
+        // incidence table, over the immutable joint slot map. The fanout counts
+        // ride along in `joint_row_count` because a row set is relaxed by the
+        // number of joint sets sharing a body, which is known before the solve.
+        if self.joint_count > 0 {
+            self.dispatch_joint(
+                &mut encoder,
+                &self.pipelines.joint_clear,
+                "joint-clear",
+                self.body_capacity,
+            );
+            self.dispatch_joint(
+                &mut encoder,
+                &self.pipelines.joint_row_count,
+                "joint-row-count",
+                self.joint_count,
+            );
+            self.record_scan(&mut encoder, &self.joint_row_scan);
+            self.dispatch_joint(
+                &mut encoder,
+                &self.pipelines.joint_row_fill,
+                "joint-row-fill",
+                self.joint_count,
+            );
+            self.dispatch_joint(
+                &mut encoder,
+                &self.pipelines.joint_row_sort,
+                "joint-row-sort",
+                body_count,
+            );
+        }
+
         // Substepped solve. Each substep integrates velocities, re-applies the
         // warm start, re-linearises the contacts against the current pose, runs
         // the bias-bearing velocity iterations, integrates positions, then runs
@@ -1800,6 +2080,23 @@ impl GpuResidentRigidWorld {
                 "relinearise",
                 parity,
             );
+            // The joint warm start re-applies each joint's accumulated impulse
+            // from the previous substep before the first iteration, so a settled
+            // joint holds its load instead of re-deriving it from scratch.
+            if self.joint_count > 0 {
+                self.dispatch_joint(
+                    &mut encoder,
+                    &self.pipelines.joint_warm_start,
+                    "joint-warm-start",
+                    self.joint_count,
+                );
+                self.dispatch_joint(
+                    &mut encoder,
+                    &self.pipelines.joint_apply,
+                    "joint-gather-warm-start",
+                    body_count,
+                );
+            }
             for _ in 0..self.velocity_iterations {
                 self.dispatch_indirect(
                     &mut encoder,
@@ -1814,6 +2111,25 @@ impl GpuResidentRigidWorld {
                     body_count,
                     parity,
                 );
+                // Block Gauss-Seidel between contacts and joints: the joints
+                // solve against the velocities the contact gather just produced,
+                // and the next contact iteration solves against the velocities
+                // the joint gather produces. Jacobi within each row set, so the
+                // result stays independent of workgroup scheduling.
+                if self.joint_count > 0 {
+                    self.dispatch_joint(
+                        &mut encoder,
+                        &self.pipelines.joint_solve,
+                        "joint-solve",
+                        self.joint_count,
+                    );
+                    self.dispatch_joint(
+                        &mut encoder,
+                        &self.pipelines.joint_apply,
+                        "joint-gather-solve",
+                        body_count,
+                    );
+                }
             }
             self.dispatch(
                 &mut encoder,
@@ -1822,6 +2138,24 @@ impl GpuResidentRigidWorld {
                 body_count,
                 parity,
             );
+            // Position-level joint projection: it removes the drift the substep
+            // just integrated, without touching a velocity, so it cannot inject
+            // energy. The relax iterations below then re-solve the anchor
+            // velocities against the corrected pose.
+            if self.joint_count > 0 {
+                self.dispatch_joint(
+                    &mut encoder,
+                    &self.pipelines.joint_project,
+                    "joint-project",
+                    self.joint_count,
+                );
+                self.dispatch_joint(
+                    &mut encoder,
+                    &self.pipelines.joint_apply_position,
+                    "joint-apply-position",
+                    body_count,
+                );
+            }
             for _ in 0..self.relax_iterations {
                 self.dispatch_indirect(
                     &mut encoder,
@@ -1836,6 +2170,20 @@ impl GpuResidentRigidWorld {
                     body_count,
                     parity,
                 );
+                if self.joint_count > 0 {
+                    self.dispatch_joint(
+                        &mut encoder,
+                        &self.pipelines.joint_relax,
+                        "joint-relax",
+                        self.joint_count,
+                    );
+                    self.dispatch_joint(
+                        &mut encoder,
+                        &self.pipelines.joint_apply,
+                        "joint-gather-relax",
+                        body_count,
+                    );
+                }
             }
         }
 
@@ -2212,6 +2560,32 @@ impl GpuResidentRigidWorld {
         pass.set_bind_group(0, &self.bg_sim[parity], &[]);
         pass.set_bind_group(1, &self.bg_bvh, &[]);
         pass.set_bind_group(2, &self.bg_scratch, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+
+    /// Records one dispatch of a joint pipeline.
+    ///
+    /// The joint pipelines bind only group 0 — their own table, impulses and row
+    /// slab — so they cannot share [`Self::dispatch`], which binds the contact
+    /// state at groups 0 through 2. No parity applies: none of the joint buffers
+    /// is double-buffered, because no joint pass reads a previous frame's output.
+    fn dispatch_joint(
+        &self,
+        encoder: &mut CommandEncoder,
+        pipeline: &ComputePipeline,
+        label: &str,
+        count: u32,
+    ) {
+        let groups = count.div_ceil(WORKGROUP);
+        if groups == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.bg_joint, &[]);
         pass.dispatch_workgroups(groups, 1, 1);
     }
 
