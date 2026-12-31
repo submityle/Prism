@@ -67,9 +67,13 @@ use crate::context::{GpuContext, GpuFault};
 use crate::xpbd::SoftParams;
 
 use super::error::{LatchedFailure, ResidentRigidError};
-use super::layout::{COUNTER_ARRAY_LEN, GpuBody, GpuImpulse, GpuManifold, GpuParams, MAX_POINTS};
+use super::joint::{ResidentJoint, ResidentJointSnapshot, pack_joints};
+use super::layout::{
+    COUNTER_ARRAY_LEN, GpuBody, GpuImpulse, GpuJoint, GpuJointImpulse, GpuManifold, GpuParams,
+    MAX_POINTS,
+};
 use super::scene::{ResidentBody, ResidentShape, ResidentWorldConfig};
-use super::validate_scene;
+use super::validate_scene_with_joints;
 
 /// Workgroup size of every resident kernel, matching `@workgroup_size(64)`.
 const WORKGROUP: u32 = 64;
@@ -95,6 +99,12 @@ const COUNTER_BYTES: u64 = (COUNTER_ARRAY_LEN * 4) as u64;
 
 /// Bytes of one indirect dispatch-argument block.
 const ARGS_BYTES: u64 = 4 * 4;
+
+/// Bytes per packed joint table slot.
+const JOINT_BYTES: u64 = size_of::<GpuJoint>() as u64;
+
+/// Bytes per joint impulse slot.
+const JOINT_IMPULSE_BYTES: u64 = size_of::<GpuJointImpulse>() as u64;
 
 /// Number of metrics staging slots in the readback ring.
 ///
@@ -526,6 +536,14 @@ pub struct GpuResidentRigidWorld {
     pair_capacity: u32,
     /// Capacity of the incidence slab.
     incidence_capacity: u32,
+    /// Number of authored joints (zero when the feature is off).
+    joint_count: u32,
+    /// The configured joint capacity.
+    joint_capacity: u32,
+    /// Number of joint table slots allocated: the configured capacity, or one
+    /// placeholder slot when the feature is off, so the joint bind group is
+    /// always total while every joint dispatch stays zero-sized.
+    joint_slots: u32,
     /// Number of leaves in the hierarchy (equal to the body count).
     leaf_count: u32,
     /// Number of interior hierarchy nodes.
@@ -549,6 +567,10 @@ pub struct GpuResidentRigidWorld {
     manifold_b: Buffer,
     /// Per-contact applied impulses, indexed `pair * 4 + point`.
     impulses: Buffer,
+    /// The packed joint table, written once at construction.
+    joints: Buffer,
+    /// Per-joint accumulated impulses, warm started by stable joint slot.
+    joint_impulses: Buffer,
     /// Per-leaf candidate-pair histogram, scanned into slab offsets.
     leaf_counts: Buffer,
     /// Per-body incidence histogram, scanned into slab offsets.
@@ -623,7 +645,30 @@ impl GpuResidentRigidWorld {
         bodies: &[ResidentBody],
         config: ResidentWorldConfig,
     ) -> Result<GpuResidentRigidWorld, ResidentRigidError> {
-        validate_scene(bodies, config)?;
+        GpuResidentRigidWorld::new_with_joints(ctx, bodies, &[], config)
+    }
+
+    /// Builds a resident world over `bodies` joined by `joints`.
+    ///
+    /// The joints are authored here and never change: the joint table is written
+    /// once, and the per-body joint rows are derived from it at construction.
+    /// `config.joint_capacity` must be at least `joints.len()`; the default of
+    /// zero is how the feature stays off, and an empty `joints` slice at zero
+    /// capacity builds exactly the world [`Self::new`] builds.
+    ///
+    /// # Errors
+    ///
+    /// Returns every [`Self::new`] failure plus the joint rejections documented
+    /// on [`validate_scene_with_joints`](super::validate_scene_with_joints).
+    /// Validation, including the joint checks, runs before the first device
+    /// allocation, so a rejected scene allocates nothing.
+    pub fn new_with_joints(
+        ctx: &GpuContext,
+        bodies: &[ResidentBody],
+        joints: &[ResidentJoint],
+        config: ResidentWorldConfig,
+    ) -> Result<GpuResidentRigidWorld, ResidentRigidError> {
+        validate_scene_with_joints(bodies, joints, config)?;
         let view = shapes_and_boxes(bodies)?;
         let count = view.bodies.len();
 
@@ -632,6 +677,19 @@ impl GpuResidentRigidWorld {
         let body_count = u32::try_from(count).map_err(|_| ResidentRigidError::TooManyBodies {
             bodies: count,
         })?;
+        let packed_joints = pack_joints(joints, bodies)?;
+        let joint_count =
+            u32::try_from(packed_joints.len()).map_err(|_| {
+                ResidentRigidError::JointCapacityExceeded {
+                    joints: packed_joints.len(),
+                    capacity: config.joint_capacity,
+                }
+            })?;
+        debug_assert!(joint_count <= config.joint_capacity);
+        // One placeholder slot keeps both joint buffers non-empty and the joint
+        // bind group total even when the feature is off; nothing dispatches over
+        // it, so the cost is 176 bytes of unused device storage and no work.
+        let joint_slots = config.joint_capacity.max(1);
 
         // The per-body scratch arrays carry one extra lane. The incidence scan
         // needs a zero sentinel past the last body to turn a histogram into slab
@@ -762,6 +820,23 @@ impl GpuResidentRigidWorld {
             &device,
             "resident-rigid-impulses",
             u64::from(pair_capacity) * 4 * IMPULSE_BYTES,
+        );
+        // The table is uploaded once and is read-only to every kernel, so it is
+        // seeded zero and then written rather than sized from the authored slice:
+        // the allocation must cover the configured capacity even when fewer
+        // joints were authored.
+        let joints_buf = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-joints",
+            u64::from(joint_slots) * JOINT_BYTES,
+        );
+        if !packed_joints.is_empty() {
+            queue.write_buffer(&joints_buf, 0, bytemuck::cast_slice(&packed_joints));
+        }
+        let joint_impulses = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-joint-impulses",
+            u64::from(joint_slots) * JOINT_IMPULSE_BYTES,
         );
         let leaf_counts = buffer::storage_rw_zeroed(
             &device,
@@ -1294,6 +1369,9 @@ impl GpuResidentRigidWorld {
             body_capacity,
             pair_capacity,
             incidence_capacity,
+            joint_count,
+            joint_capacity: config.joint_capacity,
+            joint_slots,
             leaf_count,
             num_internal,
             params,
@@ -1305,6 +1383,8 @@ impl GpuResidentRigidWorld {
             manifold_a,
             manifold_b,
             impulses,
+            joints: joints_buf,
+            joint_impulses,
             leaf_counts,
             body_counts,
             body_tails,
@@ -1356,6 +1436,26 @@ impl GpuResidentRigidWorld {
         self.incidence_capacity
     }
 
+    /// The number of joints this world was built with.
+    #[must_use]
+    pub fn joint_count(&self) -> u32 {
+        self.joint_count
+    }
+
+    /// The joint capacity the configuration asked for, `0` meaning no joint
+    /// stage.
+    #[must_use]
+    pub fn joint_capacity(&self) -> u32 {
+        self.joint_capacity
+    }
+
+    /// The number of joint table slots actually allocated: the configured
+    /// capacity, or one placeholder slot when the feature is off.
+    #[must_use]
+    pub fn joint_slots(&self) -> u32 {
+        self.joint_slots
+    }
+
     /// The number of frames submitted so far.
     #[must_use]
     pub fn step_count(&self) -> u64 {
@@ -1392,6 +1492,8 @@ impl GpuResidentRigidWorld {
             &self.manifold_a,
             &self.manifold_b,
             &self.impulses,
+            &self.joints,
+            &self.joint_impulses,
             &self.leaf_counts,
             &self.body_counts,
             &self.body_tails,
@@ -1997,6 +2099,51 @@ impl GpuResidentRigidWorld {
                 }
             })
             .collect())
+    }
+
+    /// Reads the packed joint table back to the host.
+    ///
+    /// Diagnosis and verification only: the table is written once at
+    /// construction and no kernel mutates it, so this exists to let a caller
+    /// prove the upload round-trips and to inspect the derived hinge axes. Like
+    /// every readback it counts as a host synchronisation point.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentRigidError::WorldPoisoned`] for a poisoned world and
+    /// [`ResidentRigidError::DeviceFault`] if the device failed — the copied
+    /// bytes are unknown then, so no joint is invented. A slot whose packed kind
+    /// is neither ball nor revolute (impossible from this crate's own upload)
+    /// returns [`ResidentRigidError::JointInvalid`] rather than guessing.
+    pub fn read_joints(&mut self) -> Result<Vec<ResidentJointSnapshot>, ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+        if self.joint_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let bytes = u64::from(self.joint_count) * JOINT_BYTES;
+        let staging = buffer::staging(&self.device, "resident-rigid-joint-staging", bytes);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("resident-rigid-read-joints"),
+            });
+        buffer::copy(&mut encoder, &self.joints, &staging, bytes);
+        self.queue.submit([encoder.finish()]);
+
+        self.host_syncs += 1;
+        let packed = buffer::try_read_back::<GpuJoint>(
+            &self.ctx,
+            &staging,
+            "resident-rigid.read_joints",
+        )
+        .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
+        packed
+            .iter()
+            .take(self.joint_count as usize)
+            .enumerate()
+            .map(|(index, joint)| ResidentJointSnapshot::from_gpu(joint, index))
+            .collect()
     }
 
     /// Refuses to touch the device once a fault has been latched.

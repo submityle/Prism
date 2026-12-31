@@ -468,6 +468,18 @@ impl ResidentBody {
         self
     }
 
+    /// The body's construction orientation.
+    pub(crate) fn orientation(&self) -> Quat {
+        self.orientation
+    }
+
+    /// Whether the body is immovable, i.e. has zero inverse mass.
+    ///
+    /// A joint between two of these has nothing to solve and is rejected.
+    pub(crate) fn is_static(&self) -> bool {
+        self.inverse_mass == 0.0
+    }
+
     /// Validates and normalises this body.
     pub(crate) fn validated(self) -> Result<ResidentBody, ResidentRigidError> {
         let shape = self.shape.validate()?;
@@ -567,6 +579,14 @@ pub struct ResidentWorldConfig {
     /// Candidate pair slots allocated per frame, or `None` for the default
     /// sizing heuristic.
     pub pair_capacity: Option<u32>,
+    /// Joint slots the world reserves, with `0` — the default — meaning the
+    /// world has no joint stage at all.
+    ///
+    /// Joints are authored, not discovered, so this is pure headroom: a scene
+    /// must supply at least as many slots as it authors joints. Leaving it at
+    /// zero costs nothing beyond one placeholder slot in each joint buffer, and
+    /// records no joint dispatch.
+    pub joint_capacity: u32,
 }
 
 /// The default per-body Coulomb friction coefficient.
@@ -647,6 +667,7 @@ impl Default for ResidentWorldConfig {
             sleep_angular_velocity: 0.05,
             sleep_time: 0.5,
             pair_capacity: None,
+            joint_capacity: 0,
         }
     }
 }
@@ -719,6 +740,12 @@ impl ResidentWorldConfig {
                     reason: "exceeds the largest indirect dispatch the device can express",
                 });
             }
+        }
+        if self.joint_capacity > super::MAX_JOINT_CAPACITY {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "joint capacity",
+                reason: "exceeds the largest indirect dispatch the device can express",
+            });
         }
         let h = self.substep();
         if self.contact_hertz > 0.0 && self.contact_hertz * h > 0.5 {

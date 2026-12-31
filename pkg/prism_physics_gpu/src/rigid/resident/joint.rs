@@ -1,0 +1,785 @@
+//! Construction-time joints between resident bodies.
+//!
+//! A joint is authored with the scene and is immutable afterwards: this module
+//! has no runtime add, remove, or retarget, because the per-body joint rows are
+//! built once and the solver dispatches over a fixed joint count. A caller that
+//! wants a different articulation rebuilds the world, exactly as it would for a
+//! different body count.
+//!
+//! Two kinds exist, both of which remove three translational degrees of freedom
+//! by driving two local anchors to the same world point:
+//!
+//! * [`ResidentJoint::Ball`] leaves all three rotations free, with an optional
+//!   cone limit on the relative swing of the two bodies.
+//! * [`ResidentJoint::Revolute`] additionally keeps the two hinge axes
+//!   collinear, leaving one rotation free, with an optional angular limit about
+//!   that axis and an optional effort-capped motor.
+//!
+//! # Reference pose
+//!
+//! Both limits are measured against the pose the scene was authored in, so the
+//! packed joint table carries each body's construction orientation. A cone limit
+//! of zero therefore means "hold the authored relative orientation", not "hold
+//! the identity rotation", and a revolute limit of `(-0.1, 0.1)` is a stop ten
+//! degrees either side of the authored hinge angle.
+//!
+//! # What is rejected
+//!
+//! Validation runs before any device allocation, so a rejected scene allocates
+//! nothing. See [`validate_joints`] for the exact list.
+
+use glam::Vec3;
+
+use super::error::ResidentRigidError;
+use super::layout::{
+    GpuJoint, JOINT_FLAG_LIMIT, JOINT_FLAG_MOTOR, JOINT_KIND_BALL, JOINT_KIND_REVOLUTE,
+};
+use super::scene::ResidentBody;
+
+/// One full turn, the widest interval a revolute limit may name.
+const FULL_TURN: f32 = core::f32::consts::TAU;
+
+/// A bounded angular drive on a [`ResidentJoint::Revolute`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidentJointMotor {
+    /// Target relative angular velocity about the hinge axis, in radians per
+    /// second. The drive pushes toward this value in either direction.
+    pub target_velocity: f32,
+    /// Largest torque the drive may apply, in newton-metres.
+    ///
+    /// The solver clamps the accumulated motor impulse to `max_effort * h` per
+    /// substep, so the drive can be overpowered by a load heavier than it.
+    pub max_effort: f32,
+}
+
+/// Which kind of joint a [`ResidentJoint`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentJointKind {
+    /// Point coincidence: three rotational degrees of freedom remain.
+    Ball,
+    /// Point coincidence plus a shared axis: one rotation remains.
+    Revolute,
+}
+
+impl ResidentJointKind {
+    /// A short static name, used in error messages and assertions.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ResidentJointKind::Ball => "ball joint",
+            ResidentJointKind::Revolute => "revolute joint",
+        }
+    }
+
+    /// The device-side kind tag.
+    #[must_use]
+    pub(crate) const fn tag(self) -> u32 {
+        match self {
+            ResidentJointKind::Ball => JOINT_KIND_BALL,
+            ResidentJointKind::Revolute => JOINT_KIND_REVOLUTE,
+        }
+    }
+}
+
+/// A joint authored at world construction.
+///
+/// Anchors are in each body's local frame, and both are driven to one world
+/// point. They do not have to coincide when the scene is authored: a joint whose
+/// anchors start apart closes the gap on the first substep, which is a
+/// legitimate way to author a "snap together" mechanism but produces a visible
+/// velocity spike. The resident stepper does not reject it, because the same
+/// pose is a normal transient when a scene is restarted mid-motion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ResidentJoint {
+    /// A ball joint: the anchors coincide, all rotations are free.
+    Ball {
+        /// Index of the first body in the scene.
+        body_a: u32,
+        /// Index of the second body in the scene.
+        body_b: u32,
+        /// Anchor in body `a`'s local frame, in metres.
+        anchor_a: Vec3,
+        /// Anchor in body `b`'s local frame, in metres.
+        anchor_b: Vec3,
+        /// Optional cone half-angle in radians, measured from the authored
+        /// relative orientation. Must be within `[0, PI]`.
+        cone_limit: Option<f32>,
+    },
+    /// A revolute joint: the anchors coincide and the axes stay collinear.
+    Revolute {
+        /// Index of the first body in the scene.
+        body_a: u32,
+        /// Index of the second body in the scene.
+        body_b: u32,
+        /// Anchor in body `a`'s local frame, in metres.
+        anchor_a: Vec3,
+        /// Anchor in body `b`'s local frame, in metres.
+        anchor_b: Vec3,
+        /// Hinge axis in body `a`'s local frame. Need not be normalised, but
+        /// must have a direction.
+        ///
+        /// Body `b`'s matching axis is derived from the two construction
+        /// orientations, so the hinge is collinear by construction rather than
+        /// by a coincidence the caller has to maintain.
+        axis: Vec3,
+        /// Optional angular stop `(lower, upper)` in radians about the hinge
+        /// axis, relative to the authored hinge angle.
+        limit: Option<(f32, f32)>,
+        /// Optional effort-capped drive about the hinge axis.
+        motor: Option<ResidentJointMotor>,
+    },
+}
+
+impl ResidentJoint {
+    /// The index of the first body this joint connects.
+    #[must_use]
+    pub const fn body_a(&self) -> u32 {
+        match *self {
+            ResidentJoint::Ball { body_a, .. } | ResidentJoint::Revolute { body_a, .. } => body_a,
+        }
+    }
+
+    /// The index of the second body this joint connects.
+    #[must_use]
+    pub const fn body_b(&self) -> u32 {
+        match *self {
+            ResidentJoint::Ball { body_b, .. } | ResidentJoint::Revolute { body_b, .. } => body_b,
+        }
+    }
+
+    /// Which kind of joint this is.
+    #[must_use]
+    pub const fn kind(&self) -> ResidentJointKind {
+        match *self {
+            ResidentJoint::Ball { .. } => ResidentJointKind::Ball,
+            ResidentJoint::Revolute { .. } => ResidentJointKind::Revolute,
+        }
+    }
+
+    /// The anchors and the axis, in the order the validator and packer read
+    /// them.
+    fn anchors(&self) -> (Vec3, Vec3) {
+        match *self {
+            ResidentJoint::Ball {
+                anchor_a, anchor_b, ..
+            }
+            | ResidentJoint::Revolute {
+                anchor_a, anchor_b, ..
+            } => (anchor_a, anchor_b),
+        }
+    }
+}
+
+/// A joint as the device holds it, read back by
+/// [`GpuResidentRigidWorld::read_joints`](super::GpuResidentRigidWorld::read_joints).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidentJointSnapshot {
+    /// Which kind of joint this is.
+    pub kind: ResidentJointKind,
+    /// Index of the first body.
+    pub body_a: u32,
+    /// Index of the second body.
+    pub body_b: u32,
+    /// Anchor in body `a`'s local frame.
+    pub anchor_a: Vec3,
+    /// Anchor in body `b`'s local frame.
+    pub anchor_b: Vec3,
+    /// Hinge axis in body `a`'s frame; zero for a ball joint.
+    pub axis_a: Vec3,
+    /// The same world axis in body `b`'s frame; zero for a ball joint.
+    pub axis_b: Vec3,
+    /// The revolute stop, if the joint has one.
+    pub limit: Option<(f32, f32)>,
+    /// The ball cone half-angle, if the joint has one.
+    pub cone_limit: Option<f32>,
+    /// The motor drive, if the joint has one.
+    pub motor: Option<ResidentJointMotor>,
+}
+
+impl ResidentJointSnapshot {
+    /// Decodes one packed joint.
+    pub(crate) fn from_gpu(
+        joint: &GpuJoint,
+        index: usize,
+    ) -> Result<ResidentJointSnapshot, ResidentRigidError> {
+        // The table is written by `pack_joints` from validated input, so a kind
+        // tag outside the two supported values can only mean the buffer was
+        // overwritten by something else. Report it as a device-consistency
+        // failure rather than inventing a joint.
+        let kind = match joint.ab[2] {
+            JOINT_KIND_BALL => ResidentJointKind::Ball,
+            JOINT_KIND_REVOLUTE => ResidentJointKind::Revolute,
+            _ => {
+                return Err(ResidentRigidError::JointInvalid {
+                    joint: index,
+                    what: "packed joint kind",
+                    reason: "is neither ball nor revolute",
+                });
+            }
+        };
+        let has_limit = joint.ab[3] & JOINT_FLAG_LIMIT != 0;
+        let has_motor = joint.ab[3] & JOINT_FLAG_MOTOR != 0;
+        Ok(ResidentJointSnapshot {
+            kind,
+            body_a: joint.ab[0],
+            body_b: joint.ab[1],
+            anchor_a: Vec3::from_array([joint.anchor_a[0], joint.anchor_a[1], joint.anchor_a[2]]),
+            anchor_b: Vec3::from_array([joint.anchor_b[0], joint.anchor_b[1], joint.anchor_b[2]]),
+            axis_a: Vec3::from_array([joint.axis_a[0], joint.axis_a[1], joint.axis_a[2]]),
+            axis_b: Vec3::from_array([joint.axis_b[0], joint.axis_b[1], joint.axis_b[2]]),
+            limit: (has_limit && kind == ResidentJointKind::Revolute)
+                .then_some((joint.limit[0], joint.limit[1])),
+            cone_limit: (has_limit && kind == ResidentJointKind::Ball).then(|| joint.limit[2]),
+            motor: has_motor.then_some(ResidentJointMotor {
+                target_velocity: joint.motor[0],
+                max_effort: joint.motor[1],
+            }),
+        })
+    }
+}
+
+/// Validates a joint list against the scene it belongs to, without a device.
+///
+/// # Errors
+///
+/// * [`ResidentRigidError::JointCapacityExceeded`] when the list is longer than
+///   the configured capacity — including the default capacity of zero, which is
+///   how a caller that never opted in is told the feature is off.
+/// * [`ResidentRigidError::JointBodyOutOfRange`] for a body index at or past the
+///   body count.
+/// * [`ResidentRigidError::JointBetweenStaticBodies`] for a joint whose two
+///   bodies both have zero inverse mass. Such a joint has nothing to solve: it
+///   would be an expensive way to assert two immovable bodies are where they
+///   already are.
+/// * [`ResidentRigidError::DegenerateJointAxis`] for a revolute axis with no
+///   direction, which leaves the hinge plane undefined.
+/// * [`ResidentRigidError::JointInvalid`] for a non-finite anchor, a cone
+///   half-angle outside `[0, PI]`, a limit pair with `lower > upper` or wider
+///   than one full turn, or a motor with a non-finite target or a negative or
+///   non-finite effort cap.
+pub(crate) fn validate_joints(
+    joints: &[ResidentJoint],
+    bodies: &[ResidentBody],
+    capacity: u32,
+) -> Result<(), ResidentRigidError> {
+    if joints.len() > capacity as usize {
+        return Err(ResidentRigidError::JointCapacityExceeded {
+            joints: joints.len(),
+            capacity,
+        });
+    }
+    for (index, joint) in joints.iter().enumerate() {
+        let (body_a, body_b) = (joint.body_a(), joint.body_b());
+        for body in [body_a, body_b] {
+            if body as usize >= bodies.len() {
+                return Err(ResidentRigidError::JointBodyOutOfRange {
+                    joint: index,
+                    body: body as usize,
+                    bodies: bodies.len(),
+                });
+            }
+        }
+        let static_a = bodies[body_a as usize].is_static();
+        let static_b = bodies[body_b as usize].is_static();
+        if static_a && static_b {
+            return Err(ResidentRigidError::JointBetweenStaticBodies {
+                joint: index,
+                body_a: body_a as usize,
+                body_b: body_b as usize,
+            });
+        }
+
+        let (anchor_a, anchor_b) = joint.anchors();
+        if !anchor_a.is_finite() {
+            return Err(ResidentRigidError::JointInvalid {
+                joint: index,
+                what: "joint anchor on body a",
+                reason: "must be finite",
+            });
+        }
+        if !anchor_b.is_finite() {
+            return Err(ResidentRigidError::JointInvalid {
+                joint: index,
+                what: "joint anchor on body b",
+                reason: "must be finite",
+            });
+        }
+
+        match *joint {
+            ResidentJoint::Ball { cone_limit, .. } => {
+                if let Some(half_angle) = cone_limit
+                    && (!half_angle.is_finite()
+                        || !(0.0..=core::f32::consts::PI).contains(&half_angle))
+                {
+                    return Err(ResidentRigidError::JointInvalid {
+                        joint: index,
+                        what: "ball cone limit",
+                        reason: "must be finite and within [0, PI] radians",
+                    });
+                }
+            }
+            ResidentJoint::Revolute {
+                axis,
+                limit,
+                motor,
+                ..
+            } => {
+                if !axis.is_finite() || axis.length_squared() <= 0.0 {
+                    return Err(ResidentRigidError::DegenerateJointAxis { joint: index });
+                }
+                if let Some((lower, upper)) = limit {
+                    if !lower.is_finite() || !upper.is_finite() {
+                        return Err(ResidentRigidError::JointInvalid {
+                            joint: index,
+                            what: "revolute limit",
+                            reason: "both stops must be finite",
+                        });
+                    }
+                    if lower > upper {
+                        return Err(ResidentRigidError::JointInvalid {
+                            joint: index,
+                            what: "revolute limit",
+                            reason: "the lower stop is above the upper stop",
+                        });
+                    }
+                    if upper - lower > FULL_TURN {
+                        return Err(ResidentRigidError::JointInvalid {
+                            joint: index,
+                            what: "revolute limit",
+                            reason: "must span at most one full turn",
+                        });
+                    }
+                }
+                if let Some(motor) = motor {
+                    if !motor.target_velocity.is_finite() {
+                        return Err(ResidentRigidError::JointInvalid {
+                            joint: index,
+                            what: "motor target velocity",
+                            reason: "must be finite",
+                        });
+                    }
+                    if !motor.max_effort.is_finite() || motor.max_effort < 0.0 {
+                        return Err(ResidentRigidError::JointInvalid {
+                            joint: index,
+                            what: "motor maximum effort",
+                            reason: "must be finite and non-negative",
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Packs the authored joints into the device table.
+///
+/// The caller must have run [`validate_joints`] first; the body indices are
+/// re-checked here rather than assumed, because this is the last place a wrong
+/// index could turn into an out-of-bounds device read.
+pub(crate) fn pack_joints(
+    joints: &[ResidentJoint],
+    bodies: &[ResidentBody],
+) -> Result<Vec<GpuJoint>, ResidentRigidError> {
+    joints
+        .iter()
+        .enumerate()
+        .map(|(index, joint)| pack_joint(index, joint, bodies))
+        .collect()
+}
+
+/// Packs one joint, deriving body `b`'s hinge axis from the construction poses.
+fn pack_joint(
+    index: usize,
+    joint: &ResidentJoint,
+    bodies: &[ResidentBody],
+) -> Result<GpuJoint, ResidentRigidError> {
+    let (body_a, body_b) = (joint.body_a(), joint.body_b());
+    let rest_a = bodies.get(body_a as usize).ok_or(
+        ResidentRigidError::JointBodyOutOfRange {
+            joint: index,
+            body: body_a as usize,
+            bodies: bodies.len(),
+        },
+    )?;
+    let rest_b = bodies.get(body_b as usize).ok_or(
+        ResidentRigidError::JointBodyOutOfRange {
+            joint: index,
+            body: body_b as usize,
+            bodies: bodies.len(),
+        },
+    )?;
+    // `validated` normalises every orientation, so these are unit quaternions
+    // and their conjugates are their inverses.
+    let orientation_a = rest_a.orientation().normalize();
+    let orientation_b = rest_b.orientation().normalize();
+
+    let (anchor_a, anchor_b) = joint.anchors();
+    let mut packed = GpuJoint {
+        ab: [body_a, body_b, joint.kind().tag(), 0],
+        anchor_a: [anchor_a.x, anchor_a.y, anchor_a.z, 0.0],
+        anchor_b: [anchor_b.x, anchor_b.y, anchor_b.z, 0.0],
+        axis_a: [0.0; 4],
+        axis_b: [0.0; 4],
+        rest_a: [
+            orientation_a.x,
+            orientation_a.y,
+            orientation_a.z,
+            orientation_a.w,
+        ],
+        rest_b: [
+            orientation_b.x,
+            orientation_b.y,
+            orientation_b.z,
+            orientation_b.w,
+        ],
+        limit: [0.0; 4],
+        motor: [0.0; 4],
+    };
+
+    match *joint {
+        ResidentJoint::Ball { cone_limit, .. } => {
+            if let Some(half_angle) = cone_limit {
+                packed.ab[3] |= JOINT_FLAG_LIMIT;
+                packed.limit[2] = half_angle;
+            }
+        }
+        ResidentJoint::Revolute {
+            axis,
+            limit,
+            motor,
+            ..
+        } => {
+            // The world axis the caller asked for, expressed in each body's
+            // frame. Both are needed because the solver measures the relative
+            // rotation of the two bodies, not of one against the world.
+            let local_axis = axis.normalize_or_zero();
+            let world_axis = orientation_a * local_axis;
+            let axis_b = orientation_b.conjugate() * world_axis;
+            packed.axis_a = [local_axis.x, local_axis.y, local_axis.z, 0.0];
+            packed.axis_b = [axis_b.x, axis_b.y, axis_b.z, 0.0];
+            if let Some((lower, upper)) = limit {
+                packed.ab[3] |= JOINT_FLAG_LIMIT;
+                packed.limit[0] = lower;
+                packed.limit[1] = upper;
+            }
+            if let Some(motor) = motor {
+                packed.ab[3] |= JOINT_FLAG_MOTOR;
+                packed.motor[0] = motor.target_velocity;
+                packed.motor[1] = motor.max_effort;
+            }
+        }
+    }
+    Ok(packed)
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Quat;
+
+    use super::*;
+
+    fn ground() -> ResidentBody {
+        ResidentBody::halfspace(Vec3::Y, 0.0)
+    }
+
+    fn dynamic_sphere(x: f32) -> ResidentBody {
+        ResidentBody::solid_sphere(Vec3::new(x, 2.0, 0.0), 0.5, 1000.0)
+    }
+
+    fn ball(a: u32, b: u32) -> ResidentJoint {
+        ResidentJoint::Ball {
+            body_a: a,
+            body_b: b,
+            anchor_a: Vec3::new(0.0, -0.5, 0.0),
+            anchor_b: Vec3::new(0.0, 0.5, 0.0),
+            cone_limit: None,
+        }
+    }
+
+    fn revolute(a: u32, b: u32) -> ResidentJoint {
+        ResidentJoint::Revolute {
+            body_a: a,
+            body_b: b,
+            anchor_a: Vec3::new(0.0, -0.5, 0.0),
+            anchor_b: Vec3::new(0.0, 0.5, 0.0),
+            axis: Vec3::Z,
+            limit: None,
+            motor: None,
+        }
+    }
+
+    #[test]
+    fn a_consistent_scene_validates() {
+        let bodies = [ground(), dynamic_sphere(0.0), dynamic_sphere(1.0)];
+        let joints = [ball(1, 2), revolute(1, 2), ball(0, 1)];
+        validate_joints(&joints, &bodies, 8).expect("a grounded two-body articulation is legal");
+    }
+
+    #[test]
+    fn the_default_capacity_rejects_any_joint() {
+        let bodies = [ground(), dynamic_sphere(0.0)];
+        assert_eq!(
+            validate_joints(&[ball(0, 1)], &bodies, 0),
+            Err(ResidentRigidError::JointCapacityExceeded {
+                joints: 1,
+                capacity: 0,
+            })
+        );
+        // ... but an empty list at zero capacity is the feature working off.
+        validate_joints(&[], &bodies, 0).expect("no joints is always legal");
+    }
+
+    #[test]
+    fn a_joint_past_the_capacity_is_rejected() {
+        let bodies = [ground(), dynamic_sphere(0.0)];
+        assert_eq!(
+            validate_joints(&[ball(0, 1), ball(0, 1)], &bodies, 1),
+            Err(ResidentRigidError::JointCapacityExceeded {
+                joints: 2,
+                capacity: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn a_body_index_past_the_scene_is_rejected() {
+        let bodies = [ground(), dynamic_sphere(0.0)];
+        assert_eq!(
+            validate_joints(&[ball(0, 2)], &bodies, 4),
+            Err(ResidentRigidError::JointBodyOutOfRange {
+                joint: 0,
+                body: 2,
+                bodies: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn a_joint_between_two_immovable_bodies_is_rejected() {
+        let bodies = [
+            ground(),
+            ResidentBody::static_box(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+        ];
+        assert_eq!(
+            validate_joints(&[ball(0, 1)], &bodies, 4),
+            Err(ResidentRigidError::JointBetweenStaticBodies {
+                joint: 0,
+                body_a: 0,
+                body_b: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn a_revolute_axis_with_no_direction_is_rejected() {
+        let bodies = [ground(), dynamic_sphere(0.0)];
+        let joint = ResidentJoint::Revolute {
+            body_a: 0,
+            body_b: 1,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            axis: Vec3::ZERO,
+            limit: None,
+            motor: None,
+        };
+        assert_eq!(
+            validate_joints(&[joint], &bodies, 4),
+            Err(ResidentRigidError::DegenerateJointAxis { joint: 0 })
+        );
+    }
+
+    #[test]
+    fn non_finite_anchors_and_limits_are_rejected() {
+        let bodies = [ground(), dynamic_sphere(0.0)];
+        let nan_anchor = ResidentJoint::Ball {
+            body_a: 0,
+            body_b: 1,
+            anchor_a: Vec3::new(f32::NAN, 0.0, 0.0),
+            anchor_b: Vec3::ZERO,
+            cone_limit: None,
+        };
+        assert!(matches!(
+            validate_joints(&[nan_anchor], &bodies, 4),
+            Err(ResidentRigidError::JointInvalid {
+                what: "joint anchor on body a",
+                ..
+            })
+        ));
+
+        let wide_cone = ResidentJoint::Ball {
+            body_a: 0,
+            body_b: 1,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            cone_limit: Some(core::f32::consts::PI + 0.1),
+        };
+        assert!(matches!(
+            validate_joints(&[wide_cone], &bodies, 4),
+            Err(ResidentRigidError::JointInvalid {
+                what: "ball cone limit",
+                ..
+            })
+        ));
+
+        let infinite_effort = ResidentJoint::Revolute {
+            body_a: 0,
+            body_b: 1,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            axis: Vec3::Y,
+            limit: None,
+            motor: Some(ResidentJointMotor {
+                target_velocity: 1.0,
+                max_effort: f32::INFINITY,
+            }),
+        };
+        assert!(matches!(
+            validate_joints(&[infinite_effort], &bodies, 4),
+            Err(ResidentRigidError::JointInvalid {
+                what: "motor maximum effort",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_inverted_or_oversized_limit_is_rejected() {
+        let bodies = [ground(), dynamic_sphere(0.0)];
+        let inverted = ResidentJoint::Revolute {
+            body_a: 0,
+            body_b: 1,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            axis: Vec3::Y,
+            limit: Some((0.5, -0.5)),
+            motor: None,
+        };
+        assert!(matches!(
+            validate_joints(&[inverted], &bodies, 4),
+            Err(ResidentRigidError::JointInvalid {
+                joint: 0,
+                what: "revolute limit",
+                reason: "the lower stop is above the upper stop",
+            })
+        ));
+
+        let wrapped = ResidentJoint::Revolute {
+            body_a: 0,
+            body_b: 1,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            axis: Vec3::Y,
+            limit: Some((0.0, FULL_TURN + 1.0)),
+            motor: None,
+        };
+        assert!(matches!(
+            validate_joints(&[wrapped], &bodies, 4),
+            Err(ResidentRigidError::JointInvalid {
+                joint: 0,
+                what: "revolute limit",
+                reason: "must span at most one full turn",
+            })
+        ));
+    }
+
+    #[test]
+    fn packing_derives_the_second_hinge_axis_from_the_construction_pose() {
+        // Body b is rotated a quarter turn about Y; body a is upright. The
+        // hinge axis is +Z in a's frame, so in b's frame it must come back as
+        // the inverse rotation applied to +Z: R_y(-90) * +Z = -X.
+        let a = ResidentBody::solid_box(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE, 1000.0);
+        let b = ResidentBody::solid_box(
+            Vec3::X,
+            Quat::from_rotation_y(core::f32::consts::FRAC_PI_2),
+            Vec3::ONE,
+            1000.0,
+        );
+        let bodies = [a, b];
+        let joint = revolute(0, 1);
+        let packed = pack_joints(&[joint], &bodies).expect("the axis has a direction");
+        assert_eq!(packed.len(), 1);
+        let packed = packed[0];
+        assert_eq!(packed.ab[0], 0);
+        assert_eq!(packed.ab[1], 1);
+        assert_eq!(packed.ab[2], JOINT_KIND_REVOLUTE);
+        let axis_a = Vec3::from_array([packed.axis_a[0], packed.axis_a[1], packed.axis_a[2]]);
+        let axis_b = Vec3::from_array([packed.axis_b[0], packed.axis_b[1], packed.axis_b[2]]);
+        assert!((axis_a - Vec3::Z).length() < 1e-6, "{axis_a:?}");
+        assert!((axis_b - Vec3::NEG_X).length() < 1e-6, "{axis_b:?}");
+
+        // Both describe the same world direction, which is the invariant the
+        // solver relies on.
+        let orientation_a = Quat::IDENTITY;
+        let orientation_b = Quat::from_rotation_y(core::f32::consts::FRAC_PI_2);
+        let world_a = orientation_a * axis_a;
+        let world_b = orientation_b * axis_b;
+        assert!((world_a - world_b).length() < 1e-6, "{world_a:?} {world_b:?}");
+    }
+
+    #[test]
+    fn packing_flags_follow_the_authored_features() {
+        let bodies = [ground(), dynamic_sphere(0.0)];
+        let driven = ResidentJoint::Revolute {
+            body_a: 0,
+            body_b: 1,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            axis: Vec3::Y,
+            limit: Some((-0.25, 0.5)),
+            motor: Some(ResidentJointMotor {
+                target_velocity: 3.0,
+                max_effort: 12.0,
+            }),
+        };
+        let packed = pack_joints(&[driven], &bodies).expect("valid joint");
+        assert_eq!(packed[0].ab[3], JOINT_FLAG_LIMIT | JOINT_FLAG_MOTOR);
+        assert_eq!(packed[0].limit[0], -0.25);
+        assert_eq!(packed[0].limit[1], 0.5);
+        assert_eq!(packed[0].motor[0], 3.0);
+        assert_eq!(packed[0].motor[1], 12.0);
+
+        let plain = pack_joints(&[ball(0, 1)], &bodies).expect("valid joint");
+        assert_eq!(plain[0].ab[3], 0);
+        assert_eq!(plain[0].limit, [0.0; 4]);
+        assert_eq!(plain[0].motor, [0.0; 4]);
+    }
+
+    #[test]
+    fn a_snapshot_round_trips_through_the_packed_table() {
+        let bodies = [ground(), dynamic_sphere(0.0)];
+        let joint = ResidentJoint::Ball {
+            body_a: 0,
+            body_b: 1,
+            anchor_a: Vec3::new(0.1, 0.2, 0.3),
+            anchor_b: Vec3::new(-0.1, -0.2, -0.3),
+            cone_limit: Some(0.75),
+        };
+        let packed = pack_joints(&[joint], &bodies).expect("valid joint");
+        let snapshot = ResidentJointSnapshot::from_gpu(&packed[0], 0).expect("decodable");
+        assert_eq!(snapshot.kind, ResidentJointKind::Ball);
+        assert_eq!(snapshot.body_a, 0);
+        assert_eq!(snapshot.body_b, 1);
+        assert_eq!(snapshot.anchor_a, Vec3::new(0.1, 0.2, 0.3));
+        assert_eq!(snapshot.anchor_b, Vec3::new(-0.1, -0.2, -0.3));
+        assert_eq!(snapshot.cone_limit, Some(0.75));
+        assert_eq!(snapshot.limit, None);
+        assert_eq!(snapshot.motor, None);
+    }
+
+    #[test]
+    fn a_packed_kind_outside_the_supported_set_is_a_typed_failure() {
+        let packed = GpuJoint {
+            ab: [0, 1, 7, 0],
+            ..GpuJoint::default()
+        };
+        assert!(matches!(
+            ResidentJointSnapshot::from_gpu(&packed, 3),
+            Err(ResidentRigidError::JointInvalid {
+                joint: 3,
+                what: "packed joint kind",
+                ..
+            })
+        ));
+    }
+}

@@ -136,12 +136,14 @@
 
 mod capsule_twin;
 mod error;
+mod joint;
 mod layout;
 mod scene;
 mod world;
 
 pub use capsule_twin::{ResidentManifold, capsule_axis_of, resident_manifold};
 pub use error::{LatchedFailure, ResidentRigidError};
+pub use joint::{ResidentJoint, ResidentJointKind, ResidentJointMotor, ResidentJointSnapshot};
 pub use scene::{DEFAULT_FRICTION, ResidentBody, ResidentShape, ResidentWorldConfig};
 pub use world::{
     GpuResidentRigidWorld, ResidentBodySnapshot, ResidentContactManifoldSnapshot,
@@ -174,6 +176,13 @@ pub(crate) const SHAPE_CAPSULE: u32 = 3;
 /// above that would silently truncate every pair-shaped dispatch, so it is a
 /// construction error instead.
 pub(crate) const MAX_PAIR_CAPACITY: u32 = 65_535 * 64;
+
+/// Largest joint count the resident indirect argument block can express.
+///
+/// The same one-lane bound as [`MAX_PAIR_CAPACITY`]: a joint capacity above
+/// `65_535` workgroups of 64 would silently truncate every joint-shaped
+/// dispatch, so it is a configuration error instead.
+pub(crate) const MAX_JOINT_CAPACITY: u32 = 65_535 * 64;
 
 /// Validates a scene and configuration without touching a device.
 ///
@@ -240,6 +249,28 @@ pub fn validate_scene(
         }
     }
     Ok(())
+}
+
+/// Validates a scene, its joints, and the configuration without a device.
+///
+/// This is the exact check
+/// [`GpuResidentRigidWorld::new_with_joints`] performs, exposed separately so a
+/// headless caller can reject a scene before paying for device setup. Nothing is
+/// allocated on the error path.
+///
+/// # Errors
+///
+/// Everything [`validate_scene`] returns, plus the joint rejections documented
+/// on [`ResidentJoint`]: a capacity that cannot hold the authored list, a body
+/// index outside the scene, a joint between two immovable bodies, a revolute
+/// axis with no direction, and a limit or motor value outside its domain.
+pub fn validate_scene_with_joints(
+    bodies: &[ResidentBody],
+    joints: &[ResidentJoint],
+    config: ResidentWorldConfig,
+) -> Result<(), ResidentRigidError> {
+    validate_scene(bodies, config)?;
+    joint::validate_joints(joints, bodies, config.joint_capacity)
 }
 
 /// Whether the pair of shapes `a` and `b` has a resident manifold kernel.

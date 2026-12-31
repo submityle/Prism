@@ -129,6 +129,61 @@ pub(crate) struct GpuCounters {
 /// count live past the plain struct.
 pub(crate) const COUNTER_ARRAY_LEN: usize = 8;
 
+/// Joint kind tag: a ball joint, three rotational degrees of freedom free.
+pub(crate) const JOINT_KIND_BALL: u32 = 0;
+/// Joint kind tag: a revolute joint, one rotational degree of freedom free.
+pub(crate) const JOINT_KIND_REVOLUTE: u32 = 1;
+/// Joint flag: the joint carries an angular limit.
+pub(crate) const JOINT_FLAG_LIMIT: u32 = 1;
+/// Joint flag: the joint carries a motor drive.
+pub(crate) const JOINT_FLAG_MOTOR: u32 = 2;
+
+/// One joint (144 bytes), mirroring `Joint` in `resident_rigid_joint.wgsl`.
+///
+/// The table is written once at construction and read-only afterwards, so a
+/// joint cannot be retargeted without rebuilding the world.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub(crate) struct GpuJoint {
+    /// `x` body a, `y` body b, `z` kind tag, `w` feature flags.
+    pub ab: [u32; 4],
+    /// Anchor in body a's frame, `xyz`.
+    pub anchor_a: [f32; 4],
+    /// Anchor in body b's frame, `xyz`.
+    pub anchor_b: [f32; 4],
+    /// Unit hinge axis in body a's frame, `xyz`. Zero for a ball joint.
+    pub axis_a: [f32; 4],
+    /// The same world hinge axis in body b's frame, `xyz`. Zero for a ball
+    /// joint.
+    pub axis_b: [f32; 4],
+    /// Body a's construction orientation, the reference the limits measure
+    /// from.
+    pub rest_a: [f32; 4],
+    /// Body b's construction orientation.
+    pub rest_b: [f32; 4],
+    /// `x` revolute lower stop in radians, `y` revolute upper stop, `z` ball
+    /// cone half-angle in radians, `w` reserved.
+    pub limit: [f32; 4],
+    /// `x` motor target relative angular velocity, `y` motor maximum effort,
+    /// `zw` reserved.
+    pub motor: [f32; 4],
+}
+
+/// One joint's accumulated impulse (32 bytes), mirroring `JointImpulse` in
+/// `resident_rigid_joint.wgsl`.
+///
+/// Warm starting reuses these across substeps and frames exactly as the contact
+/// solver reuses its per-point accumulators, keyed by the stable joint slot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub(crate) struct GpuJointImpulse {
+    /// `xyz` accumulated linear impulse applied to body a, `w` reserved.
+    pub linear: [f32; 4],
+    /// `x`, `y` accumulated angular impulse in the hinge basis, `z` accumulated
+    /// motor impulse, `w` reserved.
+    pub angular: [f32; 4],
+}
+
 impl GpuBody {
     /// Packs a body for upload.
     pub(crate) fn new(
@@ -214,6 +269,8 @@ mod tests {
         assert_eq!(size_of::<GpuManifold>(), 304);
         assert_eq!(size_of::<GpuImpulse>(), 48);
         assert_eq!(size_of::<GpuCounters>(), 16);
+        assert_eq!(size_of::<GpuJoint>(), 144);
+        assert_eq!(size_of::<GpuJointImpulse>(), 32);
         assert_eq!(align_of::<GpuBody>(), 4);
     }
 

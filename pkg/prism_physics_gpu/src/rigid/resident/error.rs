@@ -68,6 +68,56 @@ pub enum ResidentRigidError {
         /// Shape of the second body, as a short static name.
         b: &'static str,
     },
+    /// The scene carried more joints than the configuration reserved slots for.
+    ///
+    /// Joint capacity defaults to zero, which is how the feature stays off for
+    /// a caller that never asked for it: an empty list at zero capacity is
+    /// legal, any joint at all is this error.
+    JointCapacityExceeded {
+        /// The number of joints supplied.
+        joints: usize,
+        /// The configured joint capacity.
+        capacity: u32,
+    },
+    /// A joint named a body index that is not in the scene.
+    JointBodyOutOfRange {
+        /// Index of the offending joint in the authored list.
+        joint: usize,
+        /// The body index it named.
+        body: usize,
+        /// The number of bodies in the scene.
+        bodies: usize,
+    },
+    /// A joint connected two bodies that can neither move.
+    ///
+    /// Such a constraint has nothing to solve — both ends are immovable — and
+    /// the solver would discard it every iteration, so it is a modelling error
+    /// rather than a silently ignored joint.
+    JointBetweenStaticBodies {
+        /// Index of the offending joint in the authored list.
+        joint: usize,
+        /// The first body index.
+        body_a: usize,
+        /// The second body index.
+        body_b: usize,
+    },
+    /// A revolute joint's axis had no direction.
+    ///
+    /// Without an axis the hinge plane is undefined and any two perpendicular
+    /// directions would be an invented constraint.
+    DegenerateJointAxis {
+        /// Index of the offending joint in the authored list.
+        joint: usize,
+    },
+    /// A joint field was outside its supported domain.
+    JointInvalid {
+        /// Index of the offending joint in the authored list.
+        joint: usize,
+        /// Which field was rejected, as a short static description.
+        what: &'static str,
+        /// Why it was rejected.
+        reason: &'static str,
+    },
     /// The per-frame pair capacity was exceeded.
     ///
     /// The frame that overflowed is not continued: the device clamps its work
@@ -157,6 +207,34 @@ impl fmt::Display for ResidentRigidError {
                 f,
                 "unsupported contact pair: {a} against {b} has no resident manifold kernel"
             ),
+            ResidentRigidError::JointCapacityExceeded { joints, capacity } => write!(
+                f,
+                "scene authored {joints} joints but the configured joint capacity is {capacity}"
+            ),
+            ResidentRigidError::JointBodyOutOfRange {
+                joint,
+                body,
+                bodies,
+            } => write!(
+                f,
+                "joint {joint} names body {body}, but the scene has {bodies} bodies"
+            ),
+            ResidentRigidError::JointBetweenStaticBodies {
+                joint,
+                body_a,
+                body_b,
+            } => write!(
+                f,
+                "joint {joint} connects two immovable bodies ({body_a} and {body_b})"
+            ),
+            ResidentRigidError::DegenerateJointAxis { joint } => {
+                write!(f, "joint {joint} has a revolute axis with no direction")
+            }
+            ResidentRigidError::JointInvalid {
+                joint,
+                what,
+                reason,
+            } => write!(f, "invalid {what} on joint {joint}: {reason}"),
             ResidentRigidError::PairCapacityExceeded { capacity } => write!(
                 f,
                 "candidate pairs exceeded the resident capacity of {capacity}"
