@@ -20,6 +20,7 @@ prism_tasks = { path = "../prism_tasks", optional = true, default-features = fal
 prism_world_gpu = { path = "../prism_world_gpu", optional = true, default-features = false }
 prism_ecs = { path = "../prism_ecs", optional = true, default-features = false }
 prism_scene = { path = "../prism_scene", optional = true, default-features = false, features = ["std"] }
+prism_world_frame = { path = "../prism_world_frame", optional = true, default-features = false }
 wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "vulkan", "dx12"], optional = true }
 
 [features]
@@ -49,6 +50,13 @@ sdf_ecs_gpu = ["gpu_proxy", "dep:prism_ecs"]
 # reason this is a feature instead of an unconditional module: `scene_host`
 # pulls in the typed ECS host and is not `no_std`.
 streaming_tick = ["std", "prism_world/scene_host"]
+# Implements `WorldFrameStreaming` over `StreamingTickDriver`, so the world
+# streaming tick can be one stage of a `prism_world_frame` composition. It is a
+# feature rather than an unconditional module because it pulls the frame crate
+# and the scene crate (for the tree candidates the tick stages) into a crate that
+# otherwise needs neither, and because naming the adapter without a frame driver
+# is not useful.
+world_frame = ["streaming_tick", "dep:prism_scene", "dep:prism_world_frame"]
 # Cross-tile navigation hosting over `prism_world_terrain` grids: caches one grid
 # per tile, chains the per-tile searches across measured seams, and turns a missing
 # grid into a recorded load demand. Off by default because it pulls the terrain

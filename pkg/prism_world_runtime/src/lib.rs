@@ -213,6 +213,14 @@ mod streaming_io_adapter;
 mod task_cell_io;
 #[cfg(feature = "std")]
 mod threaded_cell_io;
+#[cfg(feature = "world_frame")]
+mod world_frame_streaming;
+#[cfg(feature = "world_frame")]
+pub use world_frame_streaming::{
+    streaming_frame_reservation, streaming_pass_work, tick_caps_are_unbounded, InterimPassPolicy,
+    IoTickHook, StreamingStageCause, StreamingStageError, StreamingStagePolicy, StreamingTickStage,
+    DEFAULT_CELL_PAYLOAD_CAP_BYTES,
+};
 
 #[cfg(all(test, feature = "asset_container"))]
 mod asset_container_provider_tests;
@@ -277,6 +285,9 @@ mod session_lifecycle_tests;
 mod streaming_io_adapter_tests;
 #[cfg(all(test, feature = "tasks"))]
 mod task_cell_io_tests;
+#[cfg(all(test, feature = "world_frame"))]
+#[path = "../text/unit/world_frame_streaming.rs"]
+mod world_frame_streaming_tests;
 
 #[cfg(all(feature = "asset_container", feature = "tasks"))]
 pub use asset_container_cell_io::{
