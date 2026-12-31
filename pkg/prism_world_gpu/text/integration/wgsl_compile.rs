@@ -803,3 +803,56 @@ fn scatter_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
         "the candidate block is four vec4 rows"
     );
 }
+
+/// The water shading kernel is gated on nothing but `gpu`, and it lives in a
+/// `#[path]`-free module, so it can be validated without a device.
+#[test]
+fn water_shading_kernel_parses_validates_and_binds_one_record_per_cell() {
+    use wgpu::naga::{AddressSpace, ScalarKind, StorageAccess, TypeInner};
+
+    let source = include_str!("../../src/shaders/water_shading.wgsl");
+    let module = wgpu::naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|error| panic!("water shading: {}", error.emit_to_string(source)));
+    wgpu::naga::valid::Validator::new(
+        wgpu::naga::valid::ValidationFlags::all(),
+        wgpu::naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|error| panic!("water shading: {error}"));
+
+    let [entry] = module.entry_points.as_slice() else {
+        panic!("water shading must expose exactly one entry point");
+    };
+    assert_eq!(entry.name, "water_shading_main");
+    assert_eq!(entry.workgroup_size, [64, 1, 1]);
+
+    let mut bindings = std::collections::BTreeMap::new();
+    for (_, variable) in module.global_variables.iter() {
+        if let Some(binding) = variable.binding {
+            assert_eq!(binding.group, 0);
+            assert!(bindings.insert(binding.binding, variable).is_none());
+        }
+    }
+    assert_eq!(bindings.len(), 3);
+    assert_eq!(bindings[&0].space, AddressSpace::Uniform);
+    assert_eq!(
+        bindings[&1].space,
+        AddressSpace::Storage {
+            access: StorageAccess::LOAD
+        }
+    );
+    assert_eq!(
+        bindings[&2].space,
+        AddressSpace::Storage {
+            access: StorageAccess::LOAD | StorageAccess::STORE,
+        }
+    );
+
+    // The kernel is integer-only on purpose: a float anywhere would make the
+    // device and the host twin diverge in the last bits.
+    for (_, ty) in module.types.iter() {
+        if let TypeInner::Scalar(scalar) | TypeInner::Vector { scalar, .. } = ty.inner {
+            assert_ne!(scalar.kind, ScalarKind::Float);
+        }
+    }
+}

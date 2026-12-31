@@ -238,6 +238,15 @@ name = "water_render_graph"
 path = "text/unit/water_render_graph.rs"
 
 [[test]]
+name = "water_shading"
+path = "text/unit/water_shading.rs"
+
+[[test]]
+name = "water_shading_gpu"
+path = "text/integration/water_shading_gpu.rs"
+required-features = ["gpu"]
+
+[[test]]
 name = "water_render_graph_gpu"
 path = "text/integration/water_render_graph_gpu.rs"
 required-features = ["gpu"]
