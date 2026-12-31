@@ -527,6 +527,59 @@ impl HeightEditLimits {
     }
 }
 
+/// One absolute elevation written at one tile-local lattice sample.
+///
+/// A write batch is the second, non-brush way into the same transaction. The
+/// caller owns every post-image, so the store only stages, prices, validates and
+/// reports what the batch invalidates. Batches arrive strictly sorted by
+/// `(tile, z, x)`, which is also the order the staging pass walks a tile window
+/// in, so the merge needs one forward cursor per tile instead of a lookup table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeightEditSampleWrite {
+    tile: TileKey,
+    index: [u32; 2],
+    height_mm: i64,
+}
+
+impl HeightEditSampleWrite {
+    /// Creates one write.
+    ///
+    /// Ordering, index range and elevation range are checked by
+    /// [`HeightfieldEditStore::prepare_sample_writes`], because only the store
+    /// knows the lattice and the tile it belongs to.
+    pub const fn new(tile: TileKey, index: [u32; 2], height_mm: i64) -> Self {
+        Self {
+            tile,
+            index,
+            height_mm,
+        }
+    }
+
+    /// The tile whose window receives the sample.
+    pub const fn tile(self) -> TileKey {
+        self.tile
+    }
+
+    /// The tile-local `[x, z]` sample index.
+    pub const fn index(self) -> [u32; 2] {
+        self.index
+    }
+
+    /// The absolute elevation to write, in millimetres.
+    pub const fn height_mm(self) -> i64 {
+        self.height_mm
+    }
+}
+
+/// Which post-image rule a planned window uses.
+#[derive(Clone, Copy)]
+enum HeightEditTileSource<'a> {
+    /// Re-evaluate the brush at every window sample.
+    Brush(&'a HeightEditBrush),
+    /// Take the absolute elevation from this tile's sorted run of writes.
+    Writes(&'a [HeightEditSampleWrite]),
+}
+
 /// Work and payload accounting of one brush transaction.
 ///
 /// `work_units` and `peak_bytes` are the *pre-check upper bounds* the limits were
@@ -1625,76 +1678,15 @@ impl HeightfieldEditStore {
         let mut clamped_samples = 0usize;
         let mut clamped_mm_total = 0i128;
         for (tile, window) in &windows {
-            let state = self
-                .tiles
-                .get(tile)
-                .ok_or(HeightEditError::MissingTile { tile: *tile })?;
-            let capacity = window.count()?;
-            let mut before = reserve(capacity)?;
-            let mut after = reserve(capacity)?;
-            let mut tile_changed = 0usize;
-            let mut tile_clamped = 0usize;
-            let mut tile_clamped_mm = 0i128;
-            let mut max_abs_delta = 0i64;
-            let mut snapshot_changed = false;
-            for z in window.min()[1]..=window.max()[1] {
-                for x in window.min()[0]..=window.max()[0] {
-                    let offset = index_of(samples_per_edge, x, z);
-                    let base = *state
-                        .heights
-                        .get(offset)
-                        .ok_or(HeightEditError::SizeOverflow)?;
-                    let position = self.lattice.sample_position_mm(*tile, [x, z])?;
-                    let weight = brush.weight_q16(position)?;
-                    let edited = if weight == 0 {
-                        base
-                    } else {
-                        self.evaluate(*tile, brush, [x, z], base, weight)?
-                    };
-                    let clamped = clamp_height(edited, self.lattice.height_range_mm());
-                    let removed = i128::from(edited) - i128::from(clamped);
-                    if removed != 0 {
-                        tile_clamped += 1;
-                        tile_clamped_mm += removed;
-                    }
-                    if clamped != base {
-                        tile_changed += 1;
-                        let delta = clamped.abs_diff(base).min(i64::MAX as u64) as i64;
-                        if delta > max_abs_delta {
-                            max_abs_delta = delta;
-                        }
-                    }
-                    let previous_sample = *state
-                        .snapshot
-                        .samples()
-                        .get(offset)
-                        .ok_or(HeightEditError::SizeOverflow)?;
-                    let planned_sample = quantize_height(clamped, self.height_scale_mm)?;
-                    if planned_sample != previous_sample {
-                        snapshot_changed = true;
-                    }
-                    before.push(base);
-                    after.push(clamped);
-                }
-            }
+            let change = self.plan_tile(*tile, *window, HeightEditTileSource::Brush(brush))?;
             changed = changed
-                .checked_add(tile_changed)
+                .checked_add(change.changed_samples())
                 .ok_or(HeightEditError::SizeOverflow)?;
             clamped_samples = clamped_samples
-                .checked_add(tile_clamped)
+                .checked_add(change.clamped_samples())
                 .ok_or(HeightEditError::SizeOverflow)?;
-            clamped_mm_total += tile_clamped_mm;
-            planned.push(HeightEditTilePlan {
-                tile: *tile,
-                write: *window,
-                before,
-                after,
-                changed_samples: tile_changed,
-                clamped_samples: tile_clamped,
-                clamped_mm_total: tile_clamped_mm,
-                max_abs_delta_mm: max_abs_delta,
-                snapshot_changed,
-            });
+            clamped_mm_total += change.clamped_mm_total();
+            planned.push(change);
         }
         if changed > limits.max_samples {
             return Err(HeightEditError::SampleLimit {
@@ -1793,6 +1785,319 @@ impl HeightfieldEditStore {
             snapshots,
             invalidation: commit.invalidation().clone(),
             restored_samples: restored,
+        })
+    }
+
+    /// Prepares a batch of exact sample writes without mutating anything.
+    ///
+    /// This is the non-brush entry into the same transaction. The caller owns
+    /// every post-image, so this pass only stages, prices, validates and derives
+    /// the invalidation report; `apply`, `revert` and the five invalidation views
+    /// are the brush path's, unchanged.
+    ///
+    /// `writes` must be strictly sorted by `(tile, z, x)`; an empty, out-of-order
+    /// or out-of-range batch is refused before anything is staged, which is what
+    /// lets the merge walk one forward cursor per tile instead of building a
+    /// lookup table.
+    ///
+    /// The requested footprint is the bounding box of the written sample
+    /// positions, so a batch is never reported as clipped. Dropping
+    /// out-of-lattice samples is the caller's policy and has to be counted there,
+    /// not silently absorbed here.
+    pub fn prepare_sample_writes(
+        &self,
+        writes: &[HeightEditSampleWrite],
+        limits: HeightEditLimits,
+    ) -> Result<HeightEditPlan, HeightEditError> {
+        if writes.is_empty() {
+            return Err(HeightEditError::EmptyWriteSet);
+        }
+        let samples_per_edge = self.spec.samples_per_edge();
+        let grid = grid_len(samples_per_edge)?;
+
+        // Pass 1: validate the batch and fold it into one window per tile.
+        let mut windows: Vec<(TileKey, HeightEditSampleWindow)> = reserve(0)?;
+        let mut requested: Option<HeightEditFootprint> = None;
+        let mut previous: Option<(TileKey, u32, u32)> = None;
+        for (at, write) in writes.iter().enumerate() {
+            self.lattice.validate_tile(write.tile())?;
+            let [x, z] = write.index();
+            if x >= samples_per_edge || z >= samples_per_edge {
+                return Err(HeightEditError::WriteIndexOutOfRange {
+                    tile: write.tile(),
+                    index: write.index(),
+                    samples_per_edge,
+                });
+            }
+            let key = (write.tile(), z, x);
+            if let Some(previous) = previous
+                && key <= previous
+            {
+                return Err(HeightEditError::UnsortedWrites { at });
+            }
+            previous = Some(key);
+            let position = self.lattice.sample_position_mm(write.tile(), [x, z])?;
+            requested = Some(match requested {
+                None => HeightEditFootprint::new(position, position)
+                    .ok_or(HeightEditError::SizeOverflow)?,
+                Some(footprint) => HeightEditFootprint::new(
+                    [
+                        footprint.min_mm[0].min(position[0]),
+                        footprint.min_mm[1].min(position[1]),
+                    ],
+                    [
+                        footprint.max_mm[0].max(position[0]),
+                        footprint.max_mm[1].max(position[1]),
+                    ],
+                )
+                .ok_or(HeightEditError::SizeOverflow)?,
+            });
+            match windows.last_mut() {
+                Some((tile, window)) if *tile == write.tile() => {
+                    *window = HeightEditSampleWindow::new(
+                        [window.min()[0].min(x), window.min()[1].min(z)],
+                        [window.max()[0].max(x), window.max()[1].max(z)],
+                    )
+                    .ok_or(HeightEditError::SizeOverflow)?;
+                }
+                _ => windows.push((
+                    write.tile(),
+                    HeightEditSampleWindow::new([x, z], [x, z])
+                        .ok_or(HeightEditError::SizeOverflow)?,
+                )),
+            }
+            if windows.len() > limits.max_tiles {
+                return Err(HeightEditError::TileLimit {
+                    tiles: windows.len(),
+                    limit: limits.max_tiles,
+                });
+            }
+        }
+        let requested = requested.ok_or(HeightEditError::EmptyWriteSet)?;
+
+        // Pass 2: price the batch from window arithmetic only, with the same
+        // upper-bound formula the brush path uses so the two admission gates are
+        // comparable. A write charges one batch unit per explicit write, two units
+        // per window sample (read the pre-image, write the post-image) and one
+        // unit per rebuilt quantized sample.
+        let mut written = 0usize;
+        for (_, window) in &windows {
+            written = written
+                .checked_add(window.count()?)
+                .ok_or(HeightEditError::SizeOverflow)?;
+        }
+        let tile_count = windows.len();
+        let rebuilt_samples = grid
+            .checked_mul(tile_count)
+            .ok_or(HeightEditError::SizeOverflow)?;
+        let work_units = written
+            .checked_mul(2)
+            .ok_or(HeightEditError::SizeOverflow)?
+            .checked_add(writes.len())
+            .ok_or(HeightEditError::SizeOverflow)?
+            .checked_add(rebuilt_samples)
+            .ok_or(HeightEditError::SizeOverflow)?;
+        let peak_bytes = written
+            .checked_mul(2 * core::mem::size_of::<i64>())
+            .ok_or(HeightEditError::SizeOverflow)?
+            .checked_add(
+                rebuilt_samples
+                    .checked_mul(core::mem::size_of::<i64>() + core::mem::size_of::<i16>())
+                    .ok_or(HeightEditError::SizeOverflow)?,
+            )
+            .ok_or(HeightEditError::SizeOverflow)?
+            .checked_add(
+                tile_count
+                    .checked_mul(64)
+                    .ok_or(HeightEditError::SizeOverflow)?,
+            )
+            .ok_or(HeightEditError::SizeOverflow)?
+            .checked_add(512)
+            .ok_or(HeightEditError::SizeOverflow)?;
+        if work_units > limits.max_work_units {
+            return Err(HeightEditError::WorkLimit {
+                work_units,
+                limit: limits.max_work_units,
+            });
+        }
+        if peak_bytes > limits.max_bytes {
+            return Err(HeightEditError::ByteLimit {
+                bytes: peak_bytes,
+                limit: limits.max_bytes,
+            });
+        }
+        let undo_bytes = written
+            .checked_mul(core::mem::size_of::<i64>())
+            .ok_or(HeightEditError::SizeOverflow)?
+            .checked_add(
+                tile_count
+                    .checked_mul(32)
+                    .ok_or(HeightEditError::SizeOverflow)?,
+            )
+            .ok_or(HeightEditError::SizeOverflow)?;
+
+        // Pass 3: stage both images, one sorted run of the batch per tile.
+        let mut planned = reserve(tile_count)?;
+        let mut changed = 0usize;
+        let mut clamped_samples = 0usize;
+        let mut clamped_mm_total = 0i128;
+        let mut start = 0usize;
+        for (tile, window) in &windows {
+            let mut end = start;
+            while end < writes.len() && writes[end].tile() == *tile {
+                end += 1;
+            }
+            let change = self.plan_tile(
+                *tile,
+                *window,
+                HeightEditTileSource::Writes(&writes[start..end]),
+            )?;
+            changed = changed
+                .checked_add(change.changed_samples())
+                .ok_or(HeightEditError::SizeOverflow)?;
+            clamped_samples = clamped_samples
+                .checked_add(change.clamped_samples())
+                .ok_or(HeightEditError::SizeOverflow)?;
+            clamped_mm_total += change.clamped_mm_total();
+            planned.push(change);
+            start = end;
+        }
+        if start != writes.len() {
+            return Err(HeightEditError::UnstagedWrites {
+                remaining: writes.len() - start,
+            });
+        }
+        if changed > limits.max_samples {
+            return Err(HeightEditError::SampleLimit {
+                samples: changed,
+                limit: limits.max_samples,
+            });
+        }
+
+        // Pass 4: derive the invalidation report from the staged tiles.
+        let invalidation = self.invalidation(&planned, samples_per_edge)?;
+        let stats = HeightEditStats {
+            tiles: tile_count,
+            written_samples: written,
+            changed_samples: changed,
+            clamped_samples,
+            clamped_mm_total,
+            smooth_reads: 0,
+            rebuilt_bricks: invalidation.bricks().len(),
+            work_units,
+            peak_bytes,
+            undo_bytes,
+        };
+        Ok(HeightEditPlan {
+            lattice: self.lattice,
+            base_revision: self.revision,
+            requested,
+            clipped: requested,
+            tiles: planned,
+            stats,
+            invalidation,
+            revertible: undo_bytes <= self.undo_budget_bytes,
+            undo_budget_bytes: self.undo_budget_bytes,
+        })
+    }
+
+    /// Stages one window from its pre-image and one post-image rule.
+    ///
+    /// Both entries share this pass so a brush stroke and a write batch cannot
+    /// drift apart on clamping, change counting, quantized-snapshot comparison or
+    /// pre-image capture — the four things `apply` and `revert` rely on.
+    fn plan_tile(
+        &self,
+        tile: TileKey,
+        window: HeightEditSampleWindow,
+        source: HeightEditTileSource<'_>,
+    ) -> Result<HeightEditTilePlan, HeightEditError> {
+        let samples_per_edge = self.spec.samples_per_edge();
+        let state = self
+            .tiles
+            .get(&tile)
+            .ok_or(HeightEditError::MissingTile { tile })?;
+        let capacity = window.count()?;
+        let mut before = reserve(capacity)?;
+        let mut after = reserve(capacity)?;
+        let mut tile_changed = 0usize;
+        let mut tile_clamped = 0usize;
+        let mut tile_clamped_mm = 0i128;
+        let mut max_abs_delta = 0i64;
+        let mut snapshot_changed = false;
+        let mut cursor = 0usize;
+        for z in window.min()[1]..=window.max()[1] {
+            for x in window.min()[0]..=window.max()[0] {
+                let offset = index_of(samples_per_edge, x, z);
+                let base = *state
+                    .heights
+                    .get(offset)
+                    .ok_or(HeightEditError::SizeOverflow)?;
+                let edited = match source {
+                    HeightEditTileSource::Brush(brush) => {
+                        let position = self.lattice.sample_position_mm(tile, [x, z])?;
+                        let weight = brush.weight_q16(position)?;
+                        if weight == 0 {
+                            base
+                        } else {
+                            self.evaluate(tile, brush, [x, z], base, weight)?
+                        }
+                    }
+                    HeightEditTileSource::Writes(writes) => {
+                        // The run is sorted by `(z, x)` and inside this window, so
+                        // one forward cursor is the whole lookup.
+                        match writes.get(cursor) {
+                            Some(write) if write.index() == [x, z] => {
+                                cursor += 1;
+                                write.height_mm()
+                            }
+                            _ => base,
+                        }
+                    }
+                };
+                let clamped = clamp_height(edited, self.lattice.height_range_mm());
+                let removed = i128::from(edited) - i128::from(clamped);
+                if removed != 0 {
+                    tile_clamped += 1;
+                    tile_clamped_mm += removed;
+                }
+                if clamped != base {
+                    tile_changed += 1;
+                    let delta = clamped.abs_diff(base).min(i64::MAX as u64) as i64;
+                    if delta > max_abs_delta {
+                        max_abs_delta = delta;
+                    }
+                }
+                let previous_sample = *state
+                    .snapshot
+                    .samples()
+                    .get(offset)
+                    .ok_or(HeightEditError::SizeOverflow)?;
+                let planned_sample = quantize_height(clamped, self.height_scale_mm)?;
+                if planned_sample != previous_sample {
+                    snapshot_changed = true;
+                }
+                before.push(base);
+                after.push(clamped);
+            }
+        }
+        if let HeightEditTileSource::Writes(writes) = source
+            && cursor != writes.len()
+        {
+            return Err(HeightEditError::UnstagedWrites {
+                remaining: writes.len() - cursor,
+            });
+        }
+        Ok(HeightEditTilePlan {
+            tile,
+            write: window,
+            before,
+            after,
+            changed_samples: tile_changed,
+            clamped_samples: tile_clamped,
+            clamped_mm_total: tile_clamped_mm,
+            max_abs_delta_mm: max_abs_delta,
+            snapshot_changed,
         })
     }
 
@@ -2287,6 +2592,27 @@ pub enum HeightEditError {
     UnknownBrick,
     /// The stroke's clipped footprint contains no sample.
     EmptyFootprint,
+    /// A sample-write batch contains no write.
+    EmptyWriteSet,
+    /// A sample-write batch is not strictly sorted by `(tile, z, x)`.
+    UnsortedWrites {
+        /// Index of the first write that does not advance the order.
+        at: usize,
+    },
+    /// A sample-write batch addressed a sample outside its tile.
+    WriteIndexOutOfRange {
+        /// The tile the write named.
+        tile: TileKey,
+        /// The rejected tile-local index.
+        index: [u32; 2],
+        /// Samples along one tile edge.
+        samples_per_edge: u32,
+    },
+    /// A staged window never reached every write of its tile.
+    UnstagedWrites {
+        /// Writes the window merge left over.
+        remaining: usize,
+    },
     /// A greedy count, index or extent overflowed.
     SizeOverflow,
     /// A coordinate could not be represented as `i64`.
@@ -2411,6 +2737,26 @@ impl fmt::Display for HeightEditError {
             Self::EmptyFootprint => {
                 formatter.write_str("height edit footprint covers no sample of this face")
             }
+            Self::EmptyWriteSet => {
+                formatter.write_str("height edit sample-write batch contains no write")
+            }
+            Self::UnsortedWrites { at } => write!(
+                formatter,
+                "height edit sample-write batch is out of order at write {at}"
+            ),
+            Self::WriteIndexOutOfRange {
+                tile,
+                index,
+                samples_per_edge,
+            } => write!(
+                formatter,
+                "height edit sample-write {index:?} is outside tile {tile:?} with \
+                 {samples_per_edge} samples per edge"
+            ),
+            Self::UnstagedWrites { remaining } => write!(
+                formatter,
+                "height edit sample-write staging left {remaining} writes unreached"
+            ),
             Self::SizeOverflow => formatter.write_str("height edit count or extent overflowed"),
             Self::CoordinateOverflow => {
                 formatter.write_str("height edit coordinate exceeds the i64 millimetre range")

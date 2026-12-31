@@ -45,6 +45,9 @@ mod heightfield_edit_tests;
 mod heightfield_surface;
 #[cfg(test)]
 mod heightfield_surface_tests;
+#[cfg(test)]
+#[path = "../text/unit/heightfield_writes_tests.rs"]
+mod heightfield_writes_tests;
 mod lod;
 mod lod_seam;
 mod nav;
@@ -60,6 +63,10 @@ mod planet_placement_deletion;
 mod planet_publication;
 mod rebake;
 mod representation;
+mod river_carve;
+#[cfg(test)]
+#[path = "../text/unit/river_carve_tests.rs"]
+mod river_carve_tests;
 #[cfg(feature = "scatter")]
 mod scatter_deletion;
 #[cfg(feature = "scatter")]
@@ -157,9 +164,10 @@ pub use heightfield_edit::{
     HeightEditBrickId, HeightEditBrickLayout, HeightEditBrickPlan, HeightEditBrickRef,
     HeightEditBrush, HeightEditCommit, HeightEditError, HeightEditFalloff, HeightEditFootprint,
     HeightEditInvalidation, HeightEditLattice, HeightEditLimits, HeightEditOp, HeightEditPlan,
-    HeightEditRevert, HeightEditSampleWindow, HeightEditSeamRef, HeightEditShape, HeightEditStats,
-    HeightEditTilePlan, HeightfieldEditStore, HEIGHT_EDIT_BRICK_SAMPLES,
-    HEIGHT_EDIT_DEFAULT_UNDO_BYTES, HEIGHT_EDIT_VERSION, HEIGHT_EDIT_WEIGHT_ONE,
+    HeightEditRevert, HeightEditSampleWindow, HeightEditSampleWrite, HeightEditSeamRef,
+    HeightEditShape, HeightEditStats, HeightEditTilePlan, HeightfieldEditStore,
+    HEIGHT_EDIT_BRICK_SAMPLES, HEIGHT_EDIT_DEFAULT_UNDO_BYTES, HEIGHT_EDIT_VERSION,
+    HEIGHT_EDIT_WEIGHT_ONE,
 };
 pub use heightfield_surface::{
     HeightfieldQueryError, HeightfieldSurfaceSample, PlanarHeightfieldEmbedding,
@@ -216,6 +224,11 @@ pub use representation::{
     HeightfieldSpec, RepresentationChoice, RepresentationError, RepresentationKind,
     RepresentationQuery, RepresentationSpec, RepresentationWork, SdfSpec,
     TerrainRepresentationSelector, VoxelSpec,
+};
+pub use river_carve::{
+    apply_carve, prepare_carve, revert_carve, CarveBounds, CarveCommit, CarveError, CarveLedger,
+    CarveLimits, CarvePlan, CarveReach, CarveRequest, CarveRevert, CarveSample, CarveSampleKind,
+    RIVER_CARVE_VERSION,
 };
 #[cfg(feature = "scatter")]
 pub use scatter_deletion::{filter_heightfield_scatter, DeletionFilteredHeightfieldScatter};
