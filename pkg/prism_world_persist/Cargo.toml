@@ -26,3 +26,8 @@ required-features = ["std"]
 name = "checkpoint_recovery"
 path = "text/integration/checkpoint_recovery.rs"
 required-features = ["std"]
+
+[[test]]
+name = "decoder_fuzz"
+path = "text/integration/decoder_fuzz.rs"
+required-features = ["std"]

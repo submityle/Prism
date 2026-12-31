@@ -60,6 +60,10 @@ name = "container_signature"
 path = "text/integration/container_signature.rs"
 
 [[test]]
+name = "decoder_fuzz"
+path = "text/integration/decoder_fuzz.rs"
+
+[[test]]
 name = "signed_mmap"
 path = "text/integration/signed_mmap.rs"
 required-features = ["mmap"]
