@@ -4914,6 +4914,99 @@ L25 的三视图是只读摘要，且当时留下一个真实缺口：`MediumSca
 2. 散射 > 0 会改变 program hash，下游若有散射栈的 hash pin 需更新；面板只暴露各向同性 `g = 0`。
 3. 图视图仍不能插入/删除层，只能选择与重排；六个步进按钮在窄于 900 px 时可能换行，未测。
 
+#### 17.7.68 L27：分层接口的绒面（cloth sheen）瓣（2026-12-31）
+
+L27 把引擎已有的布料绒面（Charlie sheen）函数搬进分层传输：一个接口除了镜面 GGX（可带法线方差、
+各向异性、glint、薄膜）之外，还能再叠加一条**纤维回射瓣**。绒面与镜面是同一接口上的两个瓣，不是新增
+一层，因此层栈拓扑、能量记账与介质记录都不变。
+
+##### 17.7.68.1 IR：`InterfaceSheen` 与单点准入
+
+| 项 | 位置 | 语义 |
+| --- | --- | --- |
+| `InterfaceSheen { roughness, weight }` | `pkg/prism_render_material/src/optical.rs:654` | 绒面瓣的两个自由度：Charlie 粗糙度与强度 |
+| `InterfaceSheen::new` | `:675` | 非有限 → `NonFinite`；`roughness ∉ (0, 1]`、`weight ∉ [0, 1]` → `OutOfRange` |
+| `IDENTITY` / `is_identity` | `:690` | `weight == 0` 即恒等，不写 hash、不发 WGSL |
+| `OpticalProgram::interface_sheen` | `:1098` / `:1350` | 查询某接口的绒面；无则 `None` |
+| `OpticalGraphBuilder::layered_sheen_interface` | `:1763` | 8 参一次性组合：`eta_a, eta_b, roughness, normal_variance, anisotropy, film, glint, sheen` |
+| `push_interface` 写入 | `:1868` | **只在非恒等时** `interface_sheen.insert(id, sheen)`，故 `None` 与 `Some(IDENTITY)` 都保持旧 hash |
+
+hash 只对非恒等绒面追加一个标记段，所以“没提过绒面”和“显式写了 `weight = 0`”逐位同 hash。既有
+`layered_rough_interface` 保持 7 参（内部传 `None`），`prism_render_app` 的既有测试因此零改动。
+
+##### 17.7.68.2 CPU 路径：`interface_sheen_beam`
+
+`pkg/prism_render_shading/src/layered.rs` 的 `Op::Layer` 多了一个 `sheen: Option<InterfaceSheen>` 字段，
+`prepare` 与 `evaluate_values` 都把它带上；新函数 `interface_sheen_beam(normal, view, light, sheen) -> f32`
+（约 `:2589`）复用引擎自己的 Charlie 实现（`gi::env_brdf::sheen_clearcoat::{charlie_ndf,
+charlie_visibility}`），而不是在材质侧另写一份微表面：
+
+```
+visibility = charlie_visibility(n·v, n·l, roughness)
+half       = normalize(v + l)
+ndf        = charlie_ndf(n·h, roughness)
+fibre      = weight * (1 - n·h)^5 * ndf * visibility * cos_l
+```
+
+- `n·v ≤ 0`、`n·l ≤ 0`、`weight ≤ 0` 或任何非有限中间量都返回 0，故瓣永远不会把能量推成负值或 NaN。
+- 加法位置在既有 GGX 镜面块**之后**，且不依赖 GGX 是否启用（`roughness == 0` 的平滑接口也能有绒面），
+  也不依赖 glint / 各向异性 / 薄膜分支的选择：它们是同一接口的并行瓣。
+- 由于 `weight == 0` 时 `sheen()` 返回 `None`，绒面关闭的栈在 CPU 侧同样逐位走旧路径。
+
+`gi/env_brdf/sheen_clearcoat.rs` 的实测能量界（供断言选取）：`E_raw(µ, r) = ∫ D·V·cos_l dω` 在
+`µ ≥ 0.05, r ∈ [0.05, 1]` 最大 **0.835**，0/30/60/85° 入射全部 ≤ 0.75；只有 `µ < 0.01 且 r < 0.1` 的
+掠射极窄角落会到 **1.083**（Charlie Λ 在掠射低估，属引擎既有行为，`sheen_directional_albedo` 用 clamp
+收口）。分层侧因此按 `weight ≤ 1` 加该项，不额外缩放。
+
+##### 17.7.68.3 实时生成与 WGSL
+
+`pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl` 新增四个纯函数：
+`prism_layer_sheen_ndf`、`prism_layer_sheen_lambda_helper`、`prism_layer_sheen_lambda`、
+`prism_layer_sheen_lobe`（Charlie NDF + Charlie Smith + Schlick 边缘项）。生成器
+`directional_codegen/transport.rs` 只在接口带绒面时，为每个接口、每一侧（view / light）追加一个
+`let layer_fibre{id} = prism_layer_sheen_lobe(...)` 并把它加到镜面响应上（`… + layer_fibre`），镜面项
+本身不删除；绒面-free 的接口不写任何相关文本。
+
+体积与开销：绒面不进入 NDF/Smith 的共享积分，也不改变分支权重（它不改变光线怎么走），只加一条寄存器
+与一次函数调用；40 组组合（2/3 层 × roughness × weight × 静态/绑定）全部 `< 64 KiB` 且大括号配平。
+
+##### 17.7.68.4 作者侧与编辑器
+
+`LayerParameter` 由 14 增至 **16**（前文 §17.7.15/§17.7.52 的 8/10/12 计数是各自切片的快照），新增
+`SheenWeight`（`float`/`Unitless`/`NonColor`，`0.0..=1.0`）与 `SheenRoughness`（`MIN_POSITIVE..=1.0`），
+两者都是**静态**（`dynamic: false`、`affects_permutation: true`、`STATIC_INVALIDATION`）：
+
+| 层 | 契约 |
+| --- | --- |
+| `LayerSpec` | `sheen_weight`（默认 0.0）、`sheen_roughness`（默认 0.5），`sheen() -> Option<InterfaceSheen>`（weight 0 → `None`） |
+| MaterialX 扩展 | 每个 `<prism_layer>` **总是**写 `sheen_weight` / `sheen_roughness` 两个 `typed_input`；读时 `take_optional`，缺省即恒等，故旧文档解析为零绒面且逐字节重写不变 |
+| `lower()` | 统一走 `layered_sheen_interface(...)`，绒面恒等时内部传 `None` |
+| 状态绑定 | 两参数属静态标量，因此可被 `StateBinding` 驱动（`tests/state_binding.rs` 的静态集合已含两者） |
+| 编辑器 | 参数行由 `LayerParameter::ALL` 自动渲染，短名 `sheen_w` / `sheen_r`，动作键 `material:layer:{id}:param:sheen_weight\|sheen_roughness` |
+
+##### 17.7.68.5 证据
+
+| 维度 | 数字 |
+| --- | --- |
+| `prism_render_material --lib` | **1155 passed / 0 failed**（基线 1151 + 4 个绒面生成器测试） |
+| `prism_render_shading --lib layered` | **73 passed / 0 failed**（基线 68 + 5） |
+| `prism_render_material_authoring --lib --tests` | **282 passed / 0 failed**（19 个目标，基线 280 + 2） |
+| `prism_editor_app --lib` | **146 passed / 0 failed**（参数行自动渲染，只加两个匹配臂） |
+| 绒面-free 字节/hash | 2/3/4 层 identity 与“从未提及绒面”的参考 hash、静态体、绑定体全部逐位相同；文本里不出现 `layer_fibre` / `prism_layer_sheen` |
+| naga 30 校验 | 40 组（2/3 层 × roughness `{0.1,0.35,0.6,0.9}` × weight `{0.25,0.5,1}` × 静态/绑定）全部 parse + validate |
+| WGSL 漂移 | 4 个新 helper 与出厂 `native_layered_primitives.wgsl` 逐函数归一化后完全一致 |
+| 互易/归零 | `interface_sheen_beam` 在 `(75°,40°)/(35°,60°)/(50°,50°)` 三组几何上互易（容差 `1e-5`），`weight == 0` 时逐位为 0 |
+
+##### 17.7.68.6 仍未完成
+
+1. 绒面是**接口**属性，没有布料特有的经/纬向拉伸、纤维方向或多次散射近似；需要真实布料时仍要一层
+   表面级 `sheen`（`reference_pt_adapter` 的 OpenPBR 路径）。
+2. 两个参数是静态的：运行时改绒面要重建程序（与 glint 同一档）；引擎既有的
+   `sheen_directional_albedo`/`bake_sheen_lut` 还没有接进分层路径的能量补偿。
+3. 没有针对绒面的 CPU↔WGSL 数值对拍（现有证据是“WGSL 文本逐函数一致 + 生成体 naga 通过 + CPU 侧
+   互易/归零/能量界”），也没有 GPU 侧的绒面对拍用例。
+4. 预设库（L23）尚未使用绒面；`graph` 视图不显示绒面的存在与条数。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
@@ -5596,3 +5689,16 @@ L26 关闭了两条“工程化”条目的一部分，其余不变：
 **结论**：L26 之后材质侧“缺失的机制”进一步收敛到两条硬骨头——**证据**（主帧全链、跨后端、图像级
 parity、性能分位预算）与**物理能力档**（多次散射体积、损伤/时空、纤维与绒面）。两条都不适合再用
 单点切片糊过去，需要单独的重型工作项。
+
+## 18.30 2026-12-31 裁决更新（截至 L27）
+
+L27 关闭了“纤维/绒面”这一物理能力档的第一条：
+
+| §18.29 条目 | L27 后的状态 |
+| --- | --- |
+| 纤维/绒面（分层传输内） | **接口级绒面已交付**：`InterfaceSheen` 进 IR（单点准入、非恒等才进 hash）、CPU 复用引擎 Charlie 瓣、WGSL 四个纯函数 + 每接口一次 `layer_fibre` 加法、作者两个静态参数与编辑器行、40 组 naga 校验、绒面-free 逐位不变（§17.7.68）；仍无经/纬向纤维方向、无多次散射补偿、无 GPU 对拍、预设未使用 |
+| 反复出现的其余条目（主帧全链 readback golden、完整 registered/MaskBlend/VT + GI 硬件 parity、realtime↔PT 图像 parity、跨 backend/多适配器、P50/P95/P99 预算 gate、完整 MaterialX、状态损伤联动、时空重建、多次散射体积、折射阴影） | 不变，仍开放 |
+
+**结论**：材质侧的“单点能力”已基本铺满（几何/薄膜/光谱/介质/状态/glint/各向异性/绒面/预设/调度/
+发布门禁/三视图），剩下的开放项集中在**跨帧与跨设备的证据**和**体积多次散射**两类重型工作上；L27 之后
+再往“加一个瓣”方向走，收益已经低于把证据链补齐。

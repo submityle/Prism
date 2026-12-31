@@ -4591,3 +4591,37 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
    仍开放（主文档 §17.7.66.4）。
 3. 已知边界：严格旧 reader 会拒收带 `medium_scattering` 的文档（当前唯一读者是本 crate）；散射 > 0
    会改变 program hash；图视图不能插入/删除层；窄于 900 px 未测。
+
+## 8.85 2026-12-31 L27 分层接口的绒面（cloth sheen）瓣
+
+### 8.85.1 结果表
+
+| 维度 | 证据 |
+| --- | --- |
+| IR 准入 | `InterfaceSheen::new` 拒非有限与越界（`roughness ∉ (0,1]`、`weight ∉ [0,1]`）；`IDENTITY` 不写 hash、不发 WGSL；`layered_sheen_interface` 8 参单点组合 |
+| 绒面-free 逐位不变 | 2/3/4 层 identity 与“从未提及绒面”的参考：program hash、静态体、绑定体全部相同；文本不含 `layer_fibre` / `prism_layer_sheen` |
+| CPU 瓣 | `interface_sheen_beam` 复用 `charlie_ndf` / `charlie_visibility`；`n·v/n·l ≤ 0`、`weight ≤ 0`、非有限一律 0；加法独立于 GGX/glint/各向异性/薄膜分支 |
+| 互易与归零 | `(75°,40°)`、`(35°,60°)`、`(50°,50°)` × roughness `{0.2,0.35,0.8}` 互易（容差 `1e-5 × max`）；`weight == 0` 逐位 `0.0`；glint 混合与绒面相加无交叉项 |
+| WGSL | 新增 `prism_layer_sheen_ndf` / `_lambda_helper` / `_lambda` / `_lobe`；4 个 helper 与出厂 `native_layered_primitives.wgsl` 归一化后完全一致 |
+| 生成器 | 每接口每侧一个 `let layer_fibre{id}` 与一次 `prism_layer_sheen_lobe(...)`，镜像反射保留（`+layer_fibre`）；40 组（2/3 层 × roughness `{0.1,0.35,0.6,0.9}` × weight `{0.25,0.5,1}` × 静态/绑定）naga 30 parse+validate、`< 64 KiB`、大括号配平、粗糙度/权重烘焙为字面量 |
+| 作者侧 | `LayerParameter` 14 → **16**（`SheenWeight` `0.0..=1.0`、`SheenRoughness` `MIN_POSITIVE..=1.0`，均静态/影响置换）；XML 总写两 input、缺省即恒等；`sheen()` 归零为 `None`；可被 `StateBinding` 驱动 |
+| 编辑器 | 短名 `sheen_w` / `sheen_r`，参数行由 `ALL` 自动渲染，动作键 `material:layer:{id}:param:sheen_weight\|sheen_roughness` |
+| 测试 | material `--lib` **1155/0**（+4）、shading `--lib layered` **73/0**（+5）、authoring `--lib --tests` **282/0**（19 目标，+2）、editor `--lib` **146/0** |
+
+### 8.85.2 能量界与断言域的来源
+
+`gi/env_brdf/sheen_clearcoat.rs` 的 `E_raw(µ, r) = ∫ D·V·cos_l dω` 实测：`µ ≥ 0.05, r ∈ [0.05, 1]` 最大
+**0.835**，0/30/60/85° 全部 ≤ 0.75；仅 `µ < 0.01 且 r < 0.1` 的掠射极窄角落到 **1.083**（引擎既有
+Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因此分层侧断言域取
+`view_theta ∈ {0,30,60,85}°` × `roughness ∈ [0.1,1]` × `weight ∈ {0.25,0.5,1}`，上界 `weight + 1e-3`，
+掠射角点单独记录而不压低全域阈值。
+
+### 8.85.3 说明
+
+1. 本轮**没有**做 CPU↔WGSL 的绒面数值对拍，也没有 GPU 对拍用例；证据链是“WGSL 文本逐函数一致 +
+   生成体 naga 通过 + CPU 互易/归零/能量界”，与薄膜/各向异性/glint 的完整对拍相比是更弱的一档，
+   已在主文档 §17.7.68.6 与 §18.30 标注。
+2. 修掉了一个**测试设计错误**：原写法用 `evaluate_direct` 端到端比较“无绒面/有绒面/有 glint/两者都有”
+   的 4 个数，实测四者完全相同（该通道不累加接口反射瓣，glint 同样零差），会伪装成通过。现改为在瓣
+   级别断言互易、归零与 glint 相加无交叉项。
+3. 绒面是接口属性，没有布料经/纬向纤维方向、没有多次散射补偿；真实布料仍需表面级 `sheen`。
