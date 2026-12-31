@@ -18,6 +18,11 @@ use crate::hydrology::{
     plan_transport_with_covers, retained_water, ChannelSettle, FlowDelta, HydrologyCell,
     HydrologyField, IceSettle, RouteCoupling, SedimentConfig, SedimentTransport,
 };
+use crate::population::{
+    population_report, take_entries, PopulationBudget, PopulationBudgetExceeded, PopulationConfig,
+    PopulationDelta, PopulationField, PopulationInputs, PopulationReport, PopulationRequirement,
+    Species, POPULATION_CEILING, SPECIES_COUNT,
+};
 use crate::river_network::{
     RiverConfig, RiverNetwork, RiverNetworkError, WatershedBudget, WatershedBudgetDimension,
     WatershedBudgetExceeded, WatershedRequirement,
@@ -95,6 +100,15 @@ pub struct TickBudget {
     /// and `output_records`; [`TickBudget::with_ice_budget`] overrides them
     /// explicitly.
     pub ice: CryosphereBudget,
+    /// Admission limits for the population phase of one tick.
+    ///
+    /// The stocks of the tick are planned once over the coordinate domain of the
+    /// tick, and the plan is admitted as a whole before any field is written.
+    /// [`TickBudget::new`] derives the four limits from `work_units` and
+    /// `output_records`, so a budget can never admit a population plan that
+    /// outgrows the tick that owns it;
+    /// [`TickBudget::with_population_budget`] overrides them explicitly.
+    pub population: PopulationBudget,
 }
 
 impl TickBudget {
@@ -110,6 +124,7 @@ impl TickBudget {
             watershed: WatershedBudget::from_work_units(work_units, output_records),
             snow: CryosphereBudget::from_work_units(work_units, output_records),
             ice: CryosphereBudget::from_work_units(work_units, output_records),
+            population: PopulationBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -130,6 +145,7 @@ impl TickBudget {
             watershed: WatershedBudget::from_work_units(work_units, output_records),
             snow: CryosphereBudget::from_work_units(work_units, output_records),
             ice: CryosphereBudget::from_work_units(work_units, output_records),
+            population: PopulationBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -162,6 +178,12 @@ impl TickBudget {
         self.ice = ice;
         self
     }
+
+    /// Creates a tick budget with explicit population admission limits.
+    pub const fn with_population_budget(mut self, population: PopulationBudget) -> Self {
+        self.population = population;
+        self
+    }
 }
 
 /// Work and output actually consumed by one tick.
@@ -183,6 +205,8 @@ pub struct BudgetUsage {
     pub snow: CryosphereRequirement,
     /// Water-phase units consumed by the freeze and thaw stage.
     pub ice: CryosphereRequirement,
+    /// Population units consumed by the stock and migration phase.
+    pub population: PopulationRequirement,
 }
 
 pub(crate) struct BudgetLedger {
@@ -219,6 +243,7 @@ impl BudgetLedger {
                 watershed: WatershedRequirement::ZERO,
                 snow: CryosphereRequirement::ZERO,
                 ice: CryosphereRequirement::ZERO,
+                population: PopulationRequirement::ZERO,
             },
         }
     }
@@ -280,6 +305,17 @@ pub struct SimulationDelta {
     /// invariant across both directions. An empty list is exactly the
     /// pre-phase delta.
     pub ice_deltas: Vec<IceDelta>,
+    /// Population changes.
+    ///
+    /// The stocks are stateful, so both directions are carried by the delta.
+    /// Replay validates `before` against the stored stock and applies `after`;
+    /// reversal validates `after` and restores `before`. The transition counts
+    /// (`born`, `died`, `eaten`, `intake`, `emigrated`, `immigrated`) travel with
+    /// the record because they are the evidence of the accounting identity
+    /// `after + died + eaten + emigrated == before + born + intake + immigrated`,
+    /// which both directions re-check. An empty list is exactly the
+    /// pre-population delta.
+    pub population_deltas: Vec<PopulationDelta>,
 }
 
 /// Result of one deterministic simulation tick.
@@ -342,6 +378,15 @@ pub struct TickReport {
     /// and ice totals, so a caller can assert `liquid + ice` was preserved. It
     /// is not part of [`SimulationDelta`]: the transition that produced it is.
     pub ice: Option<IceReport>,
+    /// Population stocks after this tick's growth, predation and migration, or
+    /// `None`.
+    ///
+    /// The record reports the closing stock of every species plus the births,
+    /// deaths, predation losses, predation gains and net migration of the tick,
+    /// so a caller can assert that the food web closed. It is not part of
+    /// [`SimulationDelta`]: the transitions that produced it are, and the totals
+    /// are recomputed from them.
+    pub population: Option<PopulationReport>,
 }
 
 /// Configuration for the simulation owner.
@@ -401,6 +446,14 @@ pub struct WorldSimConfig {
     /// zero ratios freezes and thaws nothing, so the ice volume of every cell
     /// stays zero and the drainage and settle coefficients stay identities.
     pub ice: Option<IceConfig>,
+    /// Optional deterministic population dynamics fed by the vegetation cover.
+    ///
+    /// `None` disables the food web entirely, and the tick is bit-identical to
+    /// the world without it. A configured layer without a vegetation field is
+    /// inert, because the habitat share of a cell is read from that cover; the
+    /// stocks then keep the value they had instead of feeding on a cover that
+    /// does not exist.
+    pub population: Option<PopulationConfig>,
 }
 
 impl WorldSimConfig {
@@ -426,6 +479,7 @@ impl WorldSimConfig {
                 river: None,
                 snow: None,
                 ice: None,
+                population: None,
             })
         }
     }
@@ -471,6 +525,12 @@ impl WorldSimConfig {
         self.ice = Some(ice);
         self
     }
+
+    /// Enables the deterministic population dynamics.
+    pub const fn with_population(mut self, population: PopulationConfig) -> Self {
+        self.population = Some(population);
+        self
+    }
 }
 
 impl Default for WorldSimConfig {
@@ -487,6 +547,7 @@ impl Default for WorldSimConfig {
             river: None,
             snow: None,
             ice: None,
+            population: None,
         }
     }
 }
@@ -584,6 +645,30 @@ pub enum SimulationError {
         /// Units the budget admits.
         limit: u64,
     },
+    /// The population phase needed more than the tick budget admits.
+    ///
+    /// The phase is rejected before any field changes, so a caller that retries
+    /// with a larger [`PopulationBudget`] observes the same state. The four
+    /// dimensions are the species count per cell, the advanced cell count, the
+    /// charged work units and the emitted entries.
+    PopulationBudgetExceeded {
+        /// Budget dimension the population plan overran.
+        dimension: crate::population::PopulationBudgetDimension,
+        /// Units the plan requires.
+        required: u64,
+        /// Units the budget admits.
+        limit: u64,
+    },
+}
+
+impl From<PopulationBudgetExceeded> for SimulationError {
+    fn from(error: PopulationBudgetExceeded) -> Self {
+        Self::PopulationBudgetExceeded {
+            dimension: error.dimension,
+            required: error.required,
+            limit: error.limit,
+        }
+    }
 }
 
 impl From<ClimateBudgetExceeded> for SimulationError {
@@ -854,6 +939,56 @@ pub enum SimulationApplyError {
     },
     /// A pair of water-phase records addresses the same cell more than once.
     DuplicateIceCoordinate(CellCoord),
+    /// A population record names a cell the receiver does not hold.
+    ///
+    /// The stock of a species is stored per cell, so a record for an absent cell
+    /// cannot be anchored to the state it claims to transition from.
+    MissingPopulationCell(CellCoord),
+    /// A population record does not start from the stored stock.
+    ///
+    /// The forward direction requires `before` and the inverse direction
+    /// requires `after`; either way the record must name the value the receiver
+    /// actually stores, which is how a divergent replay is rejected.
+    PopulationTransitionMismatch {
+        /// Cell whose stock cannot be reproduced.
+        coord: CellCoord,
+        /// Species whose stock cannot be reproduced.
+        species: Species,
+        /// Stock the record requires.
+        expected: u32,
+        /// Stock actually stored.
+        actual: u32,
+    },
+    /// Two population records address the same stock of the same cell.
+    DuplicatePopulationRecord {
+        /// Cell addressed twice.
+        coord: CellCoord,
+        /// Species addressed twice.
+        species: Species,
+    },
+    /// A population record does not close its own accounting identity.
+    ///
+    /// `after + died + eaten + emigrated == before + born + intake + immigrated`
+    /// must hold and `after` must fit the stock ceiling; a record that fails
+    /// either test cannot be the result of any conserved transition.
+    InvalidPopulationRecord {
+        /// Cell the record describes.
+        coord: CellCoord,
+        /// Species the record describes.
+        species: Species,
+    },
+    /// The migration carried by a delta does not balance for one species.
+    ///
+    /// Every individual that leaves a cell must arrive in another one, so the
+    /// summed emigration of a species has to equal its summed immigration.
+    PopulationMigrationUnbalanced {
+        /// Species whose migration does not balance.
+        species: Species,
+        /// Individuals the delta moves out.
+        emigrated: u64,
+        /// Individuals the delta moves in.
+        immigrated: u64,
+    },
 }
 
 /// Deterministic engine-neutral world simulation owner.
@@ -872,6 +1007,12 @@ pub struct WorldSim {
     pub snow: SnowField,
     /// Sparse fragments emitted by destructive simulation.
     pub fragments: FragmentField,
+    /// Population stock of every species in every cell.
+    ///
+    /// The field is empty and inert while [`WorldSimConfig::population`] is
+    /// `None`, which keeps the tick bit-identical to the world without a food
+    /// web.
+    pub population: PopulationField,
     config: WorldSimConfig,
     tick: u64,
 }
@@ -907,6 +1048,7 @@ impl WorldSim {
             ecology: EcologyField::new(),
             snow,
             fragments: FragmentField::new(),
+            population: PopulationField::new(),
             config,
             tick: 0,
         })
@@ -951,6 +1093,13 @@ impl WorldSim {
     /// tick, which makes the channel a tick deposits into a pure function of the
     /// previous tick's end state instead of the current one.
     ///
+    /// The population layer closes the chain with `cover -> population ->
+    /// migration`. It is planned from the stocks at the end of the previous
+    /// tick, this tick's cover and this tick's climate, and it is admitted before
+    /// any field write; the stocks are then written after the ecology phase, so
+    /// the grazing pressure of a tick never changes the cover that same tick
+    /// grew.
+    ///
     /// A transport plan that does not fit [`TickBudget::sediment_units`] rejects
     /// the whole tick: the pre-tick state is restored before the error returns.
     pub fn step(&mut self, budget: TickBudget) -> Result<TickReport, SimulationError> {
@@ -961,6 +1110,7 @@ impl WorldSim {
             || self.config.river.is_some()
             || self.config.snow.is_some()
             || self.config.ice.is_some()
+            || self.config.population.is_some()
         {
             Some(self.clone())
         } else {
@@ -975,6 +1125,19 @@ impl WorldSim {
                 Err(error)
             }
         }
+    }
+
+    /// Returns whether the population phase runs on this receiver.
+    ///
+    /// The phase needs both a configured food web and a cover to graze, and the
+    /// cover itself is only derived when a climate is configured. Replay derives
+    /// the same predicate from the configuration alone, which keeps `apply_delta`
+    /// and `reverse_delta` symmetric with `run_tick` without the delta having to
+    /// carry the decision.
+    const fn population_phase_runs(&self) -> bool {
+        self.config.population.is_some()
+            && self.config.vegetation.is_some()
+            && self.config.climate.is_some()
     }
 
     /// Coordinates the climate must sample: every cell the tick can touch.
@@ -1017,6 +1180,28 @@ impl WorldSim {
                 &self.hydrology,
                 budget.vegetation,
             )?),
+            _ => None,
+        };
+        // The food web is a pure function of the stocks at the end of the
+        // previous tick, this tick's cover and this tick's climate, so it is
+        // planned and admitted here, before the tick is published and before any
+        // field write. It is applied after the ecology phase, which keeps the
+        // documented order `... -> ecology -> population` while still letting
+        // the plan read the cover the tick itself derived.
+        let population_plan = match (self.config.population, vegetation.as_ref()) {
+            (Some(config), Some(field)) => {
+                let domain: Vec<CellCoord> = field.cells().iter().map(|cell| cell.coord).collect();
+                Some(self.population.plan(
+                    config,
+                    tick,
+                    &domain,
+                    PopulationInputs {
+                        climate: climate.as_ref(),
+                        vegetation: Some(field),
+                    },
+                    budget.population,
+                )?)
+            }
             _ => None,
         };
         // The weather events of the tick are selected by the tick phase and
@@ -1211,6 +1396,28 @@ impl WorldSim {
             &mut dirty,
             &mut delta.ecology_deltas,
         );
+        // The food web is applied after every consumer has read the cover it
+        // feeds on, so the grazing pressure of this tick cannot change the cover
+        // it grazes. The plan was admitted before the first field write, so the
+        // apply itself cannot be refused and the delta describes exactly the
+        // transition that happened.
+        let population = match population_plan {
+            Some(mut plan) => {
+                let report = population_report(&plan);
+                let entries = take_entries(&mut plan);
+                let mut touched: Option<Region> = None;
+                for entry in &entries {
+                    touch(&mut touched, entry.coord);
+                }
+                if let Some(region) = touched {
+                    let _ = dirty.try_insert(region.expand(1));
+                }
+                self.population.apply(plan);
+                delta.population_deltas = entries;
+                Some(report)
+            }
+            None => None,
+        };
         // Freezing and thawing run last, after every consumer has read the
         // liquid water and the start-of-tick ice, so the phase feedback closes
         // over exactly one tick. The plan is admitted as a whole before the
@@ -1262,6 +1469,9 @@ impl WorldSim {
         usage.ice = ice
             .as_ref()
             .map_or(CryosphereRequirement::ZERO, |report| report.requirement);
+        usage.population = population
+            .as_ref()
+            .map_or(PopulationRequirement::ZERO, |report| report.requirement);
         Ok(TickReport {
             delta,
             dirty_regions: dirty.into_vec(),
@@ -1273,6 +1483,7 @@ impl WorldSim {
             river,
             snow,
             ice,
+            population,
         })
     }
 
@@ -1889,6 +2100,13 @@ impl WorldSim {
             }
         }
 
+        // The food web is validated against the stocks the receiver stores before
+        // any field is written, so a divergent replay is rejected instead of
+        // published. Every stock is addressed at most once, starts from the value
+        // the receiver holds, closes its own accounting identity, and leaves the
+        // summed emigration of each species equal to its summed immigration.
+        validate_population_delta(&self.population, &delta.population_deltas, false)?;
+
         for (coord, adjustment) in flow_adjustments {
             let cell = self
                 .hydrology
@@ -1957,6 +2175,15 @@ impl WorldSim {
         }
         for fragment in &delta.fragment_deltas {
             self.fragments.set(*fragment);
+        }
+        for entry in &delta.population_deltas {
+            self.population
+                .set_stock(entry.coord, entry.species, entry.after);
+        }
+        // The phase replaces the whole field, so the tick its stocks describe only
+        // advances on a side where the phase actually ran.
+        if self.population_phase_runs() {
+            self.population.set_tick(delta.tick);
         }
         self.tick = delta.tick;
         Ok(())
@@ -2276,6 +2503,10 @@ impl WorldSim {
             }
         }
 
+        // The food web is restored from the record once every other field has
+        // been validated, so an inconsistent delta restores nothing.
+        validate_population_delta(&self.population, &delta.population_deltas, true)?;
+
         for (coord, adjustment) in water_adjustments {
             let cell = self
                 .hydrology
@@ -2339,6 +2570,13 @@ impl WorldSim {
         }
         for fragment in &delta.fragment_deltas {
             self.fragments.remove(fragment.stable_key);
+        }
+        for entry in &delta.population_deltas {
+            self.population
+                .set_stock(entry.coord, entry.species, entry.before);
+        }
+        if self.population_phase_runs() {
+            self.population.set_tick(previous_tick);
         }
         self.tick = previous_tick;
         Ok(())
@@ -2439,6 +2677,63 @@ impl WorldSim {
             self.fragments.set(fragment);
         }
     }
+}
+
+/// Validates one population transition list against the stocks a receiver holds.
+///
+/// `inverse` selects the direction: the forward direction requires each record to
+/// start from the stored stock, and the inverse direction requires it to start
+/// from the value the record left behind. Nothing is mutated, so a caller can
+/// reject a delta before any part of it is published.
+fn validate_population_delta(
+    field: &PopulationField,
+    entries: &[PopulationDelta],
+    inverse: bool,
+) -> Result<(), SimulationApplyError> {
+    let mut slots = BTreeSet::new();
+    let mut emigration = [0u64; SPECIES_COUNT];
+    let mut immigration = [0u64; SPECIES_COUNT];
+    for entry in entries {
+        if !slots.insert((entry.coord, entry.species.index())) {
+            return Err(SimulationApplyError::DuplicatePopulationRecord {
+                coord: entry.coord,
+                species: entry.species,
+            });
+        }
+        if !entry.is_closed() || entry.after > POPULATION_CEILING {
+            return Err(SimulationApplyError::InvalidPopulationRecord {
+                coord: entry.coord,
+                species: entry.species,
+            });
+        }
+        let stored = field
+            .get(entry.coord)
+            .ok_or(SimulationApplyError::MissingPopulationCell(entry.coord))?
+            .stock_of(entry.species);
+        let expected = if inverse { entry.after } else { entry.before };
+        if stored != expected {
+            return Err(SimulationApplyError::PopulationTransitionMismatch {
+                coord: entry.coord,
+                species: entry.species,
+                expected,
+                actual: stored,
+            });
+        }
+        let index = entry.species.index();
+        emigration[index] = emigration[index].saturating_add(u64::from(entry.emigrated));
+        immigration[index] = immigration[index].saturating_add(u64::from(entry.immigrated));
+    }
+    for species in Species::ALL {
+        let index = species.index();
+        if emigration[index] != immigration[index] {
+            return Err(SimulationApplyError::PopulationMigrationUnbalanced {
+                species,
+                emigrated: emigration[index],
+                immigrated: immigration[index],
+            });
+        }
+    }
+    Ok(())
 }
 
 fn adjusted_water(base: u32, adjustment: i64) -> Result<i64, SimulationApplyError> {

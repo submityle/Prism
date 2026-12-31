@@ -4,12 +4,13 @@ use core::convert::TryFrom;
 use crate::cryosphere::{IceDelta, SnowDelta};
 use crate::ecology::EcologyDelta;
 use crate::hydrology::FlowDelta;
+use crate::population::{PopulationDelta, Species, POPULATION_CEILING, POPULATION_ENTRY_BYTES};
 use crate::sim::SimulationDelta;
 use crate::types::CellCoord;
 use crate::voxel::{FragmentDelta, VoxelDelta};
 
 const MAGIC: [u8; 4] = *b"PWSM";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 
 /// Stable binary codec failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +58,7 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
         delta.ecology_deltas.len(),
         delta.snow_deltas.len(),
         delta.ice_deltas.len(),
+        delta.population_deltas.len(),
     ];
     for count in counts {
         u32::try_from(count).map_err(|_| CodecError::CountOverflow)?;
@@ -85,6 +87,11 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
             return Err(CodecError::InvalidRecord);
         }
     }
+    for item in &delta.population_deltas {
+        if !item.is_closed() || item.after > POPULATION_CEILING {
+            return Err(CodecError::InvalidRecord);
+        }
+    }
     let mut output = Vec::new();
     output.extend_from_slice(&MAGIC);
     put_u16(&mut output, VERSION);
@@ -95,6 +102,7 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
     put_u32(&mut output, delta.ecology_deltas.len() as u32);
     put_u32(&mut output, delta.snow_deltas.len() as u32);
     put_u32(&mut output, delta.ice_deltas.len() as u32);
+    put_u32(&mut output, delta.population_deltas.len() as u32);
     for item in &delta.voxel_deltas {
         put_coord(&mut output, item.coord);
         put_u16(&mut output, item.material);
@@ -141,6 +149,18 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
         put_u32(&mut output, item.frozen);
         put_u32(&mut output, item.thawed);
     }
+    for item in &delta.population_deltas {
+        put_coord(&mut output, item.coord);
+        put_u16(&mut output, item.species.index() as u16);
+        put_u32(&mut output, item.before);
+        put_u32(&mut output, item.after);
+        put_u32(&mut output, item.born);
+        put_u32(&mut output, item.died);
+        put_u32(&mut output, item.eaten);
+        put_u32(&mut output, item.intake);
+        put_u32(&mut output, item.emigrated);
+        put_u32(&mut output, item.immigrated);
+    }
     Ok(output)
 }
 
@@ -171,12 +191,14 @@ pub fn decode_delta_with_limits(
     let ecology_count = reader.count(24)?;
     let snow_count = reader.count(32)?;
     let ice_count = reader.count(36)?;
+    let population_count = reader.count(POPULATION_ENTRY_BYTES as usize)?;
     let total = voxel_count
         .checked_add(fragment_count)
         .and_then(|count| count.checked_add(flow_count))
         .and_then(|count| count.checked_add(ecology_count))
         .and_then(|count| count.checked_add(snow_count))
         .and_then(|count| count.checked_add(ice_count))
+        .and_then(|count| count.checked_add(population_count))
         .ok_or(CodecError::CountOverflow)?;
     if total > limits.max_records {
         return Err(CodecError::SizeLimit);
@@ -189,6 +211,7 @@ pub fn decode_delta_with_limits(
         ecology_deltas: Vec::with_capacity(ecology_count),
         snow_deltas: Vec::with_capacity(snow_count),
         ice_deltas: Vec::with_capacity(ice_count),
+        population_deltas: Vec::with_capacity(population_count),
     };
     for _ in 0..voxel_count {
         let coord = reader.coord()?;
@@ -285,6 +308,37 @@ pub fn decode_delta_with_limits(
             frozen,
             thawed,
         });
+    }
+    for _ in 0..population_count {
+        let coord = reader.coord()?;
+        let species = Species::from_index(reader.u16()?).ok_or(CodecError::InvalidRecord)?;
+        let before = reader.u32()?;
+        let after = reader.u32()?;
+        let born = reader.u32()?;
+        let died = reader.u32()?;
+        let eaten = reader.u32()?;
+        let intake = reader.u32()?;
+        let emigrated = reader.u32()?;
+        let immigrated = reader.u32()?;
+        let entry = PopulationDelta {
+            coord,
+            species,
+            before,
+            after,
+            born,
+            died,
+            eaten,
+            intake,
+            emigrated,
+            immigrated,
+        };
+        // The accounting identity and the stock ceiling are the two invariants a
+        // replay relies on, so a stream that violates either one is not a
+        // population delta at all.
+        if !entry.is_closed() || after > POPULATION_CEILING {
+            return Err(CodecError::InvalidRecord);
+        }
+        delta.population_deltas.push(entry);
     }
     if reader.offset != input.len() {
         return Err(CodecError::TrailingBytes);
@@ -452,6 +506,18 @@ mod tests {
                 frozen: 2,
                 thawed: 0,
             }],
+            population_deltas: vec![PopulationDelta {
+                coord: CellCoord::new(2, 0, 0),
+                species: Species::Hunter,
+                before: 20,
+                after: 18,
+                born: 1,
+                died: 2,
+                eaten: 1,
+                intake: 0,
+                emigrated: 0,
+                immigrated: 0,
+            }],
         };
         let encoded = encode_delta(&delta).unwrap();
         assert_eq!(decode_delta(&encoded), Ok(delta.clone()));
@@ -468,6 +534,28 @@ mod tests {
                 before_mass: 1,
                 after_mass: 1,
                 removed_mass: 1,
+            }],
+            ..SimulationDelta::default()
+        };
+        assert_eq!(encode_delta(&invalid), Err(CodecError::InvalidRecord));
+    }
+
+    #[test]
+    fn encoder_rejects_an_open_population_record() {
+        // `before + born = 5` but `after + died = 6`, so the record cannot be
+        // the result of any conserved transition and must not reach the wire.
+        let invalid = SimulationDelta {
+            population_deltas: vec![PopulationDelta {
+                coord: CellCoord::new(0, 0, 0),
+                species: Species::Grazer,
+                before: 4,
+                after: 4,
+                born: 1,
+                died: 2,
+                eaten: 0,
+                intake: 0,
+                emigrated: 0,
+                immigrated: 0,
             }],
             ..SimulationDelta::default()
         };

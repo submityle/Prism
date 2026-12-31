@@ -20,6 +20,17 @@
 //! temperature and vegetation suitability scale runoff, erosion and growth as
 //! feed-forward coefficients, so the climate cannot observe the state of the
 //! same tick and the one-tick cover delay stays the only feedback edge.
+//!
+//! A deterministic population layer closes the loop on top of the vegetation
+//! cover: every cell carries one integer stock per fixed species, the cover and
+//! the climate suitability set a carrying capacity, logistic growth and a fixed
+//! predation table move the stocks, and a quota driven by habitat pressure
+//! migrates individuals to the horizontal neighbours. Births, deaths, predation
+//! and migration are all integer and every record closes its own balance
+//! (`before + born + intake + immigrated == after + died + eaten + emigrated`).
+//! The layer reads the cover of the tick it runs in and the stocks of the
+//! previous tick, and nothing reads it back, so the feedback still spans exactly
+//! one tick.
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -39,6 +50,9 @@ mod coupling_evidence;
 #[path = "../text/unit/cryosphere.rs"]
 mod cryosphere_evidence;
 #[cfg(test)]
+#[path = "../text/unit/population.rs"]
+mod population_evidence;
+#[cfg(test)]
 #[path = "../text/unit/weather_river.rs"]
 mod weather_river_evidence;
 
@@ -50,6 +64,7 @@ mod ecology;
 mod hydrology;
 #[cfg(feature = "persist")]
 mod persist;
+mod population;
 mod river_network;
 mod sim;
 mod types;
@@ -94,6 +109,15 @@ pub use hydrology::{
 pub use persist::{
     simulation_delta_to_transaction, transaction_to_simulation_delta, SimulationPersistError,
     SIMULATION_DELTA_FIELD,
+};
+pub use population::{
+    births, capacity_of, deaths, habitat_share, migration_quota, population_report, predation,
+    PopulationBudget, PopulationBudgetDimension, PopulationBudgetExceeded, PopulationCell,
+    PopulationConfig, PopulationDelta, PopulationField, PopulationInputs, PopulationPlan,
+    PopulationReport, PopulationRequirement, Species, SpeciesTotal, GRAZER_CAPACITY_SHARE,
+    HUNTER_EFFICIENCY, HUNTER_PREY_MIX, OMNIVORE_CAPACITY_SHARE, OMNIVORE_EFFICIENCY,
+    POPULATION_CEILING, POPULATION_ENTRY_BYTES, POPULATION_WORK_PER_CELL, PREDATION,
+    SEASON_BIRTH_SHARE, SPECIES_COUNT,
 };
 pub use river_network::{
     RiverConfig, RiverConfluence, RiverNetwork, RiverNetworkError, RiverReach, WatershedBudget,
