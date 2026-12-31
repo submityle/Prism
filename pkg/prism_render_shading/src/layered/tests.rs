@@ -3094,3 +3094,195 @@ fn probe_two_flux_against_the_reference_walk() {
         }
     }
 }
+
+#[test]
+fn medium_two_flux_keeps_energy_bounded_and_reduces_to_beer() {
+    // `sigma_s == 0` must keep the historic Beer term bit for bit, including the
+    // degenerate corners (`cosine <= 0`, `tau == 0`): switching the beams to the
+    // two-flux transmittance must not move a single purely absorbing layer.
+    for &sigma_a in &[0.0f32, 0.2, 0.7, 3.0] {
+        for &thickness in &[0.1f32, 0.5, 2.0] {
+            for &cosine in &[-0.5f32, 0.0, 0.3, 1.0] {
+                for &twice in &[false, true] {
+                    let (transmit, reflect) =
+                        super::medium_two_flux([sigma_a; 3], 0.0, thickness, cosine, twice);
+                    let beer =
+                        super::medium_collapse([sigma_a; 3], 0.0, thickness, cosine, twice);
+                    for channel in 0..3 {
+                        assert_eq!(
+                            transmit[channel].to_bits(),
+                            beer[channel].to_bits(),
+                            "sigma_a={sigma_a} thickness={thickness} cos={cosine} twice={twice} channel={channel}"
+                        );
+                        assert_eq!(reflect[channel].to_bits(), 0.0f32.to_bits());
+                    }
+                }
+            }
+        }
+    }
+    // Albedo one: the two outlets are exactly complementary, the absorbed share
+    // being zero.
+    for &scattering in &[0.5f32, 2.0, 9.0] {
+        for &thickness in &[0.1f32, 1.0, 4.0] {
+            for &twice in &[false, true] {
+                let (transmit, reflect) =
+                    super::medium_two_flux([0.0; 3], scattering, thickness, 0.8, twice);
+                for channel in 0..3 {
+                    assert!(
+                        (transmit[channel] + reflect[channel] - 1.0).abs() <= 1.0e-5,
+                        "scattering={scattering} thickness={thickness} channel={channel} T={} R={}",
+                        transmit[channel],
+                        reflect[channel]
+                    );
+                }
+            }
+        }
+    }
+    // Every albedo / optical depth / two-sided combination stays finite,
+    // non-negative and inside the unit budget, so the split can never create
+    // energy.
+    for &albedo in &[0.2f32, 0.5, 0.8, 1.0] {
+        for &tau in &[0.1f32, 1.0, 5.0, 20.0] {
+            for &twice in &[false, true] {
+                let sigma_t = tau;
+                let scattering = albedo * sigma_t;
+                let absorption = sigma_t - scattering;
+                let (transmit, reflect) =
+                    super::medium_two_flux([absorption; 3], scattering, 1.0, 1.0, twice);
+                for channel in 0..3 {
+                    let t = transmit[channel];
+                    let r = reflect[channel];
+                    assert!(t.is_finite() && r.is_finite(), "a={albedo} tau={tau} channel={channel}");
+                    assert!(t >= 0.0 && r >= 0.0, "a={albedo} tau={tau} channel={channel}");
+                    assert!(
+                        t + r <= 1.0 + 1.0e-6,
+                        "a={albedo} tau={tau} twice={twice} channel={channel} T={t} R={r}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn medium_reflection_lobe_is_energy_bounded_and_reciprocal() {
+    let normal = [0.0f32, 0.0, 1.0];
+    let view = [0.0f32, 0.6, 0.8];
+    let light = [0.8f32, 0.0, 0.6];
+    let cos_v = super::dot(view, normal);
+    let cos_l = super::dot(light, normal);
+    // A medium that does not scatter has no reflectance outlet at all.
+    for &absorption in &[0.0f32, 0.5, 4.0] {
+        let lobe = super::interface_medium_reflection_beam(
+            normal,
+            view,
+            light,
+            1.4,
+            [absorption; 3],
+            0.0,
+            1.0,
+        );
+        assert_eq!(lobe.to_bits(), 0.0f32.to_bits());
+    }
+    // Back-facing geometry contributes nothing from either endpoint.
+    let back_light = [0.0f32, 0.0, -1.0];
+    let back_view = [0.0f32, 0.0, -1.0];
+    assert_eq!(
+        super::interface_medium_reflection_beam(normal, view, back_light, 1.4, [0.1; 3], 0.8, 1.0)
+            .to_bits(),
+        0.0f32.to_bits()
+    );
+    assert_eq!(
+        super::interface_medium_reflection_beam(normal, back_view, light, 1.4, [0.1; 3], 0.8, 1.0)
+            .to_bits(),
+        0.0f32.to_bits()
+    );
+    // Reciprocity of the BRDF: the mount is `BRDF * cos(light, n)`, so swapping
+    // view and light must scale the response by the ratio of the two cosines.
+    for &albedo in &[0.5f32, 0.8] {
+        for &tau in &[1.0f32, 5.0] {
+            let scattering = albedo * tau;
+            let absorption = tau - scattering;
+            let forward = super::interface_medium_reflection_beam(
+                normal,
+                view,
+                light,
+                1.4,
+                [absorption; 3],
+                scattering,
+                1.0,
+            );
+            let swapped = super::interface_medium_reflection_beam(
+                normal,
+                light,
+                view,
+                1.4,
+                [absorption; 3],
+                scattering,
+                1.0,
+            );
+            assert!(forward >= 0.0 && forward < 1.0, "a={albedo} tau={tau} lobe={forward}");
+            assert!(swapped >= 0.0 && swapped < 1.0, "a={albedo} tau={tau} lobe={swapped}");
+            let forward_brdf = forward / cos_l;
+            let swapped_brdf = swapped / cos_v;
+            let scale = forward_brdf.abs().max(swapped_brdf.abs()).max(1.0e-12);
+            assert!(
+                (forward_brdf - swapped_brdf).abs() <= 1.0e-5 * scale,
+                "a={albedo} tau={tau} brdf={forward_brdf} swapped={swapped_brdf}"
+            );
+        }
+    }
+}
+
+#[test]
+fn medium_two_flux_tracks_the_reference_walk_better_than_the_collapse() {
+    // The random-walk reference is the arbiter: the collapse dumps every
+    // non-elastic photon into the forward beam, so its transmitted share is
+    // wildly high once the layer scatters. The two-flux `T` has to land within
+    // 35% at every grid point and within 0.01 absolute where the probe measured
+    // the model choice (albedo 0.8, optical depth 5).
+    let thickness = 1.0f32;
+    let mut checked = 0usize;
+    for &albedo in &[0.5f32, 0.8, 0.95] {
+        for &tau in &[1.0f32, 3.0, 5.0] {
+            let sigma_s = albedo * tau;
+            let sigma_a = tau - sigma_s;
+            let Some(transport) = reference_transmitted(sigma_a, sigma_s, thickness, 20_000) else {
+                // The reference walk rejects a sampling degeneracy with
+                // `InvalidResult` on a few grid points; those are not a verdict
+                // on either model.
+                continue;
+            };
+            let reference = transport.transmitted.x;
+            let (transmit, reflect) =
+                super::medium_two_flux([sigma_a; 3], sigma_s, thickness, 1.0, false);
+            let model = transmit[0];
+            let collapse = super::medium_collapse([sigma_a; 3], sigma_s, thickness, 1.0, false)[0];
+            let model_error = (model - reference).abs();
+            let collapse_error = (collapse - reference).abs();
+            assert!(
+                model_error / reference.max(1.0e-6) <= 0.35,
+                "a={albedo} tau={tau} ref={reference} model={model}"
+            );
+            assert!(
+                model_error < collapse_error,
+                "a={albedo} tau={tau} ref={reference} model={model} collapse={collapse}"
+            );
+            assert!(
+                model + reflect[0] <= 1.0 + 1.0e-6,
+                "a={albedo} tau={tau} T={model} R={}",
+                reflect[0]
+            );
+            if (albedo - 0.8).abs() < 1.0e-6 && (tau - 5.0).abs() < 1.0e-6 {
+                assert!(
+                    model_error <= 0.01,
+                    "a={albedo} tau={tau} ref={reference} model={model}"
+                );
+                assert!(collapse > 0.5, "collapse={collapse}");
+                assert!(collapse_error > 0.5, "collapse={collapse} ref={reference}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 6, "only {checked} grid points reached the reference");
+}

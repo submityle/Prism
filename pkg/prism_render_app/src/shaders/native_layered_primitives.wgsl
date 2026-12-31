@@ -399,41 +399,117 @@ fn prism_layer_branch_weight_film_spectral(direction: vec3<f32>, macro_normal: v
     return vec4<f32>(result, 1.0);
 }
 
-// Collapsed single-scatter medium response over one straight-through path of
-// optical depth `sigma_t * thickness`, cosine `cosine` inside the medium.
+// Per-channel pair reduced over the three channels: `x` is the mean
+// transmittance and `y` the mean reflectance. Pairs with the mean reduction of
+// the CPU `interface_medium_reflection_beam`; the beams use
+// `prism_layer_medium_two_flux_channel` below, because a `vec2` cannot carry a
+// three-channel beam.
+fn prism_layer_medium_two_flux(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32, twice: bool) -> vec2<f32> {
+    let entry_r = prism_layer_medium_two_flux_channel(absorption.x, scattering, thickness, cosine, twice);
+    let entry_g = prism_layer_medium_two_flux_channel(absorption.y, scattering, thickness, cosine, twice);
+    let entry_b = prism_layer_medium_two_flux_channel(absorption.z, scattering, thickness, cosine, twice);
+    return vec2<f32>((entry_r.x + entry_g.x + entry_b.x) / 3.0, (entry_r.y + entry_g.y + entry_b.y) / 3.0);
+}
+
+// Per-channel kernel of the Kubelka-Munk two-flux slab: `x` is the
+// transmittance `T`, `y` the reflectance `R`. Pairs with the CPU
+// `medium_two_flux` in `prism_render_shading/src/layered.rs`, expression for
+// expression.
 //
-// This is an APPROXIMATION, not a random walk. The exact single-scattering
-// transport would send the in-scattered share into the whole 4*pi sphere and the
-// multiple-scattering tail would need a full walk; here the scattered share is
-// folded back onto the straight-through (transmitted) lobe by its isotropic
-// (Lambertian) equivalent factor, so the result conserves energy but does not
-// redistribute it in angle. With
-//   sigma_t = sigma_a + sigma_s        (sigma_s scalar, sigma_a per channel)
-//   tau     = sigma_t * thickness
-//   T       = exp(-tau / cos)          (T = 1 where tau <= 0, the legacy guard)
-//   a       = sigma_s / sigma_t        (per channel, 0 where sigma_t <= 0)
-// the returned value is `T + a * (1 - T)`, i.e. the transmitted share plus the
-// isotropic in-scattered share `a(1 - T)` (equivalently
-// `1 - (sigma_a / sigma_t) * (1 - T)`). For `a == 1` (pure scattering) it is
-// exactly `1`, for `sigma_s == 0` it reduces to `T`.
+// The collapsed single-scatter model folded every non-elastic photon into the
+// straight-through beam. A medium that can also answer backwards needs two
+// numbers: with `sigma_t = sigma_a + sigma_s`, slab albedo `a_0 = sigma_s /
+// sigma_t` and in-slab optical distance `sd = sigma_s * thickness * passes /
+// cos`, the two-flux solution is
+//   a_0 >= 1 : T = sd / (1 + sd), R = 1 / (1 + sd)
+//   else     : a = 1/a_0, b = sqrt(a*a - 1),
+//              den = a*sinh(b*sd) + b*cosh(b*sd), T = b/den, R = sinh(b*sd)/den
+// so `T + R <= 1` for every input and the split cannot create energy. `sigma_s
+// <= 0` keeps the historic Beer term bit for bit (including the `tau <= 0` and
+// `cosine <= 0` corners, which reduce to `1` and `0` respectively there), so a
+// purely absorbing layer is untouched by the switch.
+fn prism_layer_medium_two_flux_channel(sigma_a: f32, scattering: f32, thickness: f32, cosine: f32, twice: bool) -> vec2<f32> {
+    let entry_sig = max(scattering, 0.0);
+    let entry_passes = select(1.0, 2.0, twice);
+    if entry_sig <= 0.0 {
+        // Division, not a reciprocal multiply, and the same `tau > 0` guard:
+        // with `sigma_s == 0` this is bit-for-bit the legacy Beer beam.
+        let entry_tau = sigma_a * thickness;
+        return vec2<f32>(select(1.0, exp(-entry_passes * entry_tau / max(cosine, 1.0e-6)), entry_tau > 0.0), 0.0);
+    }
+    if cosine <= 0.0 { return vec2<f32>(0.0); }
+    let entry_st = sigma_a + entry_sig;
+    if entry_st <= 0.0 { return vec2<f32>(1.0, 0.0); }
+    let entry_alb = entry_sig / entry_st;
+    let entry_sd = entry_sig * (thickness * entry_passes / max(cosine, 1.0e-6));
+    if entry_alb >= 1.0 {
+        return vec2<f32>(entry_sd / (1.0 + entry_sd), 1.0 / (1.0 + entry_sd));
+    }
+    let entry_a = 1.0 / entry_alb;
+    let entry_b = sqrt(entry_a * entry_a - 1.0);
+    // `sinh`/`cosh` are composed from `exp` (not the WGSL builtins) so this is
+    // the same expression tree as the CPU `medium_two_flux`. Past `b*sd ~ 80`
+    // the f32 pair overflows; the ratio it feeds tends to the
+    // semi-infinite-slab limit `(0, a - b)` there, which the saturated value
+    // reproduces to within f32 noise.
+    let entry_f = min(entry_b * entry_sd, 80.0);
+    let entry_ex = exp(entry_f);
+    let entry_sh = 0.5 * (entry_ex - 1.0 / entry_ex);
+    let entry_ch = 0.5 * (entry_ex + 1.0 / entry_ex);
+    let entry_den = entry_a * entry_sh + entry_b * entry_ch;
+    let entry_t = entry_b / entry_den;
+    let entry_r = entry_sh / entry_den;
+    return vec2<f32>(select(0.0, max(entry_t, 0.0), prism_optical_finite(entry_t)), select(0.0, max(entry_r, 0.0), prism_optical_finite(entry_r)));
+}
+
+// Transmitted beam of the medium: the `T` outlet of the two-flux slab, per
+// channel. Pairs with the CPU `medium_two_flux(...).0`, which the scattering
+// interface/film/branch-weight beams use. `scattering == 0` reproduces the
+// legacy Beer beam byte for byte.
 fn prism_layer_medium_beam(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32) -> vec3<f32> {
-    let layer_sig = vec3<f32>(max(scattering, 0.0));
-    let layer_st = absorption + layer_sig;
-    let layer_tau = layer_st * thickness;
-    let layer_tr = select(vec3<f32>(1.0), exp(-layer_tau / max(cosine, 1.0e-6)), layer_tau > vec3<f32>(0.0));
-    let layer_alb = select(vec3<f32>(0.0), layer_sig / layer_st, layer_st > vec3<f32>(0.0));
-    return layer_tr + layer_alb * (vec3<f32>(1.0) - layer_tr);
+    return vec3<f32>(
+        prism_layer_medium_two_flux_channel(absorption.x, scattering, thickness, cosine, false).x,
+        prism_layer_medium_two_flux_channel(absorption.y, scattering, thickness, cosine, false).x,
+        prism_layer_medium_two_flux_channel(absorption.z, scattering, thickness, cosine, false).x
+    );
 }
 
 // Double pass variant of `prism_layer_medium_beam` (incident plus reflected
 // path), mirroring the `twice` flag of the CPU hemisphere quadrature.
 fn prism_layer_medium_beam_twice(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32) -> vec3<f32> {
-    let layer_sig = vec3<f32>(max(scattering, 0.0));
-    let layer_st = absorption + layer_sig;
-    let layer_tau = layer_st * thickness;
-    let layer_tr = select(vec3<f32>(1.0), exp(-2.0 * layer_tau / max(cosine, 1.0e-6)), layer_tau > vec3<f32>(0.0));
-    let layer_alb = select(vec3<f32>(0.0), layer_sig / layer_st, layer_st > vec3<f32>(0.0));
-    return layer_tr + layer_alb * (vec3<f32>(1.0) - layer_tr);
+    return vec3<f32>(
+        prism_layer_medium_two_flux_channel(absorption.x, scattering, thickness, cosine, true).x,
+        prism_layer_medium_two_flux_channel(absorption.y, scattering, thickness, cosine, true).x,
+        prism_layer_medium_two_flux_channel(absorption.z, scattering, thickness, cosine, true).x
+    );
+}
+
+// Diffuse back-scatter of the layer's medium (the `R` outlet), in the same
+// `BRDF * cos(light, n)` convention as `prism_layer_sheen_lobe`, so it can be
+// added straight onto the reflection response. Pairs with the CPU
+// `interface_medium_reflection_beam`.
+//
+// The slab answer is per channel but the lobe is a scalar, so the three
+// reflectances are averaged. The slab cosine is the geometric mean
+// `sqrt(cos_v * cos_l)` rather than `cos_v`: with the `cos_l` of the convention
+// divided out the lobe must be symmetric in `(view, light)`, and the mean still
+// equals the true cosine at normal incidence and whenever `view == light`.
+// Fresnel transmission of both crossings is folded in as `t_v * t_l`, so
+// `R <= 1`, `cos_l / PI <= 1 / PI` and `t_v * t_l <= 1` keep the response below
+// `1 / PI`; degenerate geometry, a non-positive or non-finite scattering
+// coefficient or IOR, and any non-finite product return zero.
+fn prism_layer_medium_reflection(normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32) -> f32 {
+    let entry_cos_v = dot(view, normal);
+    let entry_cos_l = dot(light, normal);
+    if !(entry_cos_v > 0.0) || !(entry_cos_l > 0.0) || !(scattering > 0.0) || !prism_optical_finite(scattering) { return 0.0; }
+    if !(eta > 0.0) || !prism_optical_finite(eta) || !prism_optical_finite(thickness) { return 0.0; }
+    let entry_cosine = max(sqrt(max(entry_cos_v * entry_cos_l, 0.0)), 1.0e-4);
+    let entry_r = prism_layer_medium_two_flux(absorption, scattering, thickness, entry_cosine, false).y;
+    let entry_tv = prism_layer_interface_beam(entry_cos_v, eta, vec3<f32>(0.0), 0.0).x;
+    let entry_tl = prism_layer_interface_beam(entry_cos_l, eta, vec3<f32>(0.0), 0.0).x;
+    let entry_lobe = entry_r * (entry_cos_l / 3.141592653589793) * entry_tv * entry_tl;
+    if !prism_optical_finite(entry_lobe) { return 0.0; }
+    return max(entry_lobe, 0.0);
 }
 
 // Scattering twin of `prism_layer_interface_beam`: identical Fresnel/closing

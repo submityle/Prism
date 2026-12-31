@@ -425,21 +425,71 @@ fn prism_layer_branch_weight_film_spectral(direction: vec3<f32>, macro_normal: v
 // `profile` and `table` are the shared 64-entry per-layer storage; this layer
 // occupies `base .. base+16`. Mirrors `lobe_average`/`lobe_table` in
 // `pkg/prism_render_shading/src/layered.rs`.
+fn prism_layer_medium_two_flux(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32, twice: bool) -> vec2<f32> {
+    let entry_r = prism_layer_medium_two_flux_channel(absorption.x, scattering, thickness, cosine, twice);
+    let entry_g = prism_layer_medium_two_flux_channel(absorption.y, scattering, thickness, cosine, twice);
+    let entry_b = prism_layer_medium_two_flux_channel(absorption.z, scattering, thickness, cosine, twice);
+    return vec2<f32>((entry_r.x + entry_g.x + entry_b.x) / 3.0, (entry_r.y + entry_g.y + entry_b.y) / 3.0);
+}
+fn prism_layer_medium_two_flux_channel(sigma_a: f32, scattering: f32, thickness: f32, cosine: f32, twice: bool) -> vec2<f32> {
+    let entry_sig = max(scattering, 0.0);
+    let entry_passes = select(1.0, 2.0, twice);
+    if entry_sig <= 0.0 {
+        // Division, not a reciprocal multiply, and the same `tau > 0` guard:
+        // with `sigma_s == 0` this is bit-for-bit the legacy Beer beam.
+        let entry_tau = sigma_a * thickness;
+        return vec2<f32>(select(1.0, exp(-entry_passes * entry_tau / max(cosine, 1.0e-6)), entry_tau > 0.0), 0.0);
+    }
+    if cosine <= 0.0 { return vec2<f32>(0.0); }
+    let entry_st = sigma_a + entry_sig;
+    if entry_st <= 0.0 { return vec2<f32>(1.0, 0.0); }
+    let entry_alb = entry_sig / entry_st;
+    let entry_sd = entry_sig * (thickness * entry_passes / max(cosine, 1.0e-6));
+    if entry_alb >= 1.0 {
+        return vec2<f32>(entry_sd / (1.0 + entry_sd), 1.0 / (1.0 + entry_sd));
+    }
+    let entry_a = 1.0 / entry_alb;
+    let entry_b = sqrt(entry_a * entry_a - 1.0);
+    // `sinh`/`cosh` are composed from `exp` (not the WGSL builtins) so this is
+    // the same expression tree as the CPU `medium_two_flux`. Past `b*sd ~ 80`
+    // the f32 pair overflows; the ratio it feeds tends to the
+    // semi-infinite-slab limit `(0, a - b)` there, which the saturated value
+    // reproduces to within f32 noise.
+    let entry_f = min(entry_b * entry_sd, 80.0);
+    let entry_ex = exp(entry_f);
+    let entry_sh = 0.5 * (entry_ex - 1.0 / entry_ex);
+    let entry_ch = 0.5 * (entry_ex + 1.0 / entry_ex);
+    let entry_den = entry_a * entry_sh + entry_b * entry_ch;
+    let entry_t = entry_b / entry_den;
+    let entry_r = entry_sh / entry_den;
+    return vec2<f32>(select(0.0, max(entry_t, 0.0), prism_optical_finite(entry_t)), select(0.0, max(entry_r, 0.0), prism_optical_finite(entry_r)));
+}
 fn prism_layer_medium_beam(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32) -> vec3<f32> {
-    let layer_sig = vec3<f32>(max(scattering, 0.0));
-    let layer_st = absorption + layer_sig;
-    let layer_tau = layer_st * thickness;
-    let layer_tr = select(vec3<f32>(1.0), exp(-layer_tau / max(cosine, 1.0e-6)), layer_tau > vec3<f32>(0.0));
-    let layer_alb = select(vec3<f32>(0.0), layer_sig / layer_st, layer_st > vec3<f32>(0.0));
-    return layer_tr + layer_alb * (vec3<f32>(1.0) - layer_tr);
+    return vec3<f32>(
+        prism_layer_medium_two_flux_channel(absorption.x, scattering, thickness, cosine, false).x,
+        prism_layer_medium_two_flux_channel(absorption.y, scattering, thickness, cosine, false).x,
+        prism_layer_medium_two_flux_channel(absorption.z, scattering, thickness, cosine, false).x
+    );
 }
 fn prism_layer_medium_beam_twice(absorption: vec3<f32>, scattering: f32, thickness: f32, cosine: f32) -> vec3<f32> {
-    let layer_sig = vec3<f32>(max(scattering, 0.0));
-    let layer_st = absorption + layer_sig;
-    let layer_tau = layer_st * thickness;
-    let layer_tr = select(vec3<f32>(1.0), exp(-2.0 * layer_tau / max(cosine, 1.0e-6)), layer_tau > vec3<f32>(0.0));
-    let layer_alb = select(vec3<f32>(0.0), layer_sig / layer_st, layer_st > vec3<f32>(0.0));
-    return layer_tr + layer_alb * (vec3<f32>(1.0) - layer_tr);
+    return vec3<f32>(
+        prism_layer_medium_two_flux_channel(absorption.x, scattering, thickness, cosine, true).x,
+        prism_layer_medium_two_flux_channel(absorption.y, scattering, thickness, cosine, true).x,
+        prism_layer_medium_two_flux_channel(absorption.z, scattering, thickness, cosine, true).x
+    );
+}
+fn prism_layer_medium_reflection(normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32) -> f32 {
+    let entry_cos_v = dot(view, normal);
+    let entry_cos_l = dot(light, normal);
+    if !(entry_cos_v > 0.0) || !(entry_cos_l > 0.0) || !(scattering > 0.0) || !prism_optical_finite(scattering) { return 0.0; }
+    if !(eta > 0.0) || !prism_optical_finite(eta) || !prism_optical_finite(thickness) { return 0.0; }
+    let entry_cosine = max(sqrt(max(entry_cos_v * entry_cos_l, 0.0)), 1.0e-4);
+    let entry_r = prism_layer_medium_two_flux(absorption, scattering, thickness, entry_cosine, false).y;
+    let entry_tv = prism_layer_interface_beam(entry_cos_v, eta, vec3<f32>(0.0), 0.0).x;
+    let entry_tl = prism_layer_interface_beam(entry_cos_l, eta, vec3<f32>(0.0), 0.0).x;
+    let entry_lobe = entry_r * (entry_cos_l / 3.141592653589793) * entry_tv * entry_tl;
+    if !prism_optical_finite(entry_lobe) { return 0.0; }
+    return max(entry_lobe, 0.0);
 }
 fn prism_layer_interface_beam_scatter(cosine: f32, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32) -> vec3<f32> {
     if cosine <= 0.0 { return vec3<f32>(0.0); }
@@ -679,6 +729,9 @@ fn layered_primitives_filter_helper_matches_the_codegen_stub() {
         "prism_layer_branch_weight_film_spectral",
         "prism_layer_medium_beam",
         "prism_layer_medium_beam_twice",
+        "prism_layer_medium_two_flux",
+        "prism_layer_medium_two_flux_channel",
+        "prism_layer_medium_reflection",
         "prism_layer_interface_beam_scatter",
         "prism_layer_map_interface_scatter",
         "prism_layer_film_beam_scatter",
@@ -3152,6 +3205,136 @@ fn scattering_sources_parse_and_validate_for_two_three_and_four_layers() {
             bound.len()
         );
     }
+}
+
+/// A rough stack whose media carry `(sigma_s, thickness)` per layer, used to
+/// pin the medium reflection outlet. `g = 0` everywhere (`isotropic`).
+fn outlet_stack_program(layers: &[(f32, f32)]) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+    for (index, (sigma_s, thickness)) in layers.iter().copied().enumerate() {
+        let top = b
+            .surface_with_content_hash(schema, (index + 2) as u64)
+            .unwrap();
+        let interface = b.rough_interface(1.0, 1.5, 0.25).unwrap();
+        let medium = if sigma_s > 0.0 {
+            b.medium_with_scattering(
+                [0.1, 0.3, 0.7],
+                thickness,
+                Some(crate::optical::MediumScattering::isotropic(sigma_s).unwrap()),
+            )
+            .unwrap()
+        } else {
+            b.medium([0.1, 0.3, 0.7], thickness).unwrap()
+        };
+        root = b.layer(top, root, interface, medium).unwrap();
+    }
+    b.finish(root, Default::default()).unwrap()
+}
+
+#[test]
+fn scattering_media_emit_the_reflection_outlet_and_validate() {
+    // Every scattering medium feeds a back-scatter lobe; a stack mixes
+    // scattering and absorption-only media so the emission stays per layer.
+    let cases: [&[(f32, f32)]; 3] = [
+        &[(0.5, 0.3), (2.5, 2.0)],
+        &[(2.5, 2.0), (0.5, 0.3), (0.5, 0.3)],
+        &[(0.5, 2.0), (0.0, 0.3), (2.5, 0.3)],
+    ];
+    for case in cases {
+        let program = outlet_stack_program(case);
+        let outlets = case.iter().filter(|(sigma_s, _)| *sigma_s > 0.0).count();
+        let source =
+            transport_source_with_options(&program, super::DirectionalCodegenOptions::default());
+        let body = compile_directional_optical_response_body(&program, &|_, _| Some(terminal()))
+            .unwrap();
+        let bound = validate_bound_source(&program);
+        for (label, text) in [("static", body.as_str()), ("bound", bound.as_str())] {
+            assert_eq!(
+                text.matches("prism_layer_medium_reflection(").count(),
+                outlets,
+                "{label} body of {case:?} must carry one medium reflection outlet per scattering layer"
+            );
+            assert_eq!(
+                text.matches('{').count(),
+                text.matches('}').count(),
+                "{label} body of {case:?} has unbalanced braces"
+            );
+            assert!(
+                text.len() < 64 * 1024,
+                "{label} body of {case:?} is {} B",
+                text.len()
+            );
+        }
+        // The compiled program resolves both halves of the two-flux slab: the
+        // per-channel transmittance feeding the beams, and the reflectance
+        // reduction feeding the outlet.
+        let assembled = format!("{LAYER_TEST_PREAMBLE}\n{body}");
+        assert!(
+            assembled.contains("prism_layer_medium_two_flux("),
+            "the two-flux reduction is missing from the assembled {case:?} program"
+        );
+        assert!(
+            source.contains("prism_layer_medium_beam("),
+            "the two-flux transmittance is missing from the {case:?} transport source"
+        );
+        // The outlet names the scattering register of its own layer, so a
+        // mixed stack must not reuse one lobe across layers.
+        assert_eq!(
+            source
+                .matches("prism_layer_medium_reflection(layer_n")
+                .count(),
+            outlets,
+            "{case:?} outlet emission drifted in the transport source"
+        );
+        validate_static_source(&body, "validate_medium_outlet");
+    }
+    // An absorption-only stack keeps the historic single-beam transport: no
+    // outlet, no reflectance register.
+    let legacy = outlet_stack_program(&[(0.0, 0.3), (0.0, 2.0)]);
+    let legacy_source =
+        transport_source_with_options(&legacy, super::DirectionalCodegenOptions::default());
+    assert!(!legacy_source.contains("layer_mrefl"));
+    assert!(!legacy_source.contains("prism_layer_medium_reflection"));
+}
+
+#[test]
+fn scattering_free_stacks_keep_their_transport_bytes() {
+    // Pinned after the medium reflection outlet landed. The outlet is emitted
+    // only for media with `sigma_s > 0`, so an absorption-only stack must keep
+    // the historic transport source and static body byte for byte.
+    const PINS: [(usize, usize, u64, usize); 3] = [
+        (2, 19799, 5_283_039_290_618_202_964, 28190),
+        (3, 26953, 6_745_834_809_573_754_488, 37945),
+        (4, 34022, 859_331_185_454_345_722, 47610),
+    ];
+    let mut drifted = Vec::new();
+    for (layers, source_bytes, source_hash_pin, body_bytes) in PINS {
+        let program = scattering_stack_program(layers, &[]);
+        assert!(!program.has_scattering());
+        let source =
+            transport_source_with_options(&program, super::DirectionalCodegenOptions::default());
+        let body = compile_directional_optical_response_body(&program, &|_, _| Some(terminal()))
+            .unwrap();
+        if source.len() != source_bytes {
+            drifted.push(format!("{layers}l source is {} B", source.len()));
+        }
+        if source_hash(&source) != source_hash_pin {
+            drifted.push(format!("{layers}l source hash is {}", source_hash(&source)));
+        }
+        if body.len() != body_bytes {
+            drifted.push(format!("{layers}l body is {} B", body.len()));
+        }
+        assert!(
+            !source.contains("prism_layer_medium_reflection") && !source.contains("layer_mrefl"),
+            "an absorption-only {layers}-layer stack grew a reflection outlet"
+        );
+    }
+    assert!(
+        drifted.is_empty(),
+        "scattering-free transport bytes drifted: {drifted:?}"
+    );
 }
 
 #[test]

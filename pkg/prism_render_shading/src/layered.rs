@@ -1365,6 +1365,9 @@ impl CompiledLayeredResponse {
                         anisotropy,
                         glint,
                         sheen,
+                        absorption,
+                        thickness,
+                        scattering,
                         film,
                         incident_ior,
                         ..
@@ -1484,6 +1487,39 @@ impl CompiledLayeredResponse {
                                         });
                                         direct = add(direct, reflected);
                                     }
+                                }
+                            }
+                            // Medium back-scatter: the second outlet of a
+                            // scattering layer's medium (its two-flux `R`).
+                            // It rides the same mount point as the fibre lobe
+                            // and the same `beam * illuminance * visibility`
+                            // shape, but it is not an interface lobe: it is
+                            // added for every crossed layer whose medium
+                            // scatters, including a smooth one, so the
+                            // reflectance share the collapse used to book into
+                            // the forward beam lands here instead. A medium with
+                            // `sigma_s == 0` has no reflectance and emits
+                            // nothing.
+                            if scattering > 0.0
+                                && dot(scope.light, workspace.geometry_normal) > 0.0
+                                && dot(scope.view, workspace.geometry_normal) > 0.0
+                            {
+                                let response = interface_medium_reflection_beam(
+                                    normal,
+                                    scope.view,
+                                    scope.light,
+                                    eta,
+                                    absorption,
+                                    scattering,
+                                    thickness,
+                                );
+                                if response > 0.0 {
+                                    let beam = mul(top.beam_in, top.beam_out);
+                                    let scale = response * light_sample.visibility;
+                                    let reflected = core::array::from_fn(|channel: usize| {
+                                        beam[channel] * light_sample.illuminance[channel] * scale
+                                    });
+                                    direct = add(direct, reflected);
                                 }
                             }
                         }
@@ -1809,7 +1845,13 @@ fn film_beam_spectrum(
 ) -> [f32; 3] {
     let transmittance =
         spectrum.transmittance(incident_ior, eta * incident_ior, film, cosine.min(1.0));
-    let medium = medium_collapse(absorption, scattering, thickness, cos_t, false);
+    // Two-flux transmittance: a scattering layer's forward beam is only the `T`
+    // outlet, the `R` outlet is the medium reflection lobe.
+    let medium = if scattering > 0.0 {
+        medium_two_flux(absorption, scattering, thickness, cos_t, false).0
+    } else {
+        medium_collapse(absorption, scattering, thickness, cos_t, false)
+    };
     core::array::from_fn(|channel| transmittance[channel] * medium[channel])
 }
 
@@ -1840,7 +1882,13 @@ fn interface_beam(
     let rs = (cosine - eta * cos_t) / (cosine + eta * cos_t).max(1.0e-6);
     let rp = (eta * cosine - cos_t) / (eta * cosine + cos_t).max(1.0e-6);
     let transmission = 1.0 - 0.5 * (rs * rs + rp * rp);
-    let medium = medium_collapse(absorption, scattering, thickness, cos_t, false);
+    // Two-flux transmittance, matching `prism_layer_interface_beam_scatter` on
+    // the GPU, which multiplies the same Fresnel factor by `prism_layer_medium_beam`.
+    let medium = if scattering > 0.0 {
+        medium_two_flux(absorption, scattering, thickness, cos_t, false).0
+    } else {
+        medium_collapse(absorption, scattering, thickness, cos_t, false)
+    };
     core::array::from_fn(|c| transmission * medium[c])
 }
 
@@ -1859,6 +1907,12 @@ fn interface_beam(
 /// scattering) is exactly one and `sigma_s == 0` reduces to the legacy
 /// absorption-only Beer term. `twice` doubles the optical depth for the
 /// incident-plus-reflected path of the hemisphere quadrature.
+///
+/// The collapse books the whole non-elastic share into the forward beam, so it
+/// is only used where there is no reflectance outlet to book it in: the
+/// absorption-only beam and the interlayer flux-balance quadrature. The
+/// straight-through scattering beams use [`medium_two_flux`], whose `T` and `R`
+/// split that share between the two outlets.
 fn medium_collapse(
     absorption: [f32; 3],
     scattering: f32,
@@ -1883,6 +1937,92 @@ fn medium_collapse(
         let albedo = if sigma_t > 0.0 { scattering / sigma_t } else { 0.0 };
         transmit + albedo * (1.0 - transmit)
     })
+}
+
+/// Kubelka-Munk two-flux slab: `(transmittance, reflectance)`, both per channel.
+///
+/// The collapse of [`medium_collapse`] answers with one number per channel, so
+/// every non-elastic photon has to end up in the forward beam. A slab that can
+/// also answer backwards needs two numbers: with `sigma_a` per channel,
+/// `sigma_s` the scalar scattering coefficient, `sigma_t = sigma_a + sigma_s`
+/// and the in-slab optical distance `L = thickness * (twice ? 2 : 1) / cos`,
+/// the two-flux solution for the slab albedo `a_0 = sigma_s / sigma_t` is
+///
+/// - `a_0 >= 1` (no absorption): with `sd = sigma_s * L`,
+///   `T = sd / (1 + sd)` and `R = 1 / (1 + sd)`;
+/// - otherwise, with `a = 1 / a_0`, `b = sqrt(a^2 - 1)`, `sd = sigma_s * L`,
+///   `den = a * sinh(b * sd) + b * cosh(b * sd)`:
+///   `T = b / den` and `R = sinh(b * sd) / den`.
+///
+/// Both outlets are bounded by construction, `T + R <= 1` for every input
+/// (`T + R == 1` exactly at `a_0 == 1`), so splitting the scattered share
+/// between them cannot create energy. `sigma_s == 0` keeps the historic
+/// absorption-only Beer term, expression-identical to [`medium_collapse`] with
+/// `scattering == 0`, so a purely absorbing layer keeps its exact bits: the
+/// `cosine <= 0` early-out is deliberately only on the scattering branch,
+/// where the collapse's degenerate corner is not reachable.
+fn medium_two_flux(
+    absorption: [f32; 3],
+    scattering: f32,
+    thickness: f32,
+    cosine: f32,
+    twice: bool,
+) -> ([f32; 3], [f32; 3]) {
+    let scattering = if scattering > 0.0 { scattering } else { 0.0 };
+    if !(scattering > 0.0) {
+        // Division, not a reciprocal multiply, and the same `!(tau > 0.0)`
+        // guard: with `scattering == 0` this is bit-for-bit the legacy
+        // `exp(-sigma_a * thickness / cos)`.
+        let cosine = cosine.max(1.0e-6);
+        let transmit = core::array::from_fn(|channel| {
+            let tau = absorption[channel] * thickness;
+            if !(tau > 0.0) {
+                1.0
+            } else if twice {
+                prism_math::ops::exp(-2.0 * tau / cosine)
+            } else {
+                prism_math::ops::exp(-tau / cosine)
+            }
+        });
+        return (transmit, [0.0; 3]);
+    }
+    if !(cosine > 0.0) {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let cosine = cosine.max(1.0e-6);
+    let path = thickness * if twice { 2.0 } else { 1.0 } / cosine;
+    let mut transmit = [0.0; 3];
+    let mut reflect = [0.0; 3];
+    for channel in 0..3 {
+        let sigma_t = absorption[channel] + scattering;
+        if !(sigma_t > 0.0) {
+            transmit[channel] = 1.0;
+            continue;
+        }
+        let albedo = scattering / sigma_t;
+        let sd = scattering * path;
+        let (t, r) = if albedo >= 1.0 {
+            (sd / (1.0 + sd), 1.0 / (1.0 + sd))
+        } else {
+            let a = 1.0 / albedo;
+            let b = prism_math::ops::sqrt(a * a - 1.0);
+            // `sinh`/`cosh` are composed from `exp` so the CPU and the WGSL
+            // twin evaluate the same expression tree instead of depending on
+            // each backend's library entry points. Above `b * sd ~ 80` the f32
+            // pair overflows; the ratio it feeds tends to the semi-infinite-slab
+            // limit `(0, a - b)` there, which the saturated value reproduces to
+            // within f32 noise.
+            let f = (b * sd).min(80.0);
+            let ex = prism_math::ops::exp(f);
+            let sh = 0.5 * (ex - 1.0 / ex);
+            let ch = 0.5 * (ex + 1.0 / ex);
+            let den = a * sh + b * ch;
+            (b / den, sh / den)
+        };
+        transmit[channel] = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        reflect[channel] = if r.is_finite() { r.max(0.0) } else { 0.0 };
+    }
+    (transmit, reflect)
 }
 
 /// Rough internal reflectance averaged over an 8-point NDF quadrature.
@@ -1979,10 +2119,13 @@ fn layer_optics(
             (1.0 - interface_beam(cosine.max(1.0e-6), 1.0 / eta, [0.0; 3], 0.0, 0.0)[0]).clamp(0.0, 1.0)
         }
     };
-    // Optical depth is the total extinction `sigma_t * thickness`, and the
-    // attenuation is the collapsed single-scatter response (see
-    // [`medium_collapse`]). `scattering == 0` reproduces the historic
-    // absorption-only `exp(-2 sigma_a d / c)` / `exp(-sigma_a d / c)` exactly.
+    // Optical depth is the total extinction `sigma_t * thickness`. A scattering
+    // layer integrates the two-flux transmittance, matching the `layer_ol_*`
+    // hemisphere quadrature on the GPU, which evaluates the same table with
+    // `prism_layer_medium_beam` / `_twice`; the reflectance outlet is the
+    // medium reflection lobe and never enters this forward-table. `scattering
+    // == 0` reproduces the historic absorption-only `exp(-2 sigma_a d / c)` /
+    // `exp(-sigma_a d / c)` exactly through [`medium_collapse`].
     let depth = [
         (absorption[0] + scattering) * thickness,
         (absorption[1] + scattering) * thickness,
@@ -2006,6 +2149,12 @@ fn layer_optics(
         },
     ];
     let attenuation = |channel: usize, cosine: f32, twice: bool| -> f32 {
+        if scattering > 0.0 {
+            // Two-flux transmittance, matching `prism_layer_medium_beam` /
+            // `prism_layer_medium_beam_twice` on the GPU, which build this same
+            // quadrature in `directional_codegen/transport.rs` (`layer_ol_*`).
+            return medium_two_flux(absorption, scattering, thickness, cosine, twice).0[channel];
+        }
         let d = depth[channel];
         if d <= 0.0 {
             1.0
@@ -2247,6 +2396,12 @@ fn interface_branch_weight_spectrum(
         return None;
     }
     let attenuation = |channel: usize| -> f32 {
+        if scattering > 0.0 {
+            // Two-flux transmittance, matching `prism_layer_branch_weight_scatter`
+            // on the GPU, which scales the same microfacet factor by
+            // `prism_layer_medium_beam`.
+            return medium_two_flux(absorption, scattering, thickness, cos_t, false).0[channel];
+        }
         let sigma_t = absorption[channel] + scattering;
         let depth = sigma_t * thickness;
         if depth <= 0.0 {
@@ -2636,6 +2791,61 @@ fn interface_sheen_beam(
     let rim = 1.0 - cos_h.clamp(0.0, 1.0);
     let fibre = rim * rim * rim * rim * rim;
     let lobe = weight * fibre * ndf * visibility * cos_l;
+    if lobe.is_finite() {
+        lobe.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Diffuse back-scatter of the layer's medium, in the same `BRDF * cos(light, n)`
+/// convention as `interface_reflection_beam`.
+///
+/// A scattering layer has two outlets for the share that is not elastically
+/// transmitted: the forward beam ([`medium_two_flux`]'s `T`, used by
+/// [`interface_beam`]) and this lobe (`R`). Without it the collapse's
+/// reflectance share has nowhere to go and a scattering medium reads
+/// implausibly dark in reflection.
+///
+/// The slab answer is per channel but the lobe is a scalar: the three
+/// reflectances are averaged arithmetically, which is exact for a grey medium
+/// and is the only choice that keeps the lobe reciprocal. The slab cosine is
+/// likewise the geometric mean `sqrt(cos_v * cos_l)` of the two path cosines
+/// rather than `cos_v`: the lobe must be symmetric in `(view, light)` (with the
+/// `cos_l` of the `BRDF * cos_l` convention divided out), and it still equals
+/// the true cosine at normal incidence and whenever `view == light`.
+///
+/// Fresnel transmission of both interface crossings is folded in as
+/// `t_v * t_l` from [`interface_beam`] with no medium inside, so the lobe is
+/// bounded: `R <= 1`, `cos_l / PI <= 1 / PI` and `t_v * t_l <= 1` give a
+/// response below `1 / PI`. Non-positive cosines, a non-positive or non-finite
+/// scattering coefficient or IOR, and any non-finite product return zero. This
+/// is the CPU mirror of `prism_layer_medium_reflection`.
+fn interface_medium_reflection_beam(
+    normal: [f32; 3],
+    view: [f32; 3],
+    light: [f32; 3],
+    eta: f32,
+    absorption: [f32; 3],
+    scattering: f32,
+    thickness: f32,
+) -> f32 {
+    let cos_v = dot(view, normal);
+    let cos_l = dot(light, normal);
+    if !(cos_v > 0.0) || !(cos_l > 0.0) || !(scattering > 0.0) || !scattering.is_finite() {
+        return 0.0;
+    }
+    if !(eta > 0.0) || !eta.is_finite() || !thickness.is_finite() {
+        return 0.0;
+    }
+    let cosine = (cos_v * cos_l).max(0.0).sqrt().max(1.0e-4);
+    let (_, reflect) = medium_two_flux(absorption, scattering, thickness, cosine, false);
+    let reflectance = (reflect[0] + reflect[1] + reflect[2]) / 3.0;
+    // No medium inside either brick: this is the bare Fresnel transmission of
+    // the two crossings, and with zero absorption the thickness drops out.
+    let t_v = interface_beam(cos_v, eta, [0.0; 3], 0.0, 0.0)[0];
+    let t_l = interface_beam(cos_l, eta, [0.0; 3], 0.0, 0.0)[0];
+    let lobe = reflectance * (cos_l / core::f32::consts::PI) * t_v * t_l;
     if lobe.is_finite() {
         lobe.max(0.0)
     } else {

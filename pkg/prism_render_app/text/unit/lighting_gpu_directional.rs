@@ -2030,11 +2030,12 @@ fn physical_gpu_rough_linear_stack_matches_cpu_across_roughness_and_ior() {
 }
 
 #[test]
-fn physical_gpu_scattering_media_match_cpu_single_scatter_collapse() {
-    // The shader twin (`prism_layer_medium_beam`) folds the in-scattered share
-    // onto the straight-through lobe; both the static and the bound dispatch
-    // path must reproduce the CPU collapse exactly, and a scattering medium
-    // must move the response away from the absorption-only stack.
+fn physical_gpu_scattering_media_match_cpu_two_flux_media() {
+    // The shader twins (`prism_layer_medium_beam`, `prism_layer_medium_reflection`)
+    // split the scattered share between the forward beam and a back-scatter lobe
+    // over the two-flux slab; both the static and the bound dispatch path must
+    // reproduce the CPU pair exactly, and a scattering medium must move the
+    // response away from the absorption-only stack.
     let mut max_abs = 0.0f32;
     let mut max_rel = 0.0f32;
     let cases: [(&str, &[f32], &[(f32, f32)], &[f32]); 3] = [

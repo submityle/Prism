@@ -1165,6 +1165,27 @@ impl<'a> DagEmitter<'a> {
                     }
                 }
                 let top_beam = top_value.beam.clone();
+                // Medium back-scatter: the second outlet of a scattering layer's
+                // medium (its two-flux reflectance, added by the CPU pass on the
+                // same mount point). One register per scattering layer, folded
+                // into the reflection sum below. A non-scattering layer emits
+                // nothing, which is what keeps scattering-free bodies
+                // byte-identical.
+                let medium_reflection = if layer.scattering {
+                    out.push_str(&format!(
+                        "let layer_mrefl{id}=prism_layer_medium_reflection(layer_n{}, {}, {}.direction, layer_eta{}, layer_abs{}, layer_sct{}, layer_thickness{});\n",
+                        layer.top,
+                        self.light_view(scope),
+                        self.light_ray(scope),
+                        layer.interface,
+                        layer.medium,
+                        layer.medium,
+                        layer.medium
+                    ));
+                    Some(format!("layer_mrefl{id}"))
+                } else {
+                    None
+                };
                 if branched {
                     // The branch accumulator starts empty: the top response is
                     // added once per branch through `layer_l_cin`/`layer_l_rt`,
@@ -1208,25 +1229,37 @@ impl<'a> DagEmitter<'a> {
                     "let layer_l_eff{child}=layer_ol_rf[{slot}]*(1.0-{spec})+min(layer_l_vlb{child},layer_l_llb{child})*{spec};\nlet layer_l_gain{child}=vec3<f32>(1.0)/max(vec3<f32>(1.0)-clamp(layer_alb{},vec3<f32>(0.0),vec3<f32>(1.0))*clamp(layer_l_eff{child},vec3<f32>(0.0),vec3<f32>(0.999)),vec3<f32>(1.0e-3));\n",
                     layer.bottom
                 ));
-                let reflection = if layer.rough_capable {
-                    // A sheen-carrying interface adds its fibre lobe to the
-                    // mirror response here; a sheen-free one keeps the exact
-                    // legacy expression (no extra register, no extra bytes).
-                    // The sheen-free branch reproduces the historical
-                    // expression token for token: only a sheen-carrying
-                    // interface pays for the extra sum and its parentheses.
-                    let response = match layer.sheen {
-                        Some(_) => {
-                            format!("((layer_rr{id}+layer_fibre{id})*layer_light.visibility)")
-                        }
-                        None => format!("(layer_rr{id}*layer_light.visibility)"),
-                    };
-                    Some(format!(
-                        "layer_beam{}*layer_beam{}*layer_light.illuminance*{response}",
-                        layer.top, layer.top
-                    ))
-                } else {
-                    None
+                // A sheen-carrying interface adds its fibre lobe to the mirror
+                // response here, and a scattering medium adds its back-scatter
+                // lobe; anything else keeps the exact legacy expression (no
+                // extra register, no extra bytes). With one term this
+                // reproduces the historical token stream verbatim
+                // (`(layer_rr{id}*layer_light.visibility)`) and with two the
+                // historical sheen sum (`((layer_rr{id}+layer_fibre{id})*
+                // layer_light.visibility)`), so a scattering-free body is
+                // byte-identical.
+                let mut reflection_terms: Vec<String> = Vec::new();
+                if layer.rough_capable {
+                    reflection_terms.push(match layer.sheen {
+                        Some(_) => format!("layer_rr{id}+layer_fibre{id}"),
+                        None => format!("layer_rr{id}"),
+                    });
+                }
+                if let Some(medium) = &medium_reflection {
+                    reflection_terms.push(medium.clone());
+                }
+                let reflection = match reflection_terms.len() {
+                    0 => None,
+                    1 => Some(format!(
+                        "layer_beam{top}*layer_beam{top}*layer_light.illuminance*({}*layer_light.visibility)",
+                        reflection_terms[0],
+                        top = layer.top
+                    )),
+                    _ => Some(format!(
+                        "layer_beam{top}*layer_beam{top}*layer_light.illuminance*(({})*layer_light.visibility)",
+                        reflection_terms.join("+"),
+                        top = layer.top
+                    )),
                 };
                 let cd_reflection = |branch_gate: Option<&str>| -> String {
                     match (&reflection, branch_gate) {
