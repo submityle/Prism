@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 
 use crate::climate::{apply_coefficient, ClimateField};
 use crate::cryosphere::{ice_suitability_at, IceConfig, SnowField};
+use crate::disturbance::DisturbanceField;
 use crate::hydrology::{HydrologyField, NutrientDelta};
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
@@ -126,6 +127,14 @@ pub(crate) struct EcologyInputs<'a> {
     /// reads the volume the tick started with. A cell without ice yields the
     /// identity coefficient.
     pub ice: Option<IceConfig>,
+    /// Disturbance sample applied as two growth-reduction coefficients.
+    ///
+    /// A burn scar scales the climate suitability and the vegetation growth gate
+    /// of the cell down, so a disturbed cell grows back only as fast as its
+    /// surviving fertility and its scar allow. Both coefficients are the exact
+    /// identity on a cell that no event touches, which keeps the layer a
+    /// structural no-op when it is not configured.
+    pub disturbance: Option<&'a DisturbanceField>,
 }
 
 impl EcologyField {
@@ -227,7 +236,18 @@ impl EcologyField {
                 Some(field) => apply_coefficient(potential, field.coefficients(coord).suitability),
                 None => potential,
             };
+            // A disturbance scar scales the climate suitability down before the
+            // vegetation gate is applied: the scar is a property of the ground,
+            // not of the stand, so it belongs on the same edge as the climate.
+            let potential = match inputs.disturbance {
+                Some(field) => apply_coefficient(potential, field.suitability_at(coord)),
+                None => potential,
+            };
             let potential = match inputs.vegetation {
+                Some(field) => apply_coefficient(potential, field.growth_gate_at(coord)),
+                None => potential,
+            };
+            let potential = match inputs.disturbance {
                 Some(field) => apply_coefficient(potential, field.growth_gate_at(coord)),
                 None => potential,
             };

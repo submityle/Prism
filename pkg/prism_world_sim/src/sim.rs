@@ -11,6 +11,10 @@ use crate::cryosphere::{
     CryosphereBudgetExceeded, CryosphereRequirement, IceConfig, IceDelta, IceReport, SnowCell,
     SnowConfig, SnowDelta, SnowField, SnowReport, SNOW_DENSITY_Q16,
 };
+use crate::disturbance::{
+    planned_transitions, transition, transitions, DisturbanceBudget, DisturbanceBudgetExceeded,
+    DisturbanceConfig, DisturbanceDelta, DisturbanceField, DisturbanceKind, DisturbanceRequirement,
+};
 use crate::ecology::{
     nutrient_after, nutrient_before, EcologyConfig, EcologyDelta, EcologyField, EcologyInputs,
 };
@@ -109,6 +113,16 @@ pub struct TickBudget {
     /// outgrows the tick that owns it;
     /// [`TickBudget::with_population_budget`] overrides them explicitly.
     pub population: PopulationBudget,
+    /// Admission limits for the disturbance phase of one tick.
+    ///
+    /// The layer is sampled once per tick over the ecological coordinate domain,
+    /// and the sample is admitted as a whole before any field is written: the
+    /// sampled cell count, the sampling work and the number of transitions the
+    /// sample can emit each have their own limit. [`TickBudget::new`] derives
+    /// the three limits from `work_units` and `output_records`, so a budget can
+    /// never admit a disturbance sample that outgrows the tick that owns it;
+    /// [`TickBudget::with_disturbance_budget`] overrides them explicitly.
+    pub disturbance: DisturbanceBudget,
 }
 
 impl TickBudget {
@@ -125,6 +139,7 @@ impl TickBudget {
             snow: CryosphereBudget::from_work_units(work_units, output_records),
             ice: CryosphereBudget::from_work_units(work_units, output_records),
             population: PopulationBudget::from_work_units(work_units, output_records),
+            disturbance: DisturbanceBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -146,6 +161,7 @@ impl TickBudget {
             snow: CryosphereBudget::from_work_units(work_units, output_records),
             ice: CryosphereBudget::from_work_units(work_units, output_records),
             population: PopulationBudget::from_work_units(work_units, output_records),
+            disturbance: DisturbanceBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -184,6 +200,12 @@ impl TickBudget {
         self.population = population;
         self
     }
+
+    /// Creates a tick budget with explicit disturbance admission limits.
+    pub const fn with_disturbance_budget(mut self, disturbance: DisturbanceBudget) -> Self {
+        self.disturbance = disturbance;
+        self
+    }
 }
 
 /// Work and output actually consumed by one tick.
@@ -207,6 +229,8 @@ pub struct BudgetUsage {
     pub ice: CryosphereRequirement,
     /// Population units consumed by the stock and migration phase.
     pub population: PopulationRequirement,
+    /// Disturbance units consumed by the event and secondary-succession phase.
+    pub disturbance: DisturbanceRequirement,
 }
 
 pub(crate) struct BudgetLedger {
@@ -244,6 +268,7 @@ impl BudgetLedger {
                 snow: CryosphereRequirement::ZERO,
                 ice: CryosphereRequirement::ZERO,
                 population: PopulationRequirement::ZERO,
+                disturbance: DisturbanceRequirement::ZERO,
             },
         }
     }
@@ -316,6 +341,16 @@ pub struct SimulationDelta {
     /// which both directions re-check. An empty list is exactly the
     /// pre-population delta.
     pub population_deltas: Vec<PopulationDelta>,
+    /// Disturbance changes and the secondary succession they leave behind.
+    ///
+    /// A disturbance is stateful, so both directions are carried by the delta.
+    /// Replay validates `before_biomass`/`before_fertility` against the cell the
+    /// phase would have started from, then applies the after pair; reversal
+    /// validates the after pair and restores the before pair. The record also
+    /// names the dominant kind, which replay re-derives from the sampled layer
+    /// and refuses when the two disagree. An empty list is exactly the
+    /// pre-disturbance delta.
+    pub disturbance_deltas: Vec<DisturbanceDelta>,
 }
 
 /// Result of one deterministic simulation tick.
@@ -387,6 +422,14 @@ pub struct TickReport {
     /// [`SimulationDelta`]: the transitions that produced it are, and the totals
     /// are recomputed from them.
     pub population: Option<PopulationReport>,
+    /// Disturbance layer sampled for this tick, or `None` without a config.
+    ///
+    /// The sample carries every active occurrence with its resolved window plus
+    /// one entry per sampled coordinate: the kind mask, the decayed scar, the
+    /// scar age and the three coefficients the other layers read. It is not part
+    /// of [`SimulationDelta`]: replay samples the same tick again from the same
+    /// pure function.
+    pub disturbance: Option<DisturbanceField>,
 }
 
 /// Configuration for the simulation owner.
@@ -454,6 +497,15 @@ pub struct WorldSimConfig {
     /// stocks then keep the value they had instead of feeding on a cover that
     /// does not exist.
     pub population: Option<PopulationConfig>,
+    /// Optional deterministic disturbance events and secondary succession.
+    ///
+    /// `None` disables the layer entirely, and the tick is bit-identical to the
+    /// world without it: routing reads no runoff multiplier, the ecology growth
+    /// chain applies no scar coefficient, and the delta carries no disturbance
+    /// record. An empty [`DisturbanceConfig`] is the same identity by
+    /// construction, because a sample without an occurrence reports
+    /// [`crate::DisturbanceCoefficients::NEUTRAL`] everywhere.
+    pub disturbance: Option<DisturbanceConfig>,
 }
 
 impl WorldSimConfig {
@@ -480,6 +532,7 @@ impl WorldSimConfig {
                 snow: None,
                 ice: None,
                 population: None,
+                disturbance: None,
             })
         }
     }
@@ -531,6 +584,12 @@ impl WorldSimConfig {
         self.population = Some(population);
         self
     }
+
+    /// Enables the deterministic disturbance events.
+    pub const fn with_disturbance(mut self, disturbance: DisturbanceConfig) -> Self {
+        self.disturbance = Some(disturbance);
+        self
+    }
 }
 
 impl Default for WorldSimConfig {
@@ -548,6 +607,7 @@ impl Default for WorldSimConfig {
             snow: None,
             ice: None,
             population: None,
+            disturbance: None,
         }
     }
 }
@@ -659,11 +719,35 @@ pub enum SimulationError {
         /// Units the budget admits.
         limit: u64,
     },
+    /// The disturbance phase needed more than the tick budget admits.
+    ///
+    /// The phase is rejected before any field changes, so a caller that retries
+    /// with a larger [`DisturbanceBudget`] observes the same state. The three
+    /// dimensions are the sampled cell count, the sampling work units and the
+    /// number of transitions the sample can emit.
+    DisturbanceBudgetExceeded {
+        /// Budget dimension the disturbance sample overran.
+        dimension: crate::disturbance::DisturbanceBudgetDimension,
+        /// Units the sample requires.
+        required: u64,
+        /// Units the budget admits.
+        limit: u64,
+    },
 }
 
 impl From<PopulationBudgetExceeded> for SimulationError {
     fn from(error: PopulationBudgetExceeded) -> Self {
         Self::PopulationBudgetExceeded {
+            dimension: error.dimension,
+            required: error.required,
+            limit: error.limit,
+        }
+    }
+}
+
+impl From<DisturbanceBudgetExceeded> for SimulationError {
+    fn from(error: DisturbanceBudgetExceeded) -> Self {
+        Self::DisturbanceBudgetExceeded {
             dimension: error.dimension,
             required: error.required,
             limit: error.limit,
@@ -989,6 +1073,54 @@ pub enum SimulationApplyError {
         /// Individuals the delta moves in.
         immigrated: u64,
     },
+    /// Two disturbance records address the same cell.
+    DuplicateDisturbanceCoordinate(CellCoord),
+    /// A disturbance record addresses a cell the sampled layer does not cover.
+    ///
+    /// The layer is sampled over the ecological domain of the tick, so a record
+    /// outside that domain cannot have been produced by the phase it claims to
+    /// belong to.
+    MissingDisturbanceSample(CellCoord),
+    /// A disturbance record reports a change the sampled layer cannot produce.
+    InvalidDisturbanceRecord(CellCoord),
+    /// A disturbance record names a kind the sampled transition does not.
+    DisturbanceKindMismatch {
+        /// Cell whose transition cannot be reproduced.
+        coord: CellCoord,
+        /// Kind the record requires.
+        expected: DisturbanceKind,
+        /// Kind the sampled layer derives.
+        actual: DisturbanceKind,
+    },
+    /// A disturbance record does not end at the biomass the scar leaves behind.
+    DisturbanceTransitionMismatch {
+        /// Cell whose biomass cannot be reproduced.
+        coord: CellCoord,
+        /// Biomass the record requires.
+        expected: u32,
+        /// Biomass the sampled transition derives.
+        actual: u32,
+    },
+    /// A disturbance record does not end at the fertility the scar leaves behind.
+    DisturbanceFertilityMismatch {
+        /// Cell whose fertility cannot be reproduced.
+        coord: CellCoord,
+        /// Fertility the record requires.
+        expected: u16,
+        /// Fertility the sampled transition derives.
+        actual: u16,
+    },
+    /// The delta carries a different number of disturbance records than the tick produced.
+    ///
+    /// Every cell the sampled layer transitions must travel in the delta and
+    /// every record must be justified by one, so a count mismatch means the
+    /// replay would either skip a burned cell or invent one.
+    DisturbanceRecordCountMismatch {
+        /// Records the delta carries.
+        actual: u32,
+        /// Records the sampled tick produces.
+        expected: u32,
+    },
 }
 
 /// Deterministic engine-neutral world simulation owner.
@@ -1111,6 +1243,7 @@ impl WorldSim {
             || self.config.snow.is_some()
             || self.config.ice.is_some()
             || self.config.population.is_some()
+            || self.config.disturbance.is_some()
         {
             Some(self.clone())
         } else {
@@ -1247,6 +1380,24 @@ impl WorldSim {
         if let Some(plan) = &snow_plan {
             budget.snow.admit(plan.requirement)?;
         }
+        // The disturbance layer is sampled from the tick phase alone and its
+        // three dimensions are admitted before the tick is published and before
+        // any field write. The sample reads the tick and the ecological domain,
+        // never the state this tick is about to write, so the scar it reports is
+        // exactly the scar the growth phase reads and the clearing it reports is
+        // exactly the clearing the routing phase read as runoff.
+        let disturbance = match self.config.disturbance {
+            Some(config) => {
+                let coordinates = self.ecology.coordinates(self.config.active_region);
+                Some(DisturbanceField::try_build(
+                    config,
+                    tick,
+                    &coordinates,
+                    budget.disturbance,
+                )?)
+            }
+            None => None,
+        };
         self.tick = tick;
         let mut ledger = BudgetLedger::new(budget);
         let mut dirty = DirtyRegions::new(budget.dirty_regions);
@@ -1299,6 +1450,7 @@ impl WorldSim {
                 config: self.config.coupling,
                 climate: climate.as_ref(),
                 weather: weather.as_ref(),
+                disturbance: disturbance.as_ref(),
                 ice: self.config.ice,
                 retained_water: &mut retained_water,
             },
@@ -1390,12 +1542,45 @@ impl WorldSim {
                 vegetation: vegetation.as_ref(),
                 snow: self.config.snow.map(|_| &self.snow),
                 ice: self.config.ice,
+                disturbance: disturbance.as_ref(),
             },
             self.config.active_region,
             &mut ledger,
             &mut dirty,
             &mut delta.ecology_deltas,
         );
+        // Secondary succession: the sampled layer clears biomass only after the
+        // growth phase has read its coefficients, so a cell burned at this tick
+        // already grows at the scar-reduced rate in the same tick and the burn
+        // never feeds back into the growth that precedes it. The transition is
+        // computed from the state the growth phase closed with, which is exactly
+        // the state a replay rebuilds before validating the record.
+        if let Some(field) = disturbance.as_ref() {
+            let records = transitions(field, &self.ecology);
+            let required = u32::try_from(records.len()).unwrap_or(u32::MAX);
+            // The phase is admitted as a whole: a tick that cannot carry every
+            // record it produced is rejected and rolled back instead of
+            // publishing a partially burned world.
+            if !ledger.can_take(required, required) {
+                return Err(SimulationError::DisturbanceBudgetExceeded {
+                    dimension: crate::disturbance::DisturbanceBudgetDimension::Entries,
+                    required: u64::from(required),
+                    limit: u64::from(budget.output_records),
+                });
+            }
+            for record in &records {
+                if !ledger.can_take(1, 1) || !dirty.try_insert(Region::cell(record.coord)) {
+                    continue;
+                }
+                ledger.take(1, 1);
+                if let Some(mut cell) = self.ecology.get(record.coord) {
+                    cell.biomass = record.after_biomass;
+                    cell.fertility = record.after_fertility;
+                    self.ecology.set(record.coord, cell);
+                }
+                delta.disturbance_deltas.push(*record);
+            }
+        }
         // The food web is applied after every consumer has read the cover it
         // feeds on, so the grazing pressure of this tick cannot change the cover
         // it grazes. The plan was admitted before the first field write, so the
@@ -1472,6 +1657,14 @@ impl WorldSim {
         usage.population = population
             .as_ref()
             .map_or(PopulationRequirement::ZERO, |report| report.requirement);
+        usage.disturbance = match &disturbance {
+            Some(field) => {
+                let mut requirement = field.requirement();
+                requirement.entries = delta.disturbance_deltas.len() as u64;
+                requirement
+            }
+            None => DisturbanceRequirement::ZERO,
+        };
         Ok(TickReport {
             delta,
             dirty_regions: dirty.into_vec(),
@@ -1484,6 +1677,7 @@ impl WorldSim {
             snow,
             ice,
             population,
+            disturbance,
         })
     }
 
@@ -1551,6 +1745,18 @@ impl WorldSim {
         let weather = match (climate.as_ref(), self.config.weather) {
             (Some(field), Some(config)) => Some(WeatherField::build(config, delta.tick, field)),
             _ => None,
+        };
+
+        // The disturbance layer of the replayed tick is sampled from the
+        // receiver's own tick and ecological domain through the same pure
+        // function the sender used, so replay reconstructs the scar
+        // coefficients and the runoff multiplier instead of trusting a copy.
+        let disturbance = match self.config.disturbance {
+            Some(config) => {
+                let coordinates = self.ecology.coordinates(self.config.active_region);
+                Some(DisturbanceField::build(config, delta.tick, &coordinates))
+            }
+            None => None,
         };
 
         // The river network of the replayed tick is extracted from the receiver's
@@ -1694,6 +1900,13 @@ impl WorldSim {
                 None => available,
             };
             let available = match weather.as_ref() {
+                Some(field) => field.runoff_at(flow.from).apply(available),
+                None => available,
+            };
+            // A scarred cell sheds the rain it no longer intercepts, so the
+            // sampled layer scales the routed volume exactly where the tick
+            // scaled it: after the weather event, before the downhill split.
+            let available = match disturbance.as_ref() {
                 Some(field) => field.runoff_at(flow.from).apply(available),
                 None => available,
             };
@@ -1919,6 +2132,11 @@ impl WorldSim {
             }
         }
 
+        // The state the growth phase closed with, keyed by cell: the biomass it
+        // grew to and the fertility the surviving nutrients left. The
+        // disturbance records are validated against exactly this pair, because
+        // it is the pair the sender's clearing phase read.
+        let mut post_ecology = BTreeMap::<CellCoord, u32>::new();
         let mut ecology_coordinates = BTreeSet::new();
         for ecology in &delta.ecology_deltas {
             if !ecology_coordinates.insert(ecology.coord) {
@@ -2000,7 +2218,15 @@ impl WorldSim {
                 }
                 None => potential,
             };
+            let potential = match disturbance.as_ref() {
+                Some(field) => apply_coefficient(potential, field.suitability_at(ecology.coord)),
+                None => potential,
+            };
             let potential = match vegetation.as_ref() {
+                Some(field) => apply_coefficient(potential, field.growth_gate_at(ecology.coord)),
+                None => potential,
+            };
+            let potential = match disturbance.as_ref() {
                 Some(field) => apply_coefficient(potential, field.growth_gate_at(ecology.coord)),
                 None => potential,
             };
@@ -2046,6 +2272,75 @@ impl WorldSim {
                     coord: ecology.coord,
                     actual: ecology.after_biomass,
                     expected: expected_after,
+                });
+            }
+            post_ecology.insert(ecology.coord, ecology.after_biomass);
+        }
+
+        // The disturbance records are validated against the state the growth
+        // phase closed with, which is the state the sender's clearing phase
+        // read. Every cell the sampled layer transitions must travel in the
+        // delta, and every record must be justified by one, so the count is
+        // re-derived from the sample instead of being trusted.
+        if let Some(field) = disturbance.as_ref() {
+            let mut disturbance_coordinates = BTreeSet::new();
+            for entry in &delta.disturbance_deltas {
+                if !disturbance_coordinates.insert(entry.coord) {
+                    return Err(SimulationApplyError::DuplicateDisturbanceCoordinate(
+                        entry.coord,
+                    ));
+                }
+                let sample = field
+                    .get(entry.coord)
+                    .ok_or(SimulationApplyError::MissingDisturbanceSample(entry.coord))?;
+                let baseline = disturbed_ecology(
+                    self.ecology.get(entry.coord),
+                    post_ecology.get(&entry.coord).copied(),
+                    nutrient_after_values.get(&entry.coord).copied(),
+                )
+                .ok_or(SimulationApplyError::MissingEcologyCell(entry.coord))?;
+                if entry.before_biomass != baseline.biomass
+                    || entry.before_fertility != baseline.fertility
+                {
+                    return Err(SimulationApplyError::InvalidDisturbanceRecord(entry.coord));
+                }
+                let expected = transition(sample, baseline)
+                    .ok_or(SimulationApplyError::InvalidDisturbanceRecord(entry.coord))?;
+                if expected.kind != entry.kind {
+                    return Err(SimulationApplyError::DisturbanceKindMismatch {
+                        coord: entry.coord,
+                        expected: entry.kind,
+                        actual: expected.kind,
+                    });
+                }
+                if expected.after_biomass != entry.after_biomass {
+                    return Err(SimulationApplyError::DisturbanceTransitionMismatch {
+                        coord: entry.coord,
+                        expected: entry.after_biomass,
+                        actual: expected.after_biomass,
+                    });
+                }
+                if expected.after_fertility != entry.after_fertility {
+                    return Err(SimulationApplyError::DisturbanceFertilityMismatch {
+                        coord: entry.coord,
+                        expected: entry.after_fertility,
+                        actual: expected.after_fertility,
+                    });
+                }
+            }
+            let expected = planned_transitions(field, |coord| {
+                disturbed_ecology(
+                    self.ecology.get(coord),
+                    post_ecology.get(&coord).copied(),
+                    nutrient_after_values.get(&coord).copied(),
+                )
+            });
+            let expected = u32::try_from(expected.len()).unwrap_or(u32::MAX);
+            let actual = u32::try_from(delta.disturbance_deltas.len()).unwrap_or(u32::MAX);
+            if expected != actual {
+                return Err(SimulationApplyError::DisturbanceRecordCountMismatch {
+                    actual,
+                    expected,
                 });
             }
         }
@@ -2173,6 +2468,24 @@ impl WorldSim {
                 },
             );
         }
+        // The clearing lands on top of the state the growth phase and the
+        // nutrient restore left, which is exactly the state it was validated
+        // against, so both the cleared biomass and the burnt fertility are
+        // written after them.
+        for entry in &delta.disturbance_deltas {
+            let current = self
+                .ecology
+                .get(entry.coord)
+                .ok_or(SimulationApplyError::MissingEcologyCell(entry.coord))?;
+            self.ecology.set(
+                entry.coord,
+                crate::ecology::EcologyCell {
+                    biomass: entry.after_biomass,
+                    fertility: entry.after_fertility,
+                    capacity: current.capacity,
+                },
+            );
+        }
         for fragment in &delta.fragment_deltas {
             self.fragments.set(*fragment);
         }
@@ -2208,6 +2521,16 @@ impl WorldSim {
             .tick
             .checked_sub(1)
             .ok_or(SimulationApplyError::ArithmeticOverflow)?;
+
+        // The layer is sampled again so the reversal can refuse a record that
+        // the tick could not have produced, exactly like the forward direction.
+        let disturbance = match self.config.disturbance {
+            Some(config) => {
+                let coordinates = self.ecology.coordinates(self.config.active_region);
+                Some(DisturbanceField::build(config, delta.tick, &coordinates))
+            }
+            None => None,
+        };
 
         let mut water_adjustments = BTreeMap::<CellCoord, i64>::new();
         let mut flow_sources = BTreeSet::new();
@@ -2390,6 +2713,59 @@ impl WorldSim {
             }
         }
 
+        // The clearing is the outermost transition of the ecological side, so
+        // its records are validated before the growth records they sit on top
+        // of: the stored cell still carries the cleared biomass and the burnt
+        // fertility, and the growth record underneath is what the reversal
+        // restores from there.
+        let mut disturbance_coordinates = BTreeSet::new();
+        for entry in &delta.disturbance_deltas {
+            if !disturbance_coordinates.insert(entry.coord) {
+                return Err(SimulationApplyError::DuplicateDisturbanceCoordinate(
+                    entry.coord,
+                ));
+            }
+            if entry.before_biomass < entry.after_biomass {
+                return Err(SimulationApplyError::InvalidDisturbanceRecord(entry.coord));
+            }
+            let current = self
+                .ecology
+                .get(entry.coord)
+                .ok_or(SimulationApplyError::MissingEcologyCell(entry.coord))?;
+            if current.biomass != entry.after_biomass {
+                return Err(SimulationApplyError::DisturbanceTransitionMismatch {
+                    coord: entry.coord,
+                    expected: entry.after_biomass,
+                    actual: current.biomass,
+                });
+            }
+            if current.fertility != entry.after_fertility {
+                return Err(SimulationApplyError::DisturbanceFertilityMismatch {
+                    coord: entry.coord,
+                    expected: entry.after_fertility,
+                    actual: current.fertility,
+                });
+            }
+            // The record must also be the one the sampled layer produces from
+            // the state it claims to start at, which is what ties the reversal to
+            // the schedule instead of to the record alone.
+            let sample = field_for(&disturbance, entry.coord);
+            let claim = crate::ecology::EcologyCell {
+                biomass: entry.before_biomass,
+                fertility: entry.before_fertility,
+                capacity: current.capacity,
+            };
+            let closed = sample.and_then(|sample| transition(sample, claim));
+            let closed =
+                closed.ok_or(SimulationApplyError::InvalidDisturbanceRecord(entry.coord))?;
+            if closed.kind != entry.kind
+                || closed.after_biomass != entry.after_biomass
+                || closed.after_fertility != entry.after_fertility
+            {
+                return Err(SimulationApplyError::InvalidDisturbanceRecord(entry.coord));
+            }
+        }
+
         let mut ecology_coordinates = BTreeSet::new();
         for ecology in &delta.ecology_deltas {
             if !ecology_coordinates.insert(ecology.coord) {
@@ -2539,6 +2915,25 @@ impl WorldSim {
                     material: voxel.material,
                     mass: voxel.before_mass,
                     hardness: voxel.hardness,
+                },
+            );
+        }
+        // The clearing is undone first, which puts the biomass back at the value
+        // the growth phase closed with and the fertility back at the value the
+        // surviving nutrients left. The growth restore below then takes the
+        // biomass to its pre-tick value without touching that fertility, and the
+        // nutrient restore takes the fertility back to its pre-tick value.
+        for entry in &delta.disturbance_deltas {
+            let current = self
+                .ecology
+                .get(entry.coord)
+                .ok_or(SimulationApplyError::MissingEcologyCell(entry.coord))?;
+            self.ecology.set(
+                entry.coord,
+                crate::ecology::EcologyCell {
+                    biomass: entry.before_biomass,
+                    fertility: entry.before_fertility,
+                    capacity: current.capacity,
                 },
             );
         }
@@ -2741,6 +3136,33 @@ fn adjusted_water(base: u32, adjustment: i64) -> Result<i64, SimulationApplyErro
         .checked_add(adjustment)
         .filter(|water| *water >= 0 && *water <= i64::from(u32::MAX))
         .ok_or(SimulationApplyError::ArithmeticOverflow)
+}
+
+/// Rebuilds the state one disturbance record must start from.
+///
+/// The clearing phase runs after the growth phase, so the record starts from the
+/// biomass that phase closed with and from the fertility the surviving nutrients
+/// left behind. A cell without a growth record keeps the stored biomass, because
+/// an unchanged biomass emits no record.
+/// Returns the sampled cell of one coordinate, or `None` without a layer.
+fn field_for(
+    disturbance: &Option<DisturbanceField>,
+    coord: CellCoord,
+) -> Option<crate::disturbance::DisturbanceCell> {
+    disturbance.as_ref().and_then(|field| field.get(coord))
+}
+
+fn disturbed_ecology(
+    current: Option<crate::ecology::EcologyCell>,
+    post_biomass: Option<u32>,
+    nutrient_after_value: Option<u16>,
+) -> Option<crate::ecology::EcologyCell> {
+    let current = current?;
+    Some(crate::ecology::EcologyCell {
+        biomass: post_biomass.unwrap_or(current.biomass),
+        fertility: nutrient_after_value.unwrap_or(current.fertility),
+        capacity: current.capacity,
+    })
 }
 
 fn touch(touched: &mut Option<Region>, coord: CellCoord) {

@@ -31,6 +31,18 @@
 //! The layer reads the cover of the tick it runs in and the stocks of the
 //! previous tick, and nothing reads it back, so the feedback still spans exactly
 //! one tick.
+//!
+//! A deterministic disturbance layer puts fire, wind throw and infestation on
+//! top of the ecological state. Events are declared in a static spec table and
+//! activate purely by phase, they remove biomass with a multiplicative
+//! fixed-point coefficient instead of a constant subtraction, and the decaying
+//! scar of an event feeds three integer multipliers back into the other layers:
+//! the ecological suitability, the vegetation growth gate and the hydrologic
+//! runoff. A disturbed cell therefore recovers only through the existing growth
+//! channel, bounded by the fertility that survived and by the climate
+//! suitability of the cell, which is exactly secondary succession. With no
+//! configuration the layer is a structural no-op and the simulation stays
+//! bit-identical to the pre-layer baseline.
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -50,6 +62,9 @@ mod coupling_evidence;
 #[path = "../text/unit/cryosphere.rs"]
 mod cryosphere_evidence;
 #[cfg(test)]
+#[path = "../text/unit/disturbance.rs"]
+mod disturbance_evidence;
+#[cfg(test)]
 #[path = "../text/unit/population.rs"]
 mod population_evidence;
 #[cfg(test)]
@@ -60,6 +75,7 @@ mod biome;
 mod climate;
 mod codec;
 mod cryosphere;
+mod disturbance;
 mod ecology;
 mod hydrology;
 #[cfg(feature = "persist")]
@@ -96,6 +112,12 @@ pub use cryosphere::{
     ICE_THAW_RATIO, SNOW_DENSITY_Q16, SNOW_DEPTH_PER_PRECIPITATION, SNOW_MELT_ABOVE_MDEG_C,
     SNOW_MELT_PER_TICK, SNOW_MELT_SPAN_MDEG_C, SNOW_PROTECTION_DEPTH, SNOW_PROTECTION_GAIN,
     SNOW_SUITABILITY_DEPTH, SNOW_SUITABILITY_GAIN,
+};
+pub use disturbance::{
+    DisturbanceBudget, DisturbanceBudgetDimension, DisturbanceBudgetExceeded, DisturbanceCell,
+    DisturbanceCoefficients, DisturbanceConfig, DisturbanceDelta, DisturbanceEvent,
+    DisturbanceField, DisturbanceKind, DisturbanceRequirement, DisturbanceSpec,
+    DISTURBANCE_ENTRY_BYTES, DISTURBANCE_WORK_PER_CELL, DISTURBANCE_WORK_PER_OCCURRENCE,
 };
 pub use ecology::{EcologyCell, EcologyConfig, EcologyDelta, EcologyField};
 pub use hydrology::{

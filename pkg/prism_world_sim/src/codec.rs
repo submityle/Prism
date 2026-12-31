@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use core::convert::TryFrom;
 
 use crate::cryosphere::{IceDelta, SnowDelta};
+use crate::disturbance::{DisturbanceDelta, DisturbanceKind, DISTURBANCE_ENTRY_BYTES};
 use crate::ecology::EcologyDelta;
 use crate::hydrology::FlowDelta;
 use crate::population::{PopulationDelta, Species, POPULATION_CEILING, POPULATION_ENTRY_BYTES};
@@ -10,7 +11,7 @@ use crate::types::CellCoord;
 use crate::voxel::{FragmentDelta, VoxelDelta};
 
 const MAGIC: [u8; 4] = *b"PWSM";
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 
 /// Stable binary codec failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +60,7 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
         delta.snow_deltas.len(),
         delta.ice_deltas.len(),
         delta.population_deltas.len(),
+        delta.disturbance_deltas.len(),
     ];
     for count in counts {
         u32::try_from(count).map_err(|_| CodecError::CountOverflow)?;
@@ -92,6 +94,13 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
             return Err(CodecError::InvalidRecord);
         }
     }
+    // A disturbance never adds biomass, so the direction of the transition is
+    // part of the record's validity and is enforced on both sides of the stream.
+    for item in &delta.disturbance_deltas {
+        if item.before_biomass < item.after_biomass {
+            return Err(CodecError::InvalidRecord);
+        }
+    }
     let mut output = Vec::new();
     output.extend_from_slice(&MAGIC);
     put_u16(&mut output, VERSION);
@@ -103,6 +112,7 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
     put_u32(&mut output, delta.snow_deltas.len() as u32);
     put_u32(&mut output, delta.ice_deltas.len() as u32);
     put_u32(&mut output, delta.population_deltas.len() as u32);
+    put_u32(&mut output, delta.disturbance_deltas.len() as u32);
     for item in &delta.voxel_deltas {
         put_coord(&mut output, item.coord);
         put_u16(&mut output, item.material);
@@ -161,6 +171,14 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
         put_u32(&mut output, item.emigrated);
         put_u32(&mut output, item.immigrated);
     }
+    for item in &delta.disturbance_deltas {
+        put_coord(&mut output, item.coord);
+        put_u16(&mut output, item.kind.index() as u16);
+        put_u32(&mut output, item.before_biomass);
+        put_u32(&mut output, item.after_biomass);
+        put_u16(&mut output, item.before_fertility);
+        put_u16(&mut output, item.after_fertility);
+    }
     Ok(output)
 }
 
@@ -192,6 +210,7 @@ pub fn decode_delta_with_limits(
     let snow_count = reader.count(32)?;
     let ice_count = reader.count(36)?;
     let population_count = reader.count(POPULATION_ENTRY_BYTES as usize)?;
+    let disturbance_count = reader.count(DISTURBANCE_ENTRY_BYTES as usize)?;
     let total = voxel_count
         .checked_add(fragment_count)
         .and_then(|count| count.checked_add(flow_count))
@@ -199,6 +218,7 @@ pub fn decode_delta_with_limits(
         .and_then(|count| count.checked_add(snow_count))
         .and_then(|count| count.checked_add(ice_count))
         .and_then(|count| count.checked_add(population_count))
+        .and_then(|count| count.checked_add(disturbance_count))
         .ok_or(CodecError::CountOverflow)?;
     if total > limits.max_records {
         return Err(CodecError::SizeLimit);
@@ -212,6 +232,7 @@ pub fn decode_delta_with_limits(
         snow_deltas: Vec::with_capacity(snow_count),
         ice_deltas: Vec::with_capacity(ice_count),
         population_deltas: Vec::with_capacity(population_count),
+        disturbance_deltas: Vec::with_capacity(disturbance_count),
     };
     for _ in 0..voxel_count {
         let coord = reader.coord()?;
@@ -339,6 +360,27 @@ pub fn decode_delta_with_limits(
             return Err(CodecError::InvalidRecord);
         }
         delta.population_deltas.push(entry);
+    }
+    for _ in 0..disturbance_count {
+        let coord = reader.coord()?;
+        let kind = DisturbanceKind::from_index(reader.u16()?).ok_or(CodecError::InvalidRecord)?;
+        let before_biomass = reader.u32()?;
+        let after_biomass = reader.u32()?;
+        let before_fertility = reader.u16()?;
+        let after_fertility = reader.u16()?;
+        // The record must be a clearing, never a growth, so a stream that claims
+        // the opposite direction is rejected before it reaches the delta.
+        if before_biomass < after_biomass {
+            return Err(CodecError::InvalidRecord);
+        }
+        delta.disturbance_deltas.push(DisturbanceDelta {
+            coord,
+            kind,
+            before_biomass,
+            after_biomass,
+            before_fertility,
+            after_fertility,
+        });
     }
     if reader.offset != input.len() {
         return Err(CodecError::TrailingBytes);
@@ -517,6 +559,14 @@ mod tests {
                 intake: 0,
                 emigrated: 0,
                 immigrated: 0,
+            }],
+            disturbance_deltas: vec![DisturbanceDelta {
+                coord: CellCoord::new(0, 0, 0),
+                kind: DisturbanceKind::Windthrow,
+                before_biomass: 9,
+                after_biomass: 0,
+                before_fertility: 60_000,
+                after_fertility: 60_512,
             }],
         };
         let encoded = encode_delta(&delta).unwrap();

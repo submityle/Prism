@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 
 use crate::climate::{apply_coefficient, ClimateField};
 use crate::cryosphere::{drain_coefficient, settle_ratio_with_ice, IceConfig};
+use crate::disturbance::DisturbanceField;
 use crate::ecology::EcologyField;
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
@@ -386,6 +387,14 @@ pub(crate) struct RouteCoupling<'a> {
     /// on the water this same tick routes, and an event-free sample is the
     /// identity multiplier, which leaves the routed amount untouched.
     pub weather: Option<&'a WeatherField>,
+    /// Disturbance sample of this tick, or `None` when the layer is disabled.
+    ///
+    /// Routing reads only the runoff multiplier of the source cell. A burn scar
+    /// removes the litter layer and the root mat that keep water on the slope,
+    /// so the multiplier is greater than one; the multiplier is sampled before
+    /// the tick routes, and a sample without a scar is the identity multiplier,
+    /// which leaves the routed amount untouched.
+    pub disturbance: Option<&'a DisturbanceField>,
     /// Water-phase parameters, or `None` when the phase layer is disabled.
     ///
     /// Routing reads only the drainage coefficient of the source cell, which is
@@ -910,6 +919,14 @@ impl HydrologyField {
             // The event layer scales the climate-driven runoff; an event-free
             // sample is the identity multiplier and returns the value itself.
             let available = match coupling.weather {
+                Some(field) => field.runoff_at(source).apply(available),
+                None => available,
+            };
+            // A burn scar multiplies the runoff once more: bare, water-repellent
+            // ground sheds more of the same rainfall than an intact canopy. The
+            // multiplier is sampled before the tick routes and is the identity
+            // outside the scar, so an undisturbed cell is bit-identical.
+            let available = match coupling.disturbance {
                 Some(field) => field.runoff_at(source).apply(available),
                 None => available,
             };
