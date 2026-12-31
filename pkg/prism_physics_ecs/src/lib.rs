@@ -6,6 +6,7 @@
 pub mod aero_batch;
 pub mod articulation;
 pub mod assembly;
+pub mod destruction;
 pub mod field;
 pub mod field_runtime;
 pub mod grab;
@@ -33,6 +34,12 @@ pub use aero_batch::{
 pub use assembly::{
     AssemblyBody, AssemblyDiagnostic, AssemblyDiagnostics, AssemblyIssue, AssemblyRequestQueue,
     AssemblyRequestResult,
+};
+pub use destruction::{
+    Breakable, DestructionBudget, DestructionDiagnostics, DestructionEvent, DestructionEventKind,
+    FractureMaterial, FractureOutcome, FracturePattern, FractureRefusal, FractureReport,
+    FractureRequest, FractureRequestQueue, FragmentSpawn, FracturedFrom, Impact,
+    RECENT_EVENT_CAPACITY,
 };
 pub use field::{
     AeroBuoyancyComponent, AeroDiagnostic, AeroDiagnostics, AeroFunctionalComponents, AeroIssue,
@@ -503,6 +510,9 @@ impl Plugin for PrismPhysicsPlugin {
             .init_resource::<PhysicsDiagnostics>()
             .init_resource::<AssemblyRequestQueue>()
             .init_resource::<AssemblyDiagnostics>()
+            .init_resource::<FractureRequestQueue>()
+            .init_resource::<DestructionBudget>()
+            .init_resource::<DestructionDiagnostics>()
             .init_resource::<FieldBindings>()
             .init_resource::<field::AeroComposeEpoch>()
             .init_resource::<FieldRuntimeDiagnostics>()
@@ -566,7 +576,11 @@ impl Plugin for PrismPhysicsPlugin {
                     field::reconcile
                         .in_set(SyncStage::Composition)
                         .after(SyncStage::Bind),
-                    assembly::process
+                    // Destruction runs after the merge transaction so a body
+                    // owned by an assembly is already known and is refused as
+                    // `AssemblyManaged` instead of being removed underneath it.
+                    (assembly::process, destruction::process)
+                        .chain()
                         .in_set(SyncStage::Merge)
                         .after(SyncStage::Composition),
                     (ragdoll::reconcile, mpm::sync)
