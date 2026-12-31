@@ -5491,6 +5491,52 @@ L5 起一直在文档里写“CPU 计划仍 `8^N` 展开”，但从来没有数
 2. 没有剪枝。许多作用域的累计束权重已经低于可忽略阈值，按权剪枝可以显著降低深层成本，但会破坏与 GPU 的逐位对拍，需要先定义“有界误差”的验收方式。
 3. 没有把 `prepare` 与采样拆到独立的基准任务，`cargo bench` 尚未接入这些仪器。
 
+#### 17.7.80 L35：薄膜界面的多次散射增益逐通道化（2026-12-31）
+
+##### 17.7.80.1 问题
+
+L15 把薄膜接进实时路径时，界面反射率只在**方向瓣**上逐通道（Airy 的 `reflectance` 是 vec3），而层的光学表——半球漫反射率 `diffuse_reflectance`、内部回返 `return_factor`、逃逸 `escape`、16 节点回返剖面——仍然是标量，用的是**不含薄膜**的裸 Fresnel。后果是：强色散薄膜下的多次散射能量不带色，金色漆面、薄膜包覆的金属看上去“瓣是有色的、补光是无色的”。
+
+##### 17.7.80.2 改了哪四处
+
+| 位置 | 之前 | 现在 |
+| --- | --- | --- |
+| CPU `layer_optics` 的 `reflectance` 闭包 | 返回 `f32`（裸 Fresnel 或粗糙内部积分） | 光滑有膜界面返回 `[f32;3]`（Airy 逐通道），其余把标量广播到三通道 |
+| CPU `LayerOptics::diffuse_reflectance` | `f32` | `[f32;3]` |
+| GPU `emit_optics_block` | 标量求积（`layer_ol_e0: f32`、`layer_ol_df: array<f32>`） | 只要**任一层**有膜，整段求积切到逐通道（`vec3<f32>`），并额外烘焙 `layer_ofin/ofior/ofnm/olf` 四个逐层数组 |
+| GPU `emit_static_albedo` | `vec3<f32>(layer_ol_df[slot])` | 有膜时直接用 `layer_ol_df[slot]`（vec3） |
+
+有膜时的求积内层新增两行：
+
+```wgsl
+let layer_orfq=prism_layer_film_reflectance(layer_oe*layer_ofin[layer_oi],layer_ofin[layer_oi],layer_ofior[layer_oi],layer_ofnm[layer_oi],layer_qc);
+let layer_orq=select(vec3<f32>(layer_refq),layer_orfq,layer_olf[layer_oi]>0.5);
+```
+
+`layer_olf` 只有“**光滑**有膜界面”是 `1.0`：粗糙有膜没有闭式逐通道积分，仍是标量广播（已写入限制）。薄膜是**无损耗**的，所以从层内看还是从层外看反射率相同，求积用 `eta*layer_ofin`（层内）与 `layer_ofin`（层外）这一对绝对折射率即可。
+
+##### 17.7.80.3 字节与兼容性
+
+* 无膜栈：文本与字节**完全不变**（`layer_ol_df` 仍是 `array<f32>`、`e0` 仍是标量），pin 保持 `19799/26953/34022 B`。
+* 有膜栈：`20250/27452/34590 B`（原 `19777/26937/34033`，`+473/+515/+557 B`），pin 已更新并注明移动原因。
+* 光谱模式：求积的增益上色**固定用三通道 Airy**（`prism_layer_film_reflectance`），传输族仍全部是 `_spectral`。理由是同一次求积要跑 32 步 × 4 波长 × 每次 `prepare`，为此多付四倍代价只换来二阶色差；测试把这条例外钉成“每个有膜界面恰好一次”。
+
+##### 17.7.80.4 证据
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_render_material --lib` | **1158 passed / 0 failed** |
+| `cargo test -p prism_render_shading --lib layered` | **81 passed / 0 failed / 3 ignored** |
+| `filmed_interfaces_tint_the_hemisphere_tables_that_feed_the_gain` | 裸层三通道 `to_bits` 全等；`(1.38,180nm)` 与 `(2.35,700nm)` 的 `diffuse_reflectance`、`return_factor` 通道极差都 `> 1e-3`，且都落在既有 clamp 内 |
+| 有膜 slab 解析对拍 | 判据从“用裸 Fresnel 的内部回返积分”改为 `internal_return_film`（同一 4096 步求积但取 Airy 反射率）。改前实测偏低 1.6–1.8%（`0.1274 vs 0.1297`、`0.1257 vs 0.1277`），改后对 5e-3 判据通过 |
+| `zero_thickness_film_matches_the_bare_interface` | 通过：零厚度膜与裸界面逐位一致，证明求积侧的膜反射率没有把 `eta` 配对搞反 |
+
+##### 17.7.80.5 仍未完成
+
+1. **粗糙有膜**界面的逐通道求积未做（没有闭式解，需要预计算二维表）。
+2. 光谱模式的增益上色仍是三通道近似（见 17.7.80.3）。
+3. GPU 侧数值复核（`physical_gpu_filmed_layers_match_cpu_interference_response`）本轮没能跑：`pkg/prism_render_app` 编译被同一仓库其它会话的半成品（`text/unit/gi_incident_lighting.rs`、`src/lighting_trace_gpu.rs`）挡住，只在 CPU/生成器层面完成验证。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
@@ -6200,6 +6246,16 @@ L27 关闭了“纤维/绒面”这一物理能力档的第一条：
 **结论**：作者与流水线之间的接口已经闭合（清单可枚举、可对账、面板可见，层可插可复制可删除、提交有
 一行报告），材质侧剩下的开放项全部落在**证据**与**物理能力档**上；L28 之后不应再加“编辑器动作”，
 下一步应回到体积多次散射或主帧/跨后端证据。
+
+## 18.33 2026-12-31 裁决更新（截至 L35）
+
+| 事项 | 状态 |
+| --- | --- |
+| 薄膜的多次散射增益逐通道（§17.7.80） | **已关闭（光滑膜精确，粗糙膜近似）**。无膜栈字节不变，有膜栈 `+473…+557 B`；光谱模式仍用三通道求积上色 |
+| 分层 CPU 求值成本（§17.7.79） | 已量化并加量级门禁（2/3/4 层 `195 µs / 2.5 ms / 21 ms` 每次采样） |
+| 主帧全链 readback golden / 跨后端多适配器 P50-P95-P99 / realtime↔PT 图像 parity | 仍开放 |
+| 介质不看 GI 与折射阴影、完整 MaterialX、GPU 编译调度接入消费方 | 仍开放 |
+| 图视图删除层、目录级原子发布、release 成本复核、按权剪枝 | 仍开放 |
 
 ## 18.32 2026-12-31 裁决更新（截至 L30）
 

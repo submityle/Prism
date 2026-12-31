@@ -4835,3 +4835,25 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 * 数字全部来自未优化 test profile（`CARGO_PROFILE_TEST_DEBUG=0` 只去掉调试信息，不改优化等级），因此门禁上界放得很宽，只抓量级退化。
 * 本轮没有改任何求值逻辑，只加了仪器与看门测试；`8^N` 展开是既有设计（§17.7.49.5 已记录），这里首次给出实测。
 * 光谱模式的 `2×` 与“每界面 4 次标量 Airy”的预期一致，说明该开销来自采样次数而不是额外分配。
+
+## 8.97 2026-12-31 L35 薄膜界面的多次散射增益逐通道化
+
+8.97.1 结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_render_material --lib` | **1158 passed / 0 failed** |
+| `cargo test -p prism_render_shading --lib layered` | **81 passed / 0 failed / 3 ignored** |
+| 无膜栈字节 pin | `19799 / 26953 / 34022 B` 不变（`layer_ol_df` 仍是标量数组） |
+| 有膜栈字节 pin | `20250 / 27452 / 34590 B`（原 `19777 / 26937 / 34033`，`+473 / +515 / +557`） |
+| `filmed_interfaces_tint_the_hemisphere_tables_that_feed_the_gain` | 裸层三通道 `to_bits` 全等；两种膜的 `diffuse_reflectance` / `return_factor` 通道极差 `> 1e-3` |
+| 有膜 slab 解析对拍（`internal_return_film`） | 改前偏低 1.6–1.8%（`0.12737 vs 0.12970`、`0.12567 vs 0.12765`），改后 5e-3 判据通过 |
+| `zero_thickness_film_matches_the_bare_interface` | 通过（证明求积侧 `eta` 配对正确） |
+| GPU 对拍 `physical_gpu_filmed_layers_match_cpu_interference_response` | **未跑**：`pkg/prism_render_app` 的 `text/unit/gi_incident_lighting.rs`、`src/lighting_trace_gpu.rs` 被同仓其它会话改坏，编不过 |
+
+8.97.2 说明
+
+* 三通道求积的切换条件是“栈里任一层有膜”，因此薄膜栈整段求积变成 `vec3<f32>`；无膜栈的文本与字节完全没有变动，pin 测试继续守着这条边界。
+* 求积侧的膜反射率用绝对折射率对 `(eta*incident, incident)`，即从层内看向层外；薄膜无损耗，反射率互易，因此与方向瓣侧（从外看内）一致。`zero_thickness_film_matches_the_bare_interface` 是这条配对的回归哨兵。
+* 光谱模式刻意保留三通道求积上色：32 步求积 × 4 波长的代价与二阶色差不成比例，测试把“每个有膜界面恰一次三通道求值”钉住，防止例外扩散。
+* 有膜 slab 的两条解析对拍原先用裸 Fresnel 的内部回返积分预测多次散射分母，属于同一条近似；本轮把它们升级成 `internal_return_film`，判据不变（5e-3）。
