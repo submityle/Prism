@@ -161,6 +161,8 @@ mod io_adapter;
 mod io_preempt;
 #[cfg(feature = "nav_host")]
 mod nav_host;
+#[cfg(feature = "nav_host")]
+mod nav_stream_bridge;
 #[cfg(feature = "tasks")]
 mod priority_cell_io;
 #[cfg(feature = "proxy_host")]
@@ -186,6 +188,22 @@ pub use nav_host::{
     NAV_HOST_LEG_SEGMENT_BYTES, NAV_HOST_NODE_BYTES, NAV_HOST_NODE_WORK,
     NAV_HOST_RESAMPLE_PROBE_WORK, NAV_HOST_SEAM_PAIR_BYTES, NAV_HOST_SEAM_PORT_WORK,
     NAV_HOST_VERSION,
+};
+#[cfg(all(feature = "nav_host", feature = "streaming_tick"))]
+pub use nav_stream_bridge::{
+    nav_stream_block, nav_stream_class_of_lane, nav_stream_dimension, nav_stream_events,
+    nav_stream_lane, nav_stream_observe, nav_stream_phases_intact,
+};
+#[cfg(feature = "nav_host")]
+pub use nav_stream_bridge::{
+    nav_stream_sector, nav_stream_tile, NavStreamBlock, NavStreamBridge, NavStreamBridgeConfig,
+    NavStreamBridgeError, NavStreamBridgeState, NavStreamBridgeStats, NavStreamConvergence,
+    NavStreamDemandSet, NavStreamEvent, NavStreamFailure, NavStreamFailureRecord,
+    NavStreamInjection, NavStreamLoad, NavStreamLoadState, NavStreamMount, NavStreamMounted,
+    NavStreamObservation, NavStreamPriority, NavStreamRefusal, NavStreamTickInput,
+    NavStreamWorkDimension, NAV_STREAM_BRIDGE_VERSION, NAV_STREAM_DEFAULT_DEADLINE_TICKS,
+    NAV_STREAM_DEFAULT_MAX_ATTEMPTS, NAV_STREAM_DEFAULT_MAX_FAILURES, NAV_STREAM_DEFAULT_MAX_TILES,
+    NAV_STREAM_DEFAULT_MOUNTS_PER_TICK, NAV_STREAM_DEFAULT_NEAR_RADIUS, NAV_STREAM_PRIORITY_STEP,
 };
 #[cfg(all(feature = "streaming_tick", feature = "scene_templates"))]
 mod session;
@@ -220,6 +238,12 @@ mod io_preempt_tests;
 #[cfg(all(test, feature = "nav_host"))]
 #[path = "../text/unit/nav_host.rs"]
 mod nav_host_tests;
+#[cfg(all(test, feature = "nav_host"))]
+#[path = "../text/unit/nav_stream_bridge.rs"]
+mod nav_stream_bridge_tests;
+#[cfg(all(test, feature = "nav_host", feature = "streaming_tick"))]
+#[path = "../text/unit/nav_stream_bridge_tick.rs"]
+mod nav_stream_bridge_tick_tests;
 #[cfg(all(test, feature = "tasks"))]
 mod priority_cell_io_tests;
 #[cfg(all(test, feature = "proxy_host"))]

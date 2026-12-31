@@ -127,7 +127,7 @@ NavLegCacheStats::{hits, misses, rejected, entries, bytes, evicted, hit_rate_per
 - 搜索途中遇到「已注册但无网格」的邻居 → 记入 needs 并继续搜其他邻居；
 - 遇到「未注册」tile → 视为窗口外静默跳过（loader 对它没有义务，也不计入缓存统计）。
 
-需求按 tile 记录为 `NavTileDemand { seq, requests, satisfied }`：`seq` 首次分配，重复请求只 `requests += 1`，记录条数不变（`demands().len()` 恒为 1）；`pending_demands()` 按 `TileKey` 排序给出仍缺网格的 tile，供上层一个 streaming tick 批量装载。
+需求按 tile 记录为 `NavTileDemand { seq, requests, satisfied }`：`seq` 首次分配，重复请求只 `requests += 1`，记录条数不变（`demands().len()` 恒为 1）；`pending_demands()` 按 `TileKey` 排序给出仍缺网格的 tile，供上层一个 streaming tick 批量装载。「缺 tile → 流式 demand」这一段由 `nav_stream_bridge` 接上：映射、优先级、收敛界与失败回传见 `pkg/prism_world_runtime/docs/nav_stream_bridge_zh.md`（feature `nav_host`，只增不改）。
 
 重试入口 `retry(request, demanded)`：先校验 `demanded` 全部有网格（缺 → `DemandPending { missing }`，零改动；空 → `DemandEmpty`），再走一次完整 `query`；成功时把对应 demand 标 `satisfied`（幂等，不重复计数、不改 `seq`）。
 
