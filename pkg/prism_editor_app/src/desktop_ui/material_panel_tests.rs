@@ -1066,7 +1066,8 @@ fn material_panel_edit_fields_commit_through_focus_and_enter() {
 // ---------------------------------------------------------------------------
 
 use super::material_panel::{
-    read_published_package, MaterialPublishOutcome, OPEN_PACKAGE_KEY,
+    read_published_package, MaterialPublishOutcome, OPEN_PACKAGE_KEY, PRESETS_KEY,
+    PUBLISH_KEY, REPORT_KEY,
 };
 use prism_render_material_authoring::compile_report::{CompileObservation, CompileResource};
 use prism_render_material_authoring::LayerStackPublishRejection;
@@ -2328,6 +2329,23 @@ fn material_panel_view_buttons_are_reachable_at_900px() {
             (hit.rect.top() - toolbar_top).abs() < 1.0,
             "{} moved off the toolbar row",
             view.action_key()
+        );
+    }
+    // The package opener shares the toolbar row with publish/report/presets, so
+    // adding it cannot have pushed any body row down.
+    for key in [PUBLISH_KEY, REPORT_KEY, PRESETS_KEY, OPEN_PACKAGE_KEY] {
+        let hit = ui
+            .hits
+            .iter()
+            .find(|hit| hit.target == key)
+            .unwrap_or_else(|| panic!("missing hit box for {key}"));
+        assert!(
+            hit.rect.size.width > 0.0 && hit.rect.size.height > 0.0,
+            "{key} is not clickable at 900px"
+        );
+        assert!(
+            (hit.rect.top() - toolbar_top).abs() < 1.0,
+            "{key} moved off the toolbar row"
         );
     }
     click(&mut ui, "material:view:graph");

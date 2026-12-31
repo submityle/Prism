@@ -40,12 +40,12 @@ const REDO_KEY: &str = "material:redo";
 const SAVE_KEY: &str = "material:save";
 const SAVE_XML_KEY: &str = "material:save-xml";
 const VALIDATE_KEY: &str = "material:validate";
-const PUBLISH_KEY: &str = "material:publish";
+pub(crate) const PUBLISH_KEY: &str = "material:publish";
 /// Action key that writes a one-line asset report into the panel status.
-const REPORT_KEY: &str = "material:report";
+pub(crate) const REPORT_KEY: &str = "material:report";
 /// Action key that prints the shipped preset catalogue, read from the same
 /// manifest external pipelines consume.
-const PRESETS_KEY: &str = "material:presets";
+pub(crate) const PRESETS_KEY: &str = "material:presets";
 /// Action keys selecting the panel's body projection. The views are
 /// presentation state only: switching never edits the document.
 const VIEW_LAYERS_KEY: &str = "material:view:layers";
@@ -2061,6 +2061,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             (PUBLISH_KEY, "Publish", 80.0),
             (REPORT_KEY, "Report", 80.0),
             (PRESETS_KEY, "Presets", 80.0),
+            (OPEN_PACKAGE_KEY, "Open", 64.0),
         ] {
             toolbar = toolbar.child(button(key, label, width));
             bindings.push((key.to_owned(), UiTrigger::Activate));
