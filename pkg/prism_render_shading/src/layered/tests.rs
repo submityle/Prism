@@ -3182,23 +3182,22 @@ fn medium_reflection_lobe_is_energy_bounded_and_reciprocal() {
             0.0,
             1.0,
         );
-        assert_eq!(lobe.to_bits(), 0.0f32.to_bits());
+        assert_eq!(lobe, [0.0f32; 3]);
     }
     // Back-facing geometry contributes nothing from either endpoint.
     let back_light = [0.0f32, 0.0, -1.0];
     let back_view = [0.0f32, 0.0, -1.0];
     assert_eq!(
-        super::interface_medium_reflection_beam(normal, view, back_light, 1.4, [0.1; 3], 0.8, 1.0)
-            .to_bits(),
-        0.0f32.to_bits()
+        super::interface_medium_reflection_beam(normal, view, back_light, 1.4, [0.1; 3], 0.8, 1.0),
+        [0.0f32; 3]
     );
     assert_eq!(
-        super::interface_medium_reflection_beam(normal, back_view, light, 1.4, [0.1; 3], 0.8, 1.0)
-            .to_bits(),
-        0.0f32.to_bits()
+        super::interface_medium_reflection_beam(normal, back_view, light, 1.4, [0.1; 3], 0.8, 1.0),
+        [0.0f32; 3]
     );
     // Reciprocity of the BRDF: the mount is `BRDF * cos(light, n)`, so swapping
-    // view and light must scale the response by the ratio of the two cosines.
+    // view and light must scale the response by the ratio of the two cosines,
+    // channel by channel.
     for &albedo in &[0.5f32, 0.8] {
         for &tau in &[1.0f32, 5.0] {
             let scattering = albedo * tau;
@@ -3221,16 +3220,67 @@ fn medium_reflection_lobe_is_energy_bounded_and_reciprocal() {
                 scattering,
                 1.0,
             );
-            assert!(forward >= 0.0 && forward < 1.0, "a={albedo} tau={tau} lobe={forward}");
-            assert!(swapped >= 0.0 && swapped < 1.0, "a={albedo} tau={tau} lobe={swapped}");
-            let forward_brdf = forward / cos_l;
-            let swapped_brdf = swapped / cos_v;
-            let scale = forward_brdf.abs().max(swapped_brdf.abs()).max(1.0e-12);
-            assert!(
-                (forward_brdf - swapped_brdf).abs() <= 1.0e-5 * scale,
-                "a={albedo} tau={tau} brdf={forward_brdf} swapped={swapped_brdf}"
-            );
+            for channel in 0..3 {
+                let lobe = forward[channel];
+                assert!(
+                    lobe >= 0.0 && lobe < 1.0,
+                    "a={albedo} tau={tau} c={channel} lobe={lobe}"
+                );
+                let forward_brdf = forward[channel] / cos_l;
+                let swapped_brdf = swapped[channel] / cos_v;
+                let scale = forward_brdf.abs().max(swapped_brdf.abs()).max(1.0e-12);
+                assert!(
+                    (forward_brdf - swapped_brdf).abs() <= 1.0e-5 * scale,
+                    "a={albedo} tau={tau} c={channel} brdf={forward_brdf} swapped={swapped_brdf}"
+                );
+            }
         }
+    }
+}
+
+#[test]
+fn medium_reflection_lobe_carries_the_chromatic_reflectance() {
+    let normal = [0.0f32, 0.0, 1.0];
+    let view = [0.0f32, 0.6, 0.8];
+    let light = [0.8f32, 0.0, 0.6];
+    // A grey medium has to answer with the same number in every channel, bit
+    // for bit: the three-flux pair is evaluated per channel but the inputs are
+    // identical, so nothing may drift between them.
+    let grey = super::interface_medium_reflection_beam(
+        normal,
+        view,
+        light,
+        1.4,
+        [0.4; 3],
+        1.2,
+        1.0,
+    );
+    assert_eq!(grey[0].to_bits(), grey[1].to_bits());
+    assert_eq!(grey[1].to_bits(), grey[2].to_bits());
+    assert!(grey[0] > 0.0);
+    // Chromatic absorption: the low-absorbing channel keeps the larger slab
+    // albedo, so its reflectance outlet is the brighter one. Averaging the
+    // three (what the lobe used to do) threw this ordering away.
+    let chromatic = super::interface_medium_reflection_beam(
+        normal,
+        view,
+        light,
+        1.4,
+        [0.2, 2.0, 6.0],
+        1.2,
+        1.0,
+    );
+    assert!(
+        chromatic[0] > chromatic[1] && chromatic[1] > chromatic[2],
+        "channel order lost: {chromatic:?}"
+    );
+    let mean = (chromatic[0] + chromatic[1] + chromatic[2]) / 3.0;
+    assert!(
+        (chromatic[0] - chromatic[2]).abs() > 0.1 * mean,
+        "the chromatic spread is too small to be observable: {chromatic:?}"
+    );
+    for channel in 0..3 {
+        assert!(chromatic[channel] >= 0.0 && chromatic[channel] < 1.0);
     }
 }
 

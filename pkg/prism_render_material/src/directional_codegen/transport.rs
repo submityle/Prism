@@ -1238,26 +1238,45 @@ impl<'a> DagEmitter<'a> {
                 // historical sheen sum (`((layer_rr{id}+layer_fibre{id})*
                 // layer_light.visibility)`), so a scattering-free body is
                 // byte-identical.
-                let mut reflection_terms: Vec<String> = Vec::new();
+                // Terms are tagged with their width: a filmed interface makes
+                // the mirror lobe per channel, and the medium lobe is per
+                // channel by construction, so a scattering *or* filmed layer
+                // sums `vec3<f32>` and every scalar term has to be broadcast to
+                // match. A stack with neither stays scalar and byte-identical.
+                let mut reflection_terms: Vec<(String, bool)> = Vec::new();
                 if layer.rough_capable {
-                    reflection_terms.push(match layer.sheen {
-                        Some(_) => format!("layer_rr{id}+layer_fibre{id}"),
-                        None => format!("layer_rr{id}"),
-                    });
+                    reflection_terms.push((
+                        match layer.sheen {
+                            Some(_) => format!("layer_rr{id}+layer_fibre{id}"),
+                            None => format!("layer_rr{id}"),
+                        },
+                        layer.film,
+                    ));
                 }
                 if let Some(medium) = &medium_reflection {
-                    reflection_terms.push(medium.clone());
+                    reflection_terms.push((medium.clone(), true));
                 }
-                let reflection = match reflection_terms.len() {
+                let wide = reflection_terms.iter().any(|(_, is_vector)| *is_vector);
+                let rendered: Vec<String> = reflection_terms
+                    .iter()
+                    .map(|(term, is_vector)| {
+                        if wide && !*is_vector {
+                            format!("vec3<f32>({term})")
+                        } else {
+                            term.clone()
+                        }
+                    })
+                    .collect();
+                let reflection = match rendered.len() {
                     0 => None,
                     1 => Some(format!(
                         "layer_beam{top}*layer_beam{top}*layer_light.illuminance*({}*layer_light.visibility)",
-                        reflection_terms[0],
+                        rendered[0],
                         top = layer.top
                     )),
                     _ => Some(format!(
                         "layer_beam{top}*layer_beam{top}*layer_light.illuminance*(({})*layer_light.visibility)",
-                        reflection_terms.join("+"),
+                        rendered.join("+"),
                         top = layer.top
                     )),
                 };

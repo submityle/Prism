@@ -478,16 +478,23 @@ fn prism_layer_medium_beam_twice(absorption: vec3<f32>, scattering: f32, thickne
         prism_layer_medium_two_flux_channel(absorption.z, scattering, thickness, cosine, true).x
     );
 }
-fn prism_layer_medium_reflection(normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32) -> f32 {
+fn prism_layer_medium_reflection(normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, eta: f32, absorption: vec3<f32>, scattering: f32, thickness: f32) -> vec3<f32> {
     let entry_cos_v = dot(view, normal);
     let entry_cos_l = dot(light, normal);
-    if !(entry_cos_v > 0.0) || !(entry_cos_l > 0.0) || !(scattering > 0.0) || !prism_optical_finite(scattering) { return 0.0; }
-    if !(eta > 0.0) || !prism_optical_finite(eta) || !prism_optical_finite(thickness) { return 0.0; }
+    if !(entry_cos_v > 0.0) || !(entry_cos_l > 0.0) || !(scattering > 0.0) || !prism_optical_finite(scattering) { return vec3<f32>(0.0); }
+    if !(eta > 0.0) || !prism_optical_finite(eta) || !prism_optical_finite(thickness) { return vec3<f32>(0.0); }
     let entry_cosine = max(sqrt(max(entry_cos_v * entry_cos_l, 0.0)), 1.0e-4);
-    let entry_r = prism_layer_medium_two_flux(absorption, scattering, thickness, entry_cosine, false).y;
-    let entry_tv = prism_layer_interface_beam(entry_cos_v, eta, vec3<f32>(0.0), 0.0).x;
-    let entry_tl = prism_layer_interface_beam(entry_cos_l, eta, vec3<f32>(0.0), 0.0).x;
-    let entry_lobe = entry_r * (entry_cos_l / 3.141592653589793) * entry_tv * entry_tl;
+    let entry_scale = (entry_cos_l / 3.141592653589793)
+        * prism_layer_interface_beam(entry_cos_v, eta, vec3<f32>(0.0), 0.0).x
+        * prism_layer_interface_beam(entry_cos_l, eta, vec3<f32>(0.0), 0.0).x;
+    return vec3<f32>(
+        medium_reflection_channel(absorption.x, scattering, thickness, entry_cosine, entry_scale),
+        medium_reflection_channel(absorption.y, scattering, thickness, entry_cosine, entry_scale),
+        medium_reflection_channel(absorption.z, scattering, thickness, entry_cosine, entry_scale)
+    );
+}
+fn medium_reflection_channel(sigma_a: f32, scattering: f32, thickness: f32, cosine: f32, scale: f32) -> f32 {
+    let entry_lobe = prism_layer_medium_two_flux_channel(sigma_a, scattering, thickness, cosine, false).y * scale;
     if !prism_optical_finite(entry_lobe) { return 0.0; }
     return max(entry_lobe, 0.0);
 }
@@ -732,6 +739,7 @@ fn layered_primitives_filter_helper_matches_the_codegen_stub() {
         "prism_layer_medium_two_flux",
         "prism_layer_medium_two_flux_channel",
         "prism_layer_medium_reflection",
+        "medium_reflection_channel",
         "prism_layer_interface_beam_scatter",
         "prism_layer_map_interface_scatter",
         "prism_layer_film_beam_scatter",

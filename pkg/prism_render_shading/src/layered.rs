@@ -1513,11 +1513,13 @@ impl CompiledLayeredResponse {
                                     scattering,
                                     thickness,
                                 );
-                                if response > 0.0 {
+                                if response.iter().any(|channel| *channel > 0.0) {
                                     let beam = mul(top.beam_in, top.beam_out);
-                                    let scale = response * light_sample.visibility;
                                     let reflected = core::array::from_fn(|channel: usize| {
-                                        beam[channel] * light_sample.illuminance[channel] * scale
+                                        beam[channel]
+                                            * light_sample.illuminance[channel]
+                                            * response[channel]
+                                            * light_sample.visibility
                                     });
                                     direct = add(direct, reflected);
                                 }
@@ -2807,20 +2809,21 @@ fn interface_sheen_beam(
 /// reflectance share has nowhere to go and a scattering medium reads
 /// implausibly dark in reflection.
 ///
-/// The slab answer is per channel but the lobe is a scalar: the three
-/// reflectances are averaged arithmetically, which is exact for a grey medium
-/// and is the only choice that keeps the lobe reciprocal. The slab cosine is
-/// likewise the geometric mean `sqrt(cos_v * cos_l)` of the two path cosines
-/// rather than `cos_v`: the lobe must be symmetric in `(view, light)` (with the
-/// `cos_l` of the `BRDF * cos_l` convention divided out), and it still equals
-/// the true cosine at normal incidence and whenever `view == light`.
+/// The lobe is per channel: a medium whose absorption is chromatic reflects a
+/// different amount in each channel, and averaging the three used to throw that
+/// away. The slab cosine is the geometric mean `sqrt(cos_v * cos_l)` of the two
+/// path cosines rather than `cos_v`: the lobe must be symmetric in
+/// `(view, light)` (with the `cos_l` of the `BRDF * cos_l` convention divided
+/// out), and it still equals the true cosine at normal incidence and whenever
+/// `view == light`.
 ///
 /// Fresnel transmission of both interface crossings is folded in as
 /// `t_v * t_l` from [`interface_beam`] with no medium inside, so the lobe is
 /// bounded: `R <= 1`, `cos_l / PI <= 1 / PI` and `t_v * t_l <= 1` give a
-/// response below `1 / PI`. Non-positive cosines, a non-positive or non-finite
-/// scattering coefficient or IOR, and any non-finite product return zero. This
-/// is the CPU mirror of `prism_layer_medium_reflection`.
+/// response below `1 / PI` in every channel. Non-positive cosines, a
+/// non-positive or non-finite scattering coefficient or IOR, and any non-finite
+/// product return zero. This is the CPU mirror of
+/// `prism_layer_medium_reflection`.
 fn interface_medium_reflection_beam(
     normal: [f32; 3],
     view: [f32; 3],
@@ -2829,28 +2832,30 @@ fn interface_medium_reflection_beam(
     absorption: [f32; 3],
     scattering: f32,
     thickness: f32,
-) -> f32 {
+) -> [f32; 3] {
     let cos_v = dot(view, normal);
     let cos_l = dot(light, normal);
     if !(cos_v > 0.0) || !(cos_l > 0.0) || !(scattering > 0.0) || !scattering.is_finite() {
-        return 0.0;
+        return [0.0; 3];
     }
     if !(eta > 0.0) || !eta.is_finite() || !thickness.is_finite() {
-        return 0.0;
+        return [0.0; 3];
     }
     let cosine = (cos_v * cos_l).max(0.0).sqrt().max(1.0e-4);
     let (_, reflect) = medium_two_flux(absorption, scattering, thickness, cosine, false);
-    let reflectance = (reflect[0] + reflect[1] + reflect[2]) / 3.0;
     // No medium inside either brick: this is the bare Fresnel transmission of
     // the two crossings, and with zero absorption the thickness drops out.
     let t_v = interface_beam(cos_v, eta, [0.0; 3], 0.0, 0.0)[0];
     let t_l = interface_beam(cos_l, eta, [0.0; 3], 0.0, 0.0)[0];
-    let lobe = reflectance * (cos_l / core::f32::consts::PI) * t_v * t_l;
-    if lobe.is_finite() {
-        lobe.max(0.0)
-    } else {
-        0.0
-    }
+    let scale = (cos_l / core::f32::consts::PI) * t_v * t_l;
+    core::array::from_fn(|channel| {
+        let lobe = reflect[channel] * scale;
+        if lobe.is_finite() {
+            lobe.max(0.0)
+        } else {
+            0.0
+        }
+    })
 }
 
 /// Unpolarized continuous reflection lobe response, per channel because a film
