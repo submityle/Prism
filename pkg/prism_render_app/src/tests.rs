@@ -10270,13 +10270,15 @@ fn physical_gpu_gi_hit_loses_its_directional_light_to_the_cascade_the_camera_pic
     let receiver = prism_math::Vec3::new(0.0, 0.0, -1.0);
     let distance = (receiver - prism_math::Vec3::new(CAMERA_POSITION[0], CAMERA_POSITION[1], CAMERA_POSITION[2]))
         .length();
-    // The composite's own selection, reproduced: keep scanning and let the last
-    // enabled cascade whose far split still contains the receiver win.
+    // The composite's own selection, reproduced: stop at the first enabled
+    // cascade whose far split still contains the receiver, i.e. the tightest map
+    // fitted for this distance.
     let mut chosen: Option<usize> = None;
     for index in 0..uniforms.cascade_count as usize {
         let candidate = uniforms.cascades[index];
         if candidate.enabled > 0.5 && distance <= candidate.split_far {
             chosen = Some(index);
+            break;
         }
     }
     let chosen = chosen.unwrap_or_else(|| {
@@ -10286,6 +10288,22 @@ fn physical_gpu_gi_hit_loses_its_directional_light_to_the_cascade_the_camera_pic
         )
     });
     let slot = uniforms.cascades[chosen];
+    // The selection has to be the *tight* one: the receiver fits this cascade and
+    // does not fit any cascade below it, so a run that resolved to the widest
+    // resident map (the old, non-breaking loop) fails here instead of quietly
+    // shading the hit out of the coarsest texels.
+    assert!(
+        distance <= slot.split_far,
+        "the receiver must fit the resolved cascade: distance {distance}, split_far {}",
+        slot.split_far
+    );
+    if chosen > 0 {
+        assert!(
+            distance > uniforms.cascades[chosen - 1].split_far,
+            "cascade {chosen} was not the tightest fit: distance {distance}, tighter split_far {}",
+            uniforms.cascades[chosen - 1].split_far
+        );
+    }
     let caster_layer = slot.layer_base as u32 + chosen as u32;
     assert!(
         shadow_plan.layer_count > caster_layer,
@@ -10522,8 +10540,9 @@ fn physical_gpu_gi_hit_loses_its_directional_light_to_the_cascade_the_camera_pic
             })
     };
     eprintln!(
-        "GI lane (cascade atlas, cascade {chosen} of {} at layer {caster_layer}, caster depth {caster_depth}, receiver depth {}): unshadowed {:?} digest {:#018x}, no-camera {:?} digest {:#018x}, caster {:?} digest {:#018x}, cleared {:?} digest {:#018x}",
+        "GI lane (cascade atlas, cascade {chosen} of {} at layer {caster_layer} of layer_base {}, caster depth {caster_depth}, receiver depth {}): unshadowed {:?} digest {:#018x}, no-camera {:?} digest {:#018x}, caster {:?} digest {:#018x}, cleared {:?} digest {:#018x}",
         uniforms.cascade_count,
+        slot.layer_base,
         hit.z,
         &baseline[..4],
         digest(baseline),

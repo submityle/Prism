@@ -9580,8 +9580,8 @@ mod shadow_suffix_tests {
             "the shader must size the shadow block with the host's own word count ({sizing})"
         );
         assert!(
-            source.contains("(flags&0xfffffffeu)!=0u"),
-            "every flag bit above bit 0 stays reserved and must be rejected"
+            source.contains("(flags&0xfffffffcu)!=0u"),
+            "bit 0 (shadow block) and bit 1 (camera block) are announced; every bit above them stays reserved"
         );
         assert!(
             source.contains("words-base<24u+dc*8u+pc*20u+ac*28u+block_words"),

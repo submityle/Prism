@@ -2466,10 +2466,17 @@ fn shadow_visibility(
     let distance = length(world_position - camera_position);
     let base = light_index * 4u;
     var chosen: i32 = -1;
+    // The first cascade that still contains the receiver wins: a set's splits
+    // ascend with distance, so that cascade is the tightest resident map, and it
+    // is the one whose texel density was fitted for this distance. Scanning past
+    // the first match used to leave the *last* match in `chosen`, which on an
+    // ascending ladder is the widest cascade of the set, so a receiver near the
+    // camera sampled the coarsest map and the tighter cascades were never read.
     for (var index = 0u; index < shadow_uniforms.cascade_count; index += 1u) {
         let candidate = shadow_uniforms.cascades[base + index];
         if (candidate.enabled > 0.5 && distance <= candidate.split_far) {
             chosen = i32(index);
+            break;
         }
     }
     if (chosen < 0) {

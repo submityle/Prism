@@ -851,7 +851,9 @@ fn the_shader_and_the_composite_share_one_cascade_band_layout() {
     assert!(shader_text("let layer=i32(layer_base)+chosen;"));
     // The selection loop keeps scanning after a candidate matches, so the
     // tightest cascade that contains the receiver wins.
-    assert!(shader_text("if enabled>0.5&&distance<=split_far {chosen=i32(index);}"));
+    // The composite and the shader both stop at the first containing cascade;
+    // scanning past it used to leave the widest slot of the set in `chosen`.
+    assert!(shader_text("if enabled>0.5&&distance<=split_far {chosen=i32(index);break;}"));
     assert!(shader_text("let distance=length(world_position-native_camera_view.position);"));
 }
 
@@ -966,6 +968,26 @@ fn descending_ladder(mut frame: DirectionalFrame) -> DirectionalFrame {
 
 /// The shader's `native_incident_shadow_directional_visibility`, gate for gate.
 #[allow(clippy::too_many_arguments)]
+// The composite's cascade selection on its own: the first enabled slot, in
+// publication order, whose `split_far` still contains the receiver. On the
+// producer's ascending ladder that is the tightest map fitted for this distance;
+// it stays "first match" rather than "smallest split" because that is the rule
+// the law lives by, and a widest-first ladder is what tells the two apart.
+fn resolved_cascade(uniforms: &[u32], light_index: u32, distance: f32) -> Option<usize> {
+    if uniforms[1] == 0 || light_index >= uniforms[0] {
+        return None;
+    }
+    let published = uniforms[1].min(CASCADE_COUNT as u32);
+    let set = light_index as usize * CASCADE_COUNT;
+    for index in 0..published as usize {
+        let slot = set + index;
+        if cascade_field(uniforms, slot, 5) > 0.5 && distance <= cascade_field(uniforms, slot, 1) {
+            return Some(index);
+        }
+    }
+    None
+}
+
 fn directional_visibility(
     atlas: &MirrorAtlas,
     uniforms: &[u32],
@@ -996,16 +1018,10 @@ fn directional_visibility(
         return 1.0;
     }
     let distance = (world - camera_position).length();
-    let published = cascade_count.min(CASCADE_COUNT as u32);
+    let Some(chosen) = resolved_cascade(uniforms, light_index, distance) else {
+        return 1.0;
+    };
     let set = light_index as usize * CASCADE_COUNT;
-    let mut chosen: Option<usize> = None;
-    for index in 0..published as usize {
-        let slot = set + index;
-        if cascade_field(uniforms, slot, 5) > 0.5 && distance <= cascade_field(uniforms, slot, 1) {
-            chosen = Some(index);
-        }
-    }
-    let Some(chosen) = chosen else { return 1.0 };
     let slot = set + chosen;
     let offset_position = if uniforms[3] & FLAG_NORMAL_OFFSET == 0 {
         world
@@ -1062,35 +1078,50 @@ fn directional_visibility_in(
 }
 
 #[test]
-fn a_directional_hit_shadows_through_the_cascade_the_composite_picks() {
+fn a_directional_hit_shadows_through_the_tightest_cascade_that_contains_it() {
     let frame = directional_frame();
-    // The producer writes an ascending ladder and the composite's loop keeps
-    // scanning, so the *widest* enabled cascade that still contains the receiver
-    // is the one sampled: a receiver 12 units out resolves to set 1's cascade 3,
-    // i.e. atlas layer 7 and matrix 7.
+    // The producer writes an ascending ladder and the composite stops at the
+    // first cascade whose split still contains the receiver, so a receiver 12
+    // units out resolves to set 1's cascade 1 (splits 10/20/30/40): atlas layer
+    // 5, matrix 5. Cascade 0 is only 10 units wide and cannot hold it. The loop
+    // used to keep scanning and land on cascade 3, the widest slot of the set.
     let mut atlas = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
-    atlas.fill_layer(7, caster_depth(12.0, 3));
+    atlas.fill_layer(5, caster_depth(12.0, 1));
     assert_eq!(
         directional_visibility_in(&frame, &atlas, 1, 12.0),
         0.0,
         "a caster in the resolved cascade shadows the hit"
     );
     let reads = atlas.take_layer_reads();
-    assert_eq!(reads[7], 9, "the 3x3 kernel reads the resolved cascade's layer");
-    assert_eq!(reads[4] + reads[5] + reads[6], 0, "no tighter cascade was consulted");
+    assert_eq!(reads[5], 9, "the 3x3 kernel reads the resolved cascade's layer");
+    assert_eq!(reads[4], 0, "the tighter cascade cannot hold the receiver");
+    assert_eq!(reads[6] + reads[7], 0, "no wider cascade was consulted");
 
-    // A farther receiver inside the same widest split resolves to the same
-    // cascade — the caster two units in front of the near receiver is still in
-    // front of it.
-    assert_eq!(directional_visibility_in(&frame, &atlas, 1, 22.0), 0.0);
-    assert_eq!(atlas.take_layer_reads()[7], 9);
+    // The next band up is where a farther receiver belongs: 22 units out resolves
+    // to cascade 2 (layer 6), and a caster stored for cascade 1 says nothing
+    // about it.
+    let mut farther = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    farther.fill_layer(6, caster_depth(22.0, 2));
+    assert_eq!(directional_visibility_in(&frame, &farther, 1, 22.0), 0.0);
+    assert_eq!(farther.take_layer_reads()[6], 9);
+    assert_eq!(directional_visibility_in(&frame, &atlas, 1, 22.0), 1.0);
+    let reads = atlas.take_layer_reads();
+    assert_eq!(reads[6], 9, "22 units out samples cascade 2, not cascade 1");
+    assert_eq!(reads[5], 0);
+
+    // The nearest band is cascade 0: 5 units out is inside its 10 unit split and
+    // in no tighter slot of the set.
+    let mut nearest = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    nearest.fill_layer(4, caster_depth(5.0, 0));
+    assert_eq!(directional_visibility_in(&frame, &nearest, 1, 5.0), 0.0);
+    assert_eq!(nearest.take_layer_reads()[4], 9);
 
     // Clearing the layer restores the light: the multiplier is the map's, and an
     // empty map is the identity.
     let mut cleared = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
-    cleared.fill_layer(7, 1.0);
+    cleared.fill_layer(5, 1.0);
     assert_eq!(directional_visibility_in(&frame, &cleared, 1, 12.0), 1.0);
-    assert_eq!(cleared.take_layer_reads()[7], 9);
+    assert_eq!(cleared.take_layer_reads()[5], 9);
 
     // A hit point behind the widest split is outside every cascade, so nothing
     // is sampled and the light is unchanged.
@@ -1100,50 +1131,103 @@ fn a_directional_hit_shadows_through_the_cascade_the_composite_picks() {
     assert_eq!(cold.take_reads(), 0, "past the last split: no texel is fetched");
 }
 
+// The tightness rule as a *structural* property rather than a table of numbers:
+// whatever the ladder holds, the resolved slot must contain the receiver and the
+// slot below it must not. A loop that kept scanning and left the last match in
+// `chosen` fails the second half at every distance but the widest one, which is
+// exactly the bug this rule replaced.
+#[test]
+fn the_selection_is_the_tightest_fit_not_the_last_match() {
+    let frame = directional_frame();
+    for step in 1..=36 {
+        let distance = step as f32 * 1.1;
+        let chosen = resolved_cascade(&frame.uniforms, 1, distance)
+            .unwrap_or_else(|| panic!("{distance} units out fits set 1's widest split"));
+        let slot = CASCADE_COUNT + chosen;
+        let far = cascade_field(&frame.uniforms, slot, 1);
+        assert!(
+            distance <= far,
+            "the resolved cascade must contain the receiver: {distance} > {far}"
+        );
+        if chosen > 0 {
+            let tighter = cascade_field(&frame.uniforms, slot - 1, 1);
+            assert!(
+                distance > tighter,
+                "{distance} units out would have fitted the tighter cascade {}",
+                chosen - 1
+            );
+        }
+    }
+    // Order semantics, not production behaviour. This ladder is published
+    // widest-first, so the first match *is* the widest slot and both receivers
+    // resolve to cascade 0 — that is the probe for "first in publication order".
+    // The producer's ladder ascends, where "first match" and "tightest fit" are
+    // the same rule; do not read this case as "the widest cascade is correct".
+    let reversed = descending_ladder(directional_frame());
+    assert_eq!(resolved_cascade(&reversed.uniforms, 1, 12.0), Some(0));
+    assert_eq!(resolved_cascade(&reversed.uniforms, 1, 22.0), Some(0));
+}
+
 #[test]
 fn the_cascade_edges_select_their_own_layer() {
-    // Two receivers, 22 and 12 units from the camera, and a ladder published
-    // widest-first so they resolve to *different* cascades: cascade 0 (layer 4,
-    // matrix 4) and cascade 1 (layer 5, matrix 5). Both orders are probed and
-    // the sampled layer is counted, so neither "always the first slot" nor
-    // "always the last slot" can pass.
-    let frame = descending_ladder(directional_frame());
+    // Two receivers, 12 and 22 units from the camera. On the producer's ascending
+    // ladder they resolve to *different* cascades — cascade 1 (layer 5, matrix 5)
+    // and cascade 2 (layer 6, matrix 6) — and the counters prove each sampled its
+    // own layer, so neither "always the first slot" nor "always the last slot"
+    // can pass.
+    let frame = directional_frame();
 
-    let mut wide = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
-    wide.fill_layer(4, caster_depth(22.0, 0));
-    assert_eq!(directional_visibility_in(&frame, &wide, 1, 22.0), 0.0);
-    assert_eq!(directional_visibility_in(&frame, &wide, 1, 12.0), 1.0);
-    let reads = wide.take_layer_reads();
-    assert_eq!(reads[4], 9, "the far receiver sampled cascade 0's layer");
+    let mut near = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    near.fill_layer(5, caster_depth(12.0, 1));
+    assert_eq!(directional_visibility_in(&frame, &near, 1, 12.0), 0.0);
+    assert_eq!(directional_visibility_in(&frame, &near, 1, 22.0), 1.0);
+    let reads = near.take_layer_reads();
     assert_eq!(reads[5], 9, "the near receiver sampled cascade 1's layer");
-    assert_eq!(reads[6] + reads[7], 0, "the wider-than-needed slots were not used");
+    assert_eq!(reads[6], 9, "the far receiver sampled cascade 2's layer");
+    assert_eq!(reads[4] + reads[7], 0, "no other slot of the set was used");
 
-    let mut tight = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
-    tight.fill_layer(5, caster_depth(12.0, 1));
-    assert_eq!(directional_visibility_in(&frame, &tight, 1, 12.0), 0.0);
-    assert_eq!(directional_visibility_in(&frame, &tight, 1, 22.0), 1.0);
-    let reads = tight.take_layer_reads();
+    let mut far = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    far.fill_layer(6, caster_depth(22.0, 2));
+    assert_eq!(directional_visibility_in(&frame, &far, 1, 22.0), 0.0);
+    assert_eq!(directional_visibility_in(&frame, &far, 1, 12.0), 1.0);
+    let reads = far.take_layer_reads();
+    assert_eq!(reads[6], 9);
     assert_eq!(reads[5], 9);
-    assert_eq!(reads[4], 9);
-    assert_eq!(reads[6] + reads[7], 0);
 
     // The first directional keeps its own set: it owns layers 0..4 and keeps the
-    // ascending ladder, so a receiver 12 units out resolves to its cascade 3 —
+    // ascending ladder, so 12 units out resolves to its cascade 3 (split 12) —
     // layer 3, matrix 3 — and nothing of the second set is touched.
     let mut first = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
     first.fill_layer(3, caster_depth(12.0, 3));
     assert_eq!(directional_visibility_in(&frame, &first, 0, 12.0), 0.0);
     let reads = first.take_layer_reads();
     assert_eq!(reads[3], 9, "the first set's cascade 3 is layer 3");
-    assert_eq!(reads[4], 0, "the second set was not reached");
-    assert_eq!(reads[5], 0);
+    assert_eq!(reads[4] + reads[5], 0, "the second set was not reached");
+
+    // A ladder published widest-first probes the *order* the loop obeys, not the
+    // production shape: 22 and 12 units out both resolve to cascade 0 (split 40),
+    // because the rule is "the first slot in publication order that contains the
+    // receiver", not "the slot with the smallest split". The producer publishes
+    // ascending splits, where the first match is the tightest fit; this case only
+    // exists so a minimum-split rewrite of the rule cannot pass unnoticed. The caster sits two units in front of the far
+    // receiver, so it only occludes that one; the near receiver still samples the
+    // same layer and keeps its light. A minimum-split rule would have put the
+    // nearer receiver on cascade 1's layer 5 and never touched layer 4 twice.
+    let reversed = descending_ladder(directional_frame());
+    let mut wide = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
+    wide.fill_layer(4, caster_depth(22.0, 0));
+    assert_eq!(directional_visibility_in(&reversed, &wide, 1, 22.0), 0.0);
+    assert_eq!(directional_visibility_in(&reversed, &wide, 1, 12.0), 1.0);
+    let reads = wide.take_layer_reads();
+    assert_eq!(reads[4], 18, "both receivers landed on the published-first slot");
+    assert_eq!(reads[5] + reads[6] + reads[7], 0);
 }
 
 #[test]
 fn every_directional_rejection_returns_before_the_atlas_is_read() {
     let frame = directional_frame();
     let mut atlas = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
-    atlas.fill_layer(7, caster_depth(12.0, 3));
+    atlas.fill_layer(5, caster_depth(12.0, 1));
 
     let probe = |atlas: &MirrorAtlas,
                  uniforms: &[u32],
@@ -1200,7 +1284,7 @@ fn every_directional_rejection_returns_before_the_atlas_is_read() {
     // whose layer is empty. The read counter still moves, so the refusal is the
     // map's and not a gate's.
     let mut narrowed = frame.clone();
-    narrowed.uniforms[CASCADE_WORD_BASE + (CASCADE_COUNT + 3) * SLOT_WORD_STRIDE + 5] =
+    narrowed.uniforms[CASCADE_WORD_BASE + (CASCADE_COUNT + 1) * SLOT_WORD_STRIDE + 5] =
         0.0_f32.to_bits();
     assert_eq!(probe(&atlas, &narrowed.uniforms, resolved, Some(CAMERA), 1, at), 1.0);
     assert_eq!(atlas.take_layer_reads()[6], 9, "the next enabled cascade was sampled");
@@ -1228,28 +1312,28 @@ fn the_normal_offset_gate_moves_the_sampled_position() {
     // which side of the caster the hit point is on. Both are inside the same
     // cascade, so the same layer is sampled either way.
     let frame = directional_frame();
-    let unbiased = project(receiver_at(12.0), cascade_matrix(7)).z;
-    let biased = project(receiver_at(12.0) + DIRECTIONAL_NORMAL * 1.5, cascade_matrix(7)).z;
+    let unbiased = project(receiver_at(12.0), cascade_matrix(5)).z;
+    let biased = project(receiver_at(12.0) + DIRECTIONAL_NORMAL * 1.5, cascade_matrix(5)).z;
     assert!(biased < unbiased, "the fixture must move the receiver toward the light");
     let mut atlas = MirrorAtlas::new(CASCADE_RESOLUTION, 8);
-    atlas.fill_layer(7, (unbiased + biased) * 0.5);
+    atlas.fill_layer(5, (unbiased + biased) * 0.5);
 
     // Gate closed: the offset word is ignored and the caster is in front.
     assert_eq!(directional_visibility_in(&frame, &atlas, 1, 12.0), 0.0);
-    assert_eq!(atlas.take_layer_reads()[7], 9);
+    assert_eq!(atlas.take_layer_reads()[5], 9);
 
     // Gate open with the slot's own bias: the receiver moves 1.5 units toward the
     // camera, projects shallower than the caster, and keeps its light.
     let mut offset = frame.uniforms.clone();
     offset[3] |= FLAG_NORMAL_OFFSET;
-    offset[CASCADE_WORD_BASE + (CASCADE_COUNT + 3) * SLOT_WORD_STRIDE + 4] = 1.5_f32.to_bits();
+    offset[CASCADE_WORD_BASE + (CASCADE_COUNT + 1) * SLOT_WORD_STRIDE + 4] = 1.5_f32.to_bits();
     let offset_frame = DirectionalFrame {
         uniforms: offset,
         matrices: frame.matrices.clone(),
     };
     assert_eq!(directional_visibility_in(&offset_frame, &atlas, 1, 12.0), 1.0);
     assert_eq!(
-        atlas.take_layer_reads()[7],
+        atlas.take_layer_reads()[5],
         9,
         "the same cascade's layer was sampled, only the reference moved"
     );

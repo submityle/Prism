@@ -1324,11 +1324,15 @@ fn native_incident_shadow_punctual_visibility(
 
 // The composite's directional visibility, evaluated at a hit point.
 //
-// `shadow_visibility` in `shadow/composite.rs` picks the *last* enabled cascade
-// whose `split_far` still covers the receiver's distance from the camera (the
-// loop does not break, so the tightest covering cascade wins), projects with the
-// matrix its binding names, biases by the slot's own depth bias and samples the
-// slot's layer. Every branch below is that function's branch, in its order.
+// `shadow_visibility` in `shadow/composite.rs` walks the set in published order
+// and stops at the *first* enabled cascade whose `split_far` still covers the
+// receiver's distance from the camera — on the producer's ascending ladder that
+// is the tightest resident map, the one fitted for this distance. It projects
+// with the matrix that slot names, biases by the slot's own depth bias and
+// samples `layer_base + cascade`. Every branch below is that function's branch,
+// in its order. The composite used to scan past the first match, which left the
+// *widest* cascade of the set selected and made this mirror wrong in the same
+// way; the loop here breaks for that reason and not for speed.
 fn native_incident_shadow_directional_visibility(
     light_index:u32,
     world_position:vec3<f32>,
@@ -1360,12 +1364,17 @@ fn native_incident_shadow_directional_visibility(
     // claims more than that is malformed and the surplus slots belong to another
     // light: reading them would shadow this light with a stranger's cascade.
     let published=min(cascade_count,NATIVE_SHADOW_CASCADES_PER_SET);
+    // The first cascade whose split still contains the receiver wins, matching
+    // `shadow_visibility` in `shadow/composite.rs`: ascending splits make that
+    // the tightest resident map, which is the one fitted for this distance. The
+    // composite used to keep scanning and land on the widest cascade of the set;
+    // the mirror copies the break so the two lanes cannot drift apart again.
     var chosen=-1;
     for (var index=0u;index<published;index+=1u) {
         let row=first+index*NATIVE_SHADOW_CASCADE_SLOT_WORDS;
         let enabled=native_incident_shadow_uniform_f32(row+NATIVE_SHADOW_CASCADE_ENABLED);
         let split_far=native_incident_shadow_uniform_f32(row+NATIVE_SHADOW_CASCADE_SPLIT_FAR);
-        if enabled>0.5&&distance<=split_far {chosen=i32(index);}
+        if enabled>0.5&&distance<=split_far {chosen=i32(index);break;}
     }
     if chosen<0 {return 1.0;}
     let row=first+u32(chosen)*NATIVE_SHADOW_CASCADE_SLOT_WORDS;
