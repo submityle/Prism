@@ -642,7 +642,8 @@ pub struct GpuResidentRigidWorld {
     /// always total while every joint dispatch stays zero-sized.
     joint_slots: u32,
     /// Number of applied-impulse rows the joint table can address, i.e.
-    /// `joint_slots * JOINT_ROWS`.
+    /// `joint_slots * JOINT_ROWS * 2`: every joint contributes its row set once
+    /// to each of its two bodies.
     joint_row_capacity: u32,
     /// Number of leaves in the hierarchy (equal to the body count).
     leaf_count: u32,
@@ -964,7 +965,16 @@ impl GpuResidentRigidWorld {
         // row table is sized from the configured capacity rather than from the
         // authored count: the table is addressed by slot and a shorter table
         // would have to be resized the moment a scene is re-authored.
-        let joint_row_capacity = joint_slots.saturating_mul(JOINT_ROWS);
+        //
+        // The factor of two is the per-side row set, and it is not slack: the row
+        // fill writes `row_count(joint)` rows for *each* movable incident body, so
+        // a joint between two movable bodies addresses twice its row set. Sized at
+        // one side, the table silently dropped the second body's rows (`row_fill`
+        // stops at `params.counts.z`, and the sort clamps a body's span to it) as
+        // soon as a scene used its whole joint capacity — a scene with slack is
+        // fine and a scene without it is wrong, which is exactly the shape of a
+        // ragdoll, where `joint_capacity == joint count`.
+        let joint_row_capacity = joint_slots.saturating_mul(JOINT_ROWS).saturating_mul(2);
         let joint_params_value = JointParams {
             counts: [
                 joint_count,
