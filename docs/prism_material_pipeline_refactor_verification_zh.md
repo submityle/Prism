@@ -4818,3 +4818,20 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 * 本轮唯一的行为性改动是把 shipped 基从“photopic 分位 + 有符号白校准权重”换成“拟合的非负凸组合”。生成器、寄存器布局、`FilmSpectrum` 语义都没有变，所以 GPU 对拍只是数值重跑。
 * 没有调任何容差来掩盖差异：`film_spectrum_selector_changes_the_number` 的阈值下调是因为**物理分离度确实变小**（非负基更接近三通道平均），原因写在断言注释与 §17.7.78.6。
 * 探针在提交前删除，两张表（候选集、贪心过程）作为 §17.7.78.2 / §17.7.78.3 的记录保留；`spectral_film_basis_fit` 本身承担了“可重生成”的职责，比探针更严格。
+
+## 8.96 2026-12-31 L34 分层 CPU 求值的成本实测与量级门禁
+
+8.96.1 结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_render_shading --lib layered` | **80 passed / 0 failed / 3 ignored**（79 + 新增门禁） |
+| `probe_layered_cpu_cost`（仪器，`--ignored`） | 2/3/4 层分别 `195 µs` / `2458 µs` / `21468 µs` 每次采样；`prepare` `730 µs` / `1356 µs` / `10314 µs`（无膜三通道） |
+| 光谱 vs 三通道 | `579/255 = 2.27×`（2 层）、`3737/1911 = 1.96×`（3 层） |
+| `layered_cpu_cost_stays_within_the_recorded_envelope` | 上界 `5 ms / 50 ms / 500 ms` 对 2/3/4 层成立，整套约 0.2 s |
+
+8.96.2 说明
+
+* 数字全部来自未优化 test profile（`CARGO_PROFILE_TEST_DEBUG=0` 只去掉调试信息，不改优化等级），因此门禁上界放得很宽，只抓量级退化。
+* 本轮没有改任何求值逻辑，只加了仪器与看门测试；`8^N` 展开是既有设计（§17.7.49.5 已记录），这里首次给出实测。
+* 光谱模式的 `2×` 与“每界面 4 次标量 Airy”的预期一致，说明该开销来自采样次数而不是额外分配。
