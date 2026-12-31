@@ -5239,6 +5239,42 @@ GPU 对拍首轮失败（`2l_mixed_boundfalse`：GPU 3.0112033 / CPU 3.0143452�
 - 折射阴影与 GI 边界仍未考虑散射介质：介质只影响直射的透射与这份反射瓣，环境光与其它物体看到的仍然是表面。
 - 双通量是各向同性、平面平行、无界面反射耦合的近似；`g != 0`（各向异性散射）仍被 `MediumScattering::new` 拒绝，体积内多次散射需要随机游走或扩散近似，不在本轮。
 
+#### 17.7.75 L31：介质反射瓣的逐通道反射率（2026-12-31）
+
+§17.7.74 把介质散射的反射出口补上时，把三通道的板反射率折成了一个标量（三通道算术平均），并在限制里写明“掠射或强吸收介质里 R、G、B 差得远时会丢色”。红铜玻璃、带色蜡、氧化过的玉石都落在这个区间：同一块板的红端反射率可以是蓝端的数倍，而平均之后只剩一个灰值。本轮把这一项升成逐通道。
+
+##### 17.7.75.1 三处同源改动
+
+| 层 | 改动 |
+| --- | --- |
+| CPU | `interface_medium_reflection_beam` 返回 `[f32; 3]`，逐通道 `R_c · cos_l / π · t_v · t_l`；累加处按通道乘 `beam · illuminance · visibility` |
+| WGSL | `prism_layer_medium_reflection` 返回 `vec3<f32>`，新增单通道 helper `medium_reflection_channel`，三个通道走同一条表达式 |
+| 生成器 | 反射项带类型标记：薄膜使镜像瓣成为 `vec3`，介质瓣恒为 `vec3`；只要有一项是向量，标量项显式 `vec3<f32>(…)` 广播 |
+
+`cos_l / π` 与 `t_v · t_l` 仍是三通道共享的标量，只有板反射率逐通道：能量界不变（每通道 `R <= 1`，响应仍低于 `1/π`），互易性也不变（板内余弦仍是几何均值 `sqrt(cos_v · cos_l)`）。
+
+生成器的类型标记是这次唯一需要小心的形状：旧的求和对 `f32 + vec3` 不受约束，只是因为此前要么全标量、要么全向量（薄膜）。加入介质瓣后，`rough + 无薄膜 + 散射` 会拼出 `layer_rr + layer_mrefl`，被 naga 直接拒。现在的规则是“先标记、再广播”，且不散射、不薄膜的栈一个 token 都不变——`scattering_free_stacks_keep_their_transport_bytes` 的 19799 / 26953 / 34022 B 与 `sheen`/glint 的 hash pin 全部保持。
+
+##### 17.7.75.2 证据
+
+| 项 | 结果 |
+| --- | --- |
+| GPU 对拍 `physical_gpu_scattering_media_match_cpu_two_flux_media` | **1 passed / 0 failed / 1458 filtered**，158.38 s；`max_rel = 6.291149e-4`、`max_abs = 1.7356873e-2` |
+| 对拍诊断 `moved` | 2l_mixed 5.9873e-3（首层无散射）、2l_both 6.975174e-3、3l_middle 4.691541e-3 |
+| 对拍覆盖面 | 三条用例的介质吸收都是 `[0.1, 0.3, 0.7]`，即**逐通道**路径本身被 GPU 验证过 |
+| `-p prism_render_shading --lib layered` | 77 passed / 0 failed / 1 ignored（基线 76 + 1 个新用例） |
+| `-p prism_render_material --lib` | **1157 passed / 0 failed**（含 `directional_codegen` 64、stub 漂移检查新增 `medium_reflection_channel`） |
+| CPU 新用例 `medium_reflection_lobe_carries_the_chromatic_reflectance` | 灰介质三通道逐位相等；`[0.2, 2.0, 6.0]` 吸收下 `R_red > R_green > R_blue`，且极差 > 均值的 10% |
+| CPU 能量界/互易 | `medium_reflection_lobe_is_energy_bounded_and_reciprocal` 改为逐通道断言，`R ∈ [0, 1)`、`BRDF` 交换误差 ≤ `1e-5·scale` |
+
+`max_abs` 从 8.98e-3 涨到 1.74e-2 是可解释的：同一份吸收在逐通道瓣下蓝端反射率本就更高，绝对误差随被比较的量一起变大；门禁判据是相对误差与夹具自己的量级比较，实测 `6.29e-4`。
+
+##### 17.7.75.3 仍未完成
+
+- `escape`（内部回返的逃逸份额）仍按“非弹性即前向”的老假设分配，只有束与这枚瓣用了两束；这会让高反照率厚介质低估内部多次反射的总逃逸，已单列为后续任务。
+- 反射瓣仍是各向同性漫反射形状（只有幅度逐通道），没有方向性的背散射分布；真实乳浊介质在掠射角的背散射峰不在模型内。
+- 折射阴影、GI 与屏幕历史仍不看介质，只有直射路径消费这两束。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
@@ -5952,7 +5988,7 @@ L27 关闭了“纤维/绒面”这一物理能力档的第一条：
 
 | §18.31 条目 | L30 后的状态 |
 | --- | --- |
-| 多次散射体积 / 介质反射出口 | **已关闭（近似档）**：双通量 `(T, R)` 与反射瓣 `interface_medium_reflection_beam` 同时接入，CPU/WGSL 同表达式树，GPU 对拍 `max_rel = 4.79e-4`；半球求积表的 `attenuation` 一并改为双通量透射，两侧首次同源（§17.7.74）。仍未闭合：反射瓣逐通道折叠为标量、`escape` 仍按前向记账、各向异性散射 `g != 0` 被拒、折射阴影与 GI 不看介质 |
+| 多次散射体积 / 介质反射出口 | **已关闭（近似档）**：双通量 `(T, R)` 与反射瓣 `interface_medium_reflection_beam` 同时接入，CPU/WGSL 同表达式树，GPU 对拍 `max_rel = 4.79e-4`；半球求积表的 `attenuation` 一并改为双通量透射，两侧首次同源（§17.7.74）。逐通道反射率已补（§17.7.75）；仍未闭合：`escape` 仍按前向记账、各向异性散射 `g != 0` 被拒、折射阴影与 GI 不看介质 |
 | 发布清单能力档 | **已关闭**：清单新增 `film_spectrum` 与 `medium_model` 两个稳定 tag（§17.7.73） |
 | 其余（主帧全链 readback golden、跨后端/多适配器 P50-P95-P99、realtime↔PT 图像 parity、完整 MaterialX、状态损伤联动、时空重建、GPU 编译调度接入消费方、目录级原子发布、图视图删除层） | 不变，仍开放 |
 

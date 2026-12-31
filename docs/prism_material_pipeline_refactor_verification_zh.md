@@ -4728,3 +4728,22 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 1. **首轮失败与根因**。首次对拍在 `2l_mixed_boundfalse` 差 3.14e-3（GPU 3.0112033 / CPU 3.0143452，预算 3.0e-3）。逐项核对余弦来源、薄膜、分支权重、`twice`、厚度后确认五项两侧一致，差异来自 CPU 半球求积表：`layer_optics` 的 `attenuation` 闭包仍用旧塌缩，而生成器的 `layer_qat1`/`layer_qat2` 已改用双通量，`return_factor`/`escape`/`diffuse_reflectance` 因此两侧不同源。修复一处（`scattering > 0` 走 `medium_two_flux(..).0`）后误差降到 4.79e-4。附带发现的判据：把瓣在两侧都换成常数 1.0 相对差仍是 4.2e-3，两侧都关掉仍剩 1.45e-3，说明残差里没有瓣的份额。
 2. **没有改容忍度、没有改测试文件**。用例的 `ROUGH_RESPONSE_TOLERANCE` 与夹具都是 L25 的，本轮只重命名（`…_single_scatter_collapse` → `…_two_flux_media`）并更新注释，因为模型已经不是塌缩；上面数字取自改名前的同一次运行。
 3. **唯一的行为性改动**在 CPU 求积表：散射层的内部回返、逃逸与漫反射率现在按双通量透射积分。`scattering == 0` 的栈逐位不变（源码字节 pin 与 `to_bits` 断言都在）。
+## 8.92 2026-12-31 L31 介质反射瓣的逐通道反射率
+
+| 项 | 结果 |
+| --- | --- |
+| GPU 对拍 `physical_gpu_scattering_media_match_cpu_two_flux_media` | **1 passed / 0 failed / 1458 filtered**，158.38 s |
+| 对拍误差 | `max_rel = 6.291149e-4`、`max_abs = 1.7356873e-2`（L30 为 4.795542e-4 / 8.97789e-3） |
+| 对拍诊断 `moved` | 2l_mixed 5.9873e-3、2l_both 6.975174e-3、3l_middle 4.691541e-3 |
+| 逐通道覆盖 | 三条用例的介质吸收均为 `[0.1, 0.3, 0.7]`，逐通道瓣被 GPU 实际比较 |
+| `-p prism_render_shading --lib layered` | **77 passed / 0 failed / 1 ignored**（基线 76 + 1） |
+| `-p prism_render_material --lib` | **1157 passed / 0 failed**（`directional_codegen` 64 含 stub 漂移） |
+| 新用例 `medium_reflection_lobe_carries_the_chromatic_reflectance` | 灰介质三通道 `to_bits` 相等；吸收 `[0.2, 2.0, 6.0]` 下 `R_red > R_green > R_blue` 且极差 > 均值 10% |
+| 互易与能量 | `medium_reflection_lobe_is_energy_bounded_and_reciprocal` 逐通道：`R ∈ [0,1)`、交换 `BRDF` 误差 ≤ `1e-5·scale` |
+| 无散射字节 | `scattering_free_stacks_keep_their_transport_bytes` 19799 / 26953 / 34022 B 不变 |
+
+三点说明：
+
+1. **`max_abs` 变大不表示退化**。逐通道后蓝端板反射率本就高于三通道均值，被比较的量整体变大，绝对误差随之变大；判据里的相对误差 6.29e-4 与 L30 同量级。若只看最大绝对值就放宽或收紧容忍度，会把“量变大”误读成“精度变差”。
+2. **生成器的类型标记是必需的**。旧求和在 `f32 + vec3` 上不受约束，只是因为此前每层要么全标量、要么因薄膜全向量；介质瓣恒为 `vec3` 后，`rough + 无薄膜 + 散射` 会拼出非法 WGSL。现在反射项带 `is_vector` 标记，任一为向量时标量项写 `vec3<f32>(…)`，而散射/薄膜都没有的栈仍逐字节不变。
+3. **GC 未覆盖的部分**：`escape` 表仍按前向记账（单独立项）、瓣无方向性背散射分布、折射阴影与 GI 不看介质。
