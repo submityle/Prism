@@ -856,3 +856,98 @@ fn water_shading_kernel_parses_validates_and_binds_one_record_per_cell() {
         }
     }
 }
+
+/// The composite pass is the consumer of the shading records, so it is parsed and
+/// validated here as well: a shader that never reached a device used to be able to
+/// carry a parse error for a whole slice. This test is deliberately below the
+/// `gpu` feature gate — it needs naga, not an adapter.
+#[test]
+fn water_shading_pass_composites_two_entries_over_three_bindings() {
+    use wgpu::naga::{AddressSpace, ScalarKind, ShaderStage, StorageAccess, TypeInner};
+
+    let source = include_str!("../../src/shaders/water_shading_pass.wgsl");
+    let module = wgpu::naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|error| panic!("water shading pass: {}", error.emit_to_string(source)));
+    wgpu::naga::valid::Validator::new(
+        wgpu::naga::valid::ValidationFlags::all(),
+        wgpu::naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|error| panic!("water shading pass: {error}"));
+
+    // A raster pass is a vertex/fragment pair; both entries must exist under the
+    // names the Rust side pins as ABI constants.
+    let mut stages = std::collections::BTreeMap::new();
+    for entry in &module.entry_points {
+        assert!(
+            stages.insert(entry.name.clone(), entry.stage).is_none(),
+            "duplicate entry point {}",
+            entry.name
+        );
+    }
+    assert_eq!(
+        stages.len(),
+        2,
+        "a raster pass has exactly two entry points"
+    );
+    assert_eq!(
+        stages.get("water_shading_pass_vs"),
+        Some(&ShaderStage::Vertex)
+    );
+    assert_eq!(
+        stages.get("water_shading_pass_fs"),
+        Some(&ShaderStage::Fragment)
+    );
+
+    // One 128-byte uniform, one read-only record buffer and one read-only grid
+    // buffer: the pass never writes storage, so it cannot race the kernel.
+    let mut bindings = std::collections::BTreeMap::new();
+    for (_, variable) in module.global_variables.iter() {
+        if let Some(binding) = variable.binding {
+            assert_eq!(binding.group, 0);
+            assert!(bindings.insert(binding.binding, variable).is_none());
+        }
+    }
+    assert_eq!(bindings.len(), 3);
+    assert_eq!(bindings[&0].space, AddressSpace::Uniform);
+    assert_eq!(
+        bindings[&1].space,
+        AddressSpace::Storage {
+            access: StorageAccess::LOAD
+        }
+    );
+    assert_eq!(
+        bindings[&2].space,
+        AddressSpace::Storage {
+            access: StorageAccess::LOAD
+        }
+    );
+
+    // The shading arithmetic is integer Q16.16: floats are allowed only because
+    // the clip-space transform and the final unorm conversion need them, so no
+    // half or double precision may appear anywhere.
+    for (_, ty) in module.types.iter() {
+        if let TypeInner::Scalar(scalar) | TypeInner::Vector { scalar, .. } = ty.inner {
+            if scalar.kind == ScalarKind::Float {
+                assert_eq!(
+                    scalar.width, 4,
+                    "only f32 may appear: half or double would diverge from the twin"
+                );
+            }
+        }
+    }
+
+    // No atomics anywhere: one shading record is read by exactly one fragment and
+    // nothing is accumulated, so an atomic would be a design error. Both storage
+    // bindings are declared read-only above, so a write would already fail
+    // validation; the source check pins the intent as well.
+    let code: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains("atomic"),
+        "the composite pass must not use atomics"
+    );
+}

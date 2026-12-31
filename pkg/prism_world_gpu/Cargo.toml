@@ -255,6 +255,15 @@ required-features = ["gpu"]
 name = "wgsl_compile"
 path = "text/integration/wgsl_compile.rs"
 
+[[test]]
+name = "water_shading_pass"
+path = "text/unit/water_shading_pass.rs"
+
+[[test]]
+name = "water_shading_pass_gpu"
+path = "text/integration/water_shading_pass_gpu.rs"
+required-features = ["gpu"]
+
 [[bench]]
 name = "resident_visibility"
 harness = false

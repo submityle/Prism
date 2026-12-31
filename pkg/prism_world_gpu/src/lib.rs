@@ -378,6 +378,8 @@ pub mod water_render_graph;
 
 pub mod water_shading;
 
+pub mod water_shading_pass;
+
 #[cfg(feature = "gpu")]
 mod water_shading_gpu;
 
@@ -414,6 +416,20 @@ pub use water_surface::{
 #[cfg(feature = "gpu")]
 pub use water_shading_gpu::{
     GpuWaterShading, WATER_SHADING_RECORD_BYTES_PER_CELL, WATER_SHADING_WGSL,
+};
+
+pub use water_shading_pass::{
+    build_water_shading_render_graph, plan_water_shading_frame, water_shading_pass_command_count,
+    WaterShadingCellGrid, WaterShadingImportedBuffer, WaterShadingPassBudget,
+    WaterShadingPassError, WaterShadingPassFrame, WaterShadingPassPlan, WaterShadingPassStage,
+    WaterShadingPassStyle, WaterShadingPassTargets, WaterShadingPassUniform, WaterShadingSource,
+    WaterShadingTarget, WATER_SHADING_PASS_AMBIENT_Q16, WATER_SHADING_PASS_BASE_Q16,
+    WATER_SHADING_PASS_BIND_COMMANDS, WATER_SHADING_PASS_BUFFERS, WATER_SHADING_PASS_DIFFUSE_Q16,
+    WATER_SHADING_PASS_DRY_SLOT, WATER_SHADING_PASS_FRAGMENT_ENTRY, WATER_SHADING_PASS_GRID_BYTES,
+    WATER_SHADING_PASS_INDEX_BYTES, WATER_SHADING_PASS_LIGHT_Q16, WATER_SHADING_PASS_NAME,
+    WATER_SHADING_PASS_Q16_ONE, WATER_SHADING_PASS_RECORD_BYTES, WATER_SHADING_PASS_SKY_Q16,
+    WATER_SHADING_PASS_UNIFORM_BYTES, WATER_SHADING_PASS_UNIFORM_LANE_BYTES,
+    WATER_SHADING_PASS_VERTEX_ENTRY, WATER_SHADING_PASS_WGSL,
 };
 
 pub use water_shading::{
