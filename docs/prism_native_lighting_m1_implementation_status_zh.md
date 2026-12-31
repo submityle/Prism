@@ -1233,3 +1233,58 @@ bounds 只影响剔除包围盒 —— 想"把遮挡体挪走"必须改顶点，
 
 在点光 cube 与后缀布局定稿之前，GI 击点直射的 `visibility` **保持发布值**，
 本文档与 §14.2 一致地把它记成"已知缺口"，而不是当作 bug 去追。
+
+## §35 点光 cube 与"一张 atlas 装四类灯"的账（2026-12-31）
+
+### 35.1 层带终局
+
+| 层 | 用途 | 常量 |
+| --- | --- | --- |
+| 0..16 | 方向光级联 | `SHADOW_CASCADE_SLOTS = 16` |
+| 16..24 | 聚光 | `SHADOW_SPOT_LAYER_BASE = 16`、`SHADOW_SPOT_SLOTS = 8` |
+| 24..32 | 区域光 | `SHADOW_AREA_LAYER_BASE = 24`、`AREA_SHADOW_SLOTS = 8` |
+| 32..38 | 点光 cube（**一盏**六面） | `SHADOW_POINT_LAYER_BASE = 32`、`SHADOW_POINT_SLOTS = SHADOW_CUBE_FACES = 6` |
+
+`SHADOW_TOTAL_SLOTS = SHADOW_MATRIX_COUNT = 38`，uniform
+`16 + 16*32 + 8*32 + 8*32 + 6*32 = 1232` 字节。`layer_mask` 因 38 层超出 32 位而改成
+`u64`（`pkg/prism_render_app/src/shadow/composite.rs` 的 `ShadowFramePlan::layer_mask`）。
+
+### 35.2 内存账
+
+atlas 是一张 `resolution² × layers` 的 D32 数组纹理，所以层数是**直接**的内存：
+
+| 分辨率 | 24 层（本轮前） | 32 层（spot 后） | 38 层（point 后） |
+| --- | --- | --- | --- |
+| 512 | 24.0 MiB | 32.0 MiB | 38.0 MiB |
+| 1024 | 96.0 MiB | 128.0 MiB | **152.0 MiB** |
+
+152 MiB 里真正的观感预算分配得并不均：16 层级联是全程都在用的，6 层点光只服务
+**一盏**灯。这就是下一步该做的拆分——级联留在 1024，spot/area/point 各自降到 512
+需要一个"多分辨率 atlas"（一张数组纹理只能有一个尺寸，所以要拆成两张纹理或改成
+分层 mip 式布局）。在此之前的取舍是：宁可让第二盏点光退回标量可见度，也不把
+atlas 再翻一倍。
+
+### 35.3 点光 cube 的证据与边界
+
+引脚（`text/unit/shadow_point_gpu*.rs`，共 15 条）：
+- 只有点光、无遮挡时：`point_slots == 1`、`point_layers == 6`、`layer_count == 38`、
+  `layer_passes == 6`、`caster_draws >= 12`、`composite_bound_to_fallback == false`；
+- 遮挡体进 +Y 面：接收面 `blocked = 0` vs `open = 0.369`，三个探点四通道 `to_bits()` 前后全等；
+- 被拒的点光（NaN 位置）报 `point_candidates == 1` 且 `point_refused == 1`，
+  而不是显示成"没有点光"；
+- 24 方位顶棚环：每一方位都 `< 0.02`，任一缺面会让该方位跳回 1.0 —— 这是
+  **漏面检测**，不是跨缝数值连续性测量。
+
+边界（都在测试注释里写明）：
+1. 只支持**一盏**点光 cube；第二盏按功率落选，退回标量 `visibility`。
+2. `point_refused = point_candidates - point_slots` 同时包含"拟合失败"与"被更亮的灯挤掉"，
+   两者靠同时上报的 `point_candidates` 区分。
+3. 面间 0.01 级的台阶测不出来（整环本影的构造决定）。
+4. 阴影分辨率只在 128 的真机夹具上验过；1024 只走 CPU 路径。
+5. `SHADOW_POINT_PCF_RADIUS = 1`（3×3），点光没有 PCSS 变核。
+
+### 35.4 与 GI 的关系
+
+§34 写的 GI 击点阴影现在可以动工了：层带与 uniform 尺寸已定稿（1232 字节、38 层），
+面索引与逆投影也已在架构 crate 里。仍然要解决的还是那两条非局部问题——
+history 失效签名，以及"每击点每灯一次采样"的预算（只对 cull token 表里的最近 N 盏做）。
