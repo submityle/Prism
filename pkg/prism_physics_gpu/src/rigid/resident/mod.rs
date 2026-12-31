@@ -107,10 +107,13 @@
 //! With 2,000 joints added to the same 10,001-body scenes the two regimes cost
 //! (same machine, same run, joints versus none): settled 29.7 ms / 21.9 ms P50,
 //! all-awake 53.2 ms / 41.7 ms P50 — about 35 % and 28 % more, and the settled
-//! frame still reports the gate set with `pairs == 0`. The joint stage does not
-//! take part in the gate, so the settled cost includes its fixed passes; a gated
-//! jointed frame is more expensive than a gated jointless one even though it does
-//! no joint work.
+//! frame still reports the gate set with `pairs == 0`. The joint stage is gated
+//! like the contact stage and has its own motion gate (`build_joint_args`, fed by
+//! the same frame movement flag): a settled articulated scene reports
+//! `joint_workgroups == [0, 0, 0]`, so not one of its passes launched a workgroup.
+//! The extra settled cost is therefore dispatch overhead, not joint work — each of
+//! the stage's passes is still recorded as a compute pass with a bind group, and
+//! the gate builder is one more dispatch per frame.
 //!
 //! # Parity with the CPU reference
 //!
@@ -138,10 +141,39 @@
 //!   freedom at a coincident point. [`ResidentJoint::Revolute`] removes the same
 //!   point plus the two rotations about the axes perpendicular to its hinge, so an
 //!   arm can only turn about the authored axis.
-//! * **Warm started per joint slot.** A joint's accumulated point impulse is
-//!   adopted by position in the table, and its row set for a body is built
+//! * **One row set per side, and a row table sized for both.** A joint between two
+//!   movable bodies contributes its row set to *each* of them, so the row table is
+//!   `2 * JOINT_ROWS * joint_capacity` rows. Sized at one side it silently dropped
+//!   the second body's rows in any scene that used its whole joint capacity — a
+//!   scene with slack is fine and a scene without it is wrong, which is exactly the
+//!   shape of a ragdoll (`joint_capacity == joint count`): a three-joint chain held
+//!   and a sixteen-body humanoid dislocated by metres. Each body's row set is built
 //!   count → scan → fill in ascending `(joint, row)` order, so the solve order is a
 //!   function of the authored table and nothing else.
+//! * **The accumulated impulse is one substep's total, not one frame's.** Per joint
+//!   the device keeps the point impulse and (for a revolute hinge) the two angular
+//!   impulses it applied during the *previous substep*. Each substep replays that
+//!   value exactly once — `joint_warm_start` spreads it over the joint's rows,
+//!   `joint_apply` gathers it into the bodies — and each of the substep's iterations
+//!   then adds its `1/fanout`-relaxed delta to the same accumulator, so what the
+//!   next substep replays is the corrected total for the substep that just ran.
+//!   There is no second buffer and no frame-boundary reset because there is nothing
+//!   to reset towards: the value is re-derived from the live velocity every substep
+//!   rather than being a frame total that later substeps would add to. Measured on a
+//!   1 kg link hanging under gravity, the stored point impulse is 0.177 / 0.044 /
+//!   0.011 N·s at 1 / 4 / 16 substeps — one substep's share (`m * g * dt / S`), not
+//!   the frame's 0.164 N·s.
+//! * **The relax pass re-derives at full correction.** The last pass to touch the
+//!   velocity in a substep applies the full delta instead of `1/fanout`, exactly as
+//!   the contact relax pass does. That is what keeps the accumulator honest: a joint
+//!   row only ever adds relaxed deltas, so an over-applied seed is retracted at no
+//!   better than `1 - (1 - 1/fanout)^M` per substep over `M` iterations, where a
+//!   contact's `max(x + raw, 0)` clamp can undo its whole accumulator in one
+//!   iteration. Under-relaxing the last pass left the tail of every warm start in
+//!   the velocity to be replayed again next substep; at full correction it removes
+//!   it, which cuts the sixteen-body ragdoll's second-half energy proxy from 48.8 to
+//!   9.8 and its final value from 8.3 to 2.5, and improves the ball-chain
+//!   device/host parity from 3.2e-6 m to 1.9e-6 m.
 //! * **Joints and contacts see each other inside the iteration.** Joint rows are
 //!   solved immediately after each contact `gather_apply` in the same substep and
 //!   the same iteration count: block Gauss-Seidel between the two row sets, Jacobi
