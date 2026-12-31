@@ -95,6 +95,7 @@ pub mod persistence_codec;
 pub mod picking;
 pub mod plan;
 pub mod plan_codec;
+pub mod prefab_override;
 #[cfg(feature = "materialize")]
 pub mod property_apply;
 pub mod reload;
@@ -204,6 +205,15 @@ pub use plan_codec::{
     decode_plan, decode_plan_view, encode_plan, ArchetypeGroupView, ColumnView, PlanCodecError,
     PlanDecodeLimits, PlanView,
 };
+pub use prefab_override::{
+    decode_override_layers, encode_override_layers, merge_override_layers,
+    override_layers_encoded_size, retain_across_plans, retain_override_set, ComponentLayout,
+    DeclaredField, DecodedLayers, DropReason, DroppedField, DroppedOverride, FieldKind,
+    FieldMetadata, LayerEntry, LayerRank, MergedFieldOverride, MergedOverrides, OverrideBudgets,
+    OverrideLayer, OverrideLayerStat, OverridePayloadError, OverridePlan, OverrideReport,
+    OverrideRetention, OverrideSource, PrefabOverrideError, RetainOutcome, RetainedEntryKind,
+    DEFAULT_GENERATION, OVERRIDE_FORMAT_VERSION, OVERRIDE_MAGIC,
+};
 #[cfg(feature = "materialize")]
 pub use property_apply::{apply_property_override, apply_property_overrides, PropertyApplyError};
 pub use reload::{
@@ -306,6 +316,12 @@ pub mod prelude {
     pub use crate::plan_codec::{
         decode_plan, decode_plan_view, encode_plan, ArchetypeGroupView, ColumnView, PlanCodecError,
         PlanDecodeLimits, PlanView,
+    };
+    pub use crate::prefab_override::{
+        merge_override_layers, retain_across_plans, retain_override_set, ComponentLayout,
+        DroppedOverride, LayerEntry, LayerRank, MergedFieldOverride, MergedOverrides,
+        OverrideBudgets, OverrideLayer, OverridePlan, OverrideRetention, OverrideSource,
+        PrefabOverrideError,
     };
     pub use crate::reload::{
         plan_reload, HierarchyChange, ReloadDiagnostic, ReloadError, ReloadOrphanReason,
@@ -437,6 +453,10 @@ mod plan_tests;
 #[cfg(test)]
 #[path = "../text/unit/plan_codec.rs"]
 mod plan_codec_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/prefab_override.rs"]
+mod prefab_override_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/property_apply.rs"]

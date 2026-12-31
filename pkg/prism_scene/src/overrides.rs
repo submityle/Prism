@@ -26,11 +26,11 @@ use crate::path::FieldPath;
 use crate::plan::{InstantiationPlan, PlanError};
 
 /// FNV-1a 64-bit constants.
-const FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+pub(crate) const FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Hashes bytes with FNV-1a 64. Integer-only and deterministic.
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash = FNV64_OFFSET;
     for &b in bytes {
         hash ^= u64::from(b);
