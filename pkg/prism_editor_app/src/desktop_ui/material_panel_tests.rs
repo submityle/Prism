@@ -2,7 +2,8 @@
 use super::*;
 use crate::desktop_ui::material_panel::{
     MaterialPanelView, MEDIUM_ABSORPTION_MAX, MEDIUM_EDIT_HINT, MEDIUM_SCATTERING_MAX, MEDIUM_STEP,
-    MEDIUM_THICKNESS_MAX, STATE_BINDING_ROUGHNESS_RANGE, STATE_TIME_MAX_MS,
+    MEDIUM_THICKNESS_MAX, PUBLISH_MANIFEST_FILE, PUBLISH_XML_FILE, STATE_BINDING_ROUGHNESS_RANGE,
+    STATE_TIME_MAX_MS,
 };
 use prism_render_material::state_graph::MaterialStateKind;
 use prism_render_material::{ClosureSchemaId, OpticalBudget, OpticalOp};
@@ -1419,22 +1420,23 @@ fn material_panel_publish_writes_xml_and_manifest_from_the_gate() {
     };
     assert_eq!(name, "smooth");
     assert_eq!(revision, 0);
-    assert_eq!(published_dir, dir.path());
+    assert_eq!(published_dir, dir.path().join("smooth"));
     assert_eq!(
         panel.status(),
-        format!("published smooth rev 0 -> {}", dir.path().display())
+        format!("published smooth rev 0 -> {}", dir.path().join("smooth").display())
     );
+    assert_eq!(directory_entries(dir.path()), ["smooth"]);
     assert_eq!(
-        directory_entries(dir.path()),
-        ["smooth.publish.json", "smooth.xml"]
+        directory_entries(&dir.path().join("smooth")),
+        ["publish.json", "stack.xml"]
     );
 
     // The XML is byte-identical to the panel's own save-xml export.
-    let xml = read_file(&dir.path().join("smooth.xml"));
+    let xml = read_file(&dir.path().join("smooth").join(PUBLISH_XML_FILE));
     assert_eq!(xml, expected_xml);
     assert_eq!(xml.len(), xml_bytes);
 
-    let manifest = read_file(&dir.path().join("smooth.publish.json"));
+    let manifest = read_file(&dir.path().join("smooth").join(PUBLISH_MANIFEST_FILE));
     assert_eq!(manifest.len(), manifest_bytes);
     let manifest = Json::parse(&manifest);
     assert_eq!(manifest.get("version").unsigned(), 1);
@@ -1451,9 +1453,9 @@ fn material_panel_publish_writes_xml_and_manifest_from_the_gate() {
         manifest.get("program_hash").text(),
         expected_hash.to_string()
     );
-    assert_eq!(manifest.get("xml_file").text(), "smooth.xml");
+    assert_eq!(manifest.get("xml_file").text(), PUBLISH_XML_FILE);
     assert_eq!(manifest.get("xml_bytes").unsigned(), xml.len() as u64);
-    assert_eq!(manifest.get("manifest_file").text(), "smooth.publish.json");
+    assert_eq!(manifest.get("manifest_file").text(), PUBLISH_MANIFEST_FILE);
 
     // Every layered transport resource is reported with its budget decision.
     let costs = manifest.get("layered_costs");
@@ -1495,7 +1497,7 @@ fn material_panel_publish_is_stale_after_edits_and_overwrite_is_idempotent() {
     let MaterialPublishOutcome::Published { .. } = panel.publish() else {
         panic!("first publish failed: {}", panel.status());
     };
-    let first_xml = read_file(&dir.path().join("smooth.xml"));
+    let first_xml = read_file(&dir.path().join("smooth").join(PUBLISH_XML_FILE));
 
     // An edit invalidates the recorded report until validation runs again. The
     // interface roughness only redistributes lossless energy, so the re-run
@@ -1516,8 +1518,9 @@ fn material_panel_publish_is_stale_after_edits_and_overwrite_is_idempotent() {
         panel.status(),
         "publish blocked: validation stale (re-validate)"
     );
-    assert_eq!(read_file(&dir.path().join("smooth.xml")), first_xml);
-    assert_eq!(directory_entries(dir.path()).len(), 2);
+    assert_eq!(read_file(&dir.path().join("smooth").join(PUBLISH_XML_FILE)), first_xml);
+    assert_eq!(directory_entries(dir.path()), ["smooth"]);
+    assert_eq!(directory_entries(&dir.path().join("smooth")).len(), 2);
 
     // Re-validating the new revision publishes again, overwriting both files.
     panel.validate().unwrap();
@@ -1530,15 +1533,16 @@ fn material_panel_publish_is_stale_after_edits_and_overwrite_is_idempotent() {
     let _ = published(&panel, outcome);
     assert_eq!(
         panel.status(),
-        format!("published smooth rev 1 -> {}", dir.path().display())
+        format!("published smooth rev 1 -> {}", dir.path().join("smooth").display())
     );
+    assert_eq!(directory_entries(dir.path()), ["smooth"]);
     assert_eq!(
-        directory_entries(dir.path()),
-        ["smooth.publish.json", "smooth.xml"]
+        directory_entries(&dir.path().join("smooth")),
+        ["publish.json", "stack.xml"]
     );
-    let second_xml = read_file(&dir.path().join("smooth.xml"));
+    let second_xml = read_file(&dir.path().join("smooth").join(PUBLISH_XML_FILE));
     assert_eq!(second_xml, panel.export_xml().unwrap());
-    let manifest = Json::parse(&read_file(&dir.path().join("smooth.publish.json")));
+    let manifest = Json::parse(&read_file(&dir.path().join("smooth").join(PUBLISH_MANIFEST_FILE)));
     assert_eq!(manifest.get("revision").unsigned(), 1);
 }
 
@@ -1620,11 +1624,12 @@ fn material_panel_publish_action_accepts_an_explicit_directory() {
     assert_eq!(panel.publish_dir(), Some(dir.path()));
     assert_eq!(
         panel.status(),
-        format!("published smooth rev 0 -> {}", dir.path().display())
+        format!("published smooth rev 0 -> {}", dir.path().join("smooth").display())
     );
+    assert_eq!(directory_entries(dir.path()), ["smooth"]);
     assert_eq!(
-        directory_entries(dir.path()),
-        ["smooth.publish.json", "smooth.xml"]
+        directory_entries(&dir.path().join("smooth")),
+        ["publish.json", "stack.xml"]
     );
 }
 
@@ -1649,11 +1654,12 @@ fn material_panel_publish_button_is_bound_and_publishes() {
         .unwrap();
     assert_eq!(
         panel.status(),
-        format!("published smooth rev 0 -> {}", dir.path().display())
+        format!("published smooth rev 0 -> {}", dir.path().join("smooth").display())
     );
+    assert_eq!(directory_entries(dir.path()), ["smooth"]);
     assert_eq!(
-        directory_entries(dir.path()),
-        ["smooth.publish.json", "smooth.xml"]
+        directory_entries(&dir.path().join("smooth")),
+        ["publish.json", "stack.xml"]
     );
 }
 
@@ -1705,7 +1711,7 @@ fn material_panel_publish_manifest_records_budget_decisions() {
     let outcome = panel.publish();
     let _ = published(&panel, outcome);
 
-    let manifest = Json::parse(&read_file(&dir.path().join("smooth.publish.json")));
+    let manifest = Json::parse(&read_file(&dir.path().join("smooth").join(PUBLISH_MANIFEST_FILE)));
     let nodes = manifest.get("layered_costs").get("nodes");
     assert_eq!(nodes.get("observation").text(), "known");
     assert_eq!(nodes.get("budget").text(), "within_limit");
@@ -3134,13 +3140,12 @@ fn material_panel_publish_keeps_the_previous_pair_when_a_write_fails() {
     panel.validate().unwrap();
     let outcome = panel.publish();
     let _ = published(&panel, outcome);
-    let first_xml = read_file(&dir.path().join("smooth.xml"));
+    let first_xml = read_file(&dir.path().join("smooth").join(PUBLISH_XML_FILE));
 
-    // A directory squatting on the manifest path makes the second rename fail
-    // after the xml has already been replaced.
-    let manifest_path = dir.path().join("smooth.publish.json");
-    fs::remove_file(&manifest_path).expect("remove manifest");
-    fs::create_dir(&manifest_path).expect("squat the manifest path");
+    // A file squatting on the staging directory makes the package stage fail
+    // before anything is swapped, so the previous package must survive intact.
+    let staging = dir.path().join(".smooth.staging");
+    fs::write(&staging, b"in the way").expect("squat the staging path");
 
     commit(
         &mut panel,
@@ -3162,14 +3167,19 @@ fn material_panel_publish_keeps_the_previous_pair_when_a_write_fails() {
         panel.status()
     );
     assert_eq!(
-        read_file(&dir.path().join("smooth.xml")),
+        read_file(&dir.path().join("smooth").join(PUBLISH_XML_FILE)),
         first_xml,
         "the previous xml must be restored"
     );
     assert_eq!(
         directory_entries(dir.path()),
-        ["smooth.publish.json", "smooth.xml"],
-        "no temporary file may survive a failed publish"
+        [".smooth.staging", "smooth"],
+        "only the squatter and the previous package may remain"
+    );
+    assert_eq!(
+        directory_entries(&dir.path().join("smooth")),
+        ["publish.json", "stack.xml"],
+        "the previous package must be complete"
     );
 }
 
@@ -3182,7 +3192,7 @@ fn material_panel_publish_manifest_records_the_spectral_mode() {
     panel.validate().unwrap();
     let outcome = panel.publish();
     let _ = published(&panel, outcome);
-    let manifest = read_file(&dir.path().join("smooth.publish.json"));
+    let manifest = read_file(&dir.path().join("smooth").join(PUBLISH_MANIFEST_FILE));
     let manifest = Json::parse(&manifest);
     assert_eq!(manifest.get("film_spectrum").text(), "spectral");
     assert_eq!(manifest.get("medium_model").text(), "absorption_only");

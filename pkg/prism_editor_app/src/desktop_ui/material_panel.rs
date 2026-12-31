@@ -117,6 +117,14 @@ const PUBLISH_DIR_PREFIX: &str = "material:publish:";
 const PRESET_PREFIX: &str = "material:preset:";
 /// Manifest format version written next to every published XML export.
 const PUBLISH_MANIFEST_VERSION: u32 = 1;
+/// File names inside one published package directory.
+///
+/// A publish is a **directory** transaction: `<publish dir>/<stem>/` holds both
+/// artefacts, and the directory is swapped in with a single `rename`. Two files
+/// in a shared directory can never be made atomic, so the package carries its
+/// own consistency instead of asking readers to poll two names.
+pub(crate) const PUBLISH_XML_FILE: &str = "stack.xml";
+pub(crate) const PUBLISH_MANIFEST_FILE: &str = "publish.json";
 /// Panel status for a publish run without any recorded validation.
 const PUBLISH_MISSING_STATUS: &str = "publish blocked: validation missing (run validate first)";
 /// Panel status for a publish run whose recorded validation is stale.
@@ -650,30 +658,22 @@ impl MaterialLayerStackPanel {
             }
         };
         let stem = publish_file_stem(&name);
-        let xml_name = format!("{stem}.xml");
-        let manifest_name = format!("{stem}.publish.json");
         let manifest = publish_manifest(
             &name,
             revision,
             &report,
             &preview,
-            &xml_name,
+            PUBLISH_XML_FILE,
             xml.len(),
-            &manifest_name,
+            PUBLISH_MANIFEST_FILE,
         );
-        match write_publish_files(
-            &dir,
-            &xml_name,
-            xml.as_bytes(),
-            &manifest_name,
-            manifest.as_bytes(),
-        ) {
-            Ok(()) => {
-                self.status = format!("published {name} rev {revision} -> {}", dir.display());
+        match write_publish_package(&dir, &stem, xml.as_bytes(), manifest.as_bytes()) {
+            Ok(package) => {
+                self.status = format!("published {name} rev {revision} -> {}", package.display());
                 MaterialPublishOutcome::Published {
                     name,
                     revision,
-                    dir,
+                    dir: package,
                     xml_bytes: xml.len(),
                     manifest_bytes: manifest.len(),
                 }
@@ -3407,63 +3407,67 @@ fn publish_manifest(
 /// succeeded: when it does, the previous pair is restored instead of leaving a
 /// manifest next to an unrelated `xml`. Directory `fsync` is best effort —
 /// failing it must not turn a published pair into a failure.
-fn write_publish_files(
+fn write_publish_package(
     dir: &Path,
-    xml_name: &str,
+    stem: &str,
     xml: &[u8],
-    manifest_name: &str,
     manifest: &[u8],
-) -> std::io::Result<()> {
-    let xml_path = dir.join(xml_name);
-    let manifest_path = dir.join(manifest_name);
-    let xml_temp = dir.join(format!(".{xml_name}.tmp"));
-    let manifest_temp = dir.join(format!(".{manifest_name}.tmp"));
+) -> std::io::Result<PathBuf> {
+    let package = dir.join(stem);
+    let staging = dir.join(format!(".{stem}.staging"));
+    let trash = dir.join(format!(".{stem}.trash"));
 
-    let staged = write_synced(&xml_temp, xml).and_then(|()| write_synced(&manifest_temp, manifest));
+    // 1. Stage a complete package next to its final name.
+    remove_dir_if_present(&staging);
+    fs::create_dir(&staging)?;
+    let staged = write_synced(&staging.join(PUBLISH_XML_FILE), xml)
+        .and_then(|()| write_synced(&staging.join(PUBLISH_MANIFEST_FILE), manifest))
+        .map(|()| sync_dir(&staging));
     if let Err(error) = staged {
-        remove_if_present(&xml_temp);
-        remove_if_present(&manifest_temp);
+        remove_dir_if_present(&staging);
         return Err(error);
     }
 
-    // Captured after staging so a reader that sees the old pair keeps seeing it.
-    let previous_xml = fs::read(&xml_path).ok();
-    if let Err(error) = fs::rename(&xml_temp, &xml_path) {
-        remove_if_present(&xml_temp);
-        remove_if_present(&manifest_temp);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&manifest_temp, &manifest_path) {
-        match previous_xml {
-            Some(bytes) => {
-                let _ = write_synced(&xml_temp, &bytes).and_then(|()| fs::rename(&xml_temp, &xml_path));
-            }
-            None => {
-                let _ = fs::remove_file(&xml_path);
-            }
+    // 2. Move the previous package aside, then swap the staged one in. Both
+    //    renames are directory renames on one filesystem, so a reader sees the
+    //    old package or the new one, never a mix.
+    remove_dir_if_present(&trash);
+    let had_previous = if package.exists() {
+        fs::rename(&package, &trash)?;
+        true
+    } else {
+        false
+    };
+    if let Err(error) = fs::rename(&staging, &package) {
+        if had_previous {
+            let _ = fs::rename(&trash, &package);
         }
-        remove_if_present(&xml_temp);
-        remove_if_present(&manifest_temp);
+        remove_dir_if_present(&staging);
         return Err(error);
     }
-    if let Ok(handle) = fs::File::open(dir) {
+    remove_dir_if_present(&trash);
+    sync_dir(dir);
+    Ok(package)
+}
+
+fn remove_dir_if_present(path: &Path) {
+    match fs::remove_dir_all(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
+    }
+}
+
+fn sync_dir(path: &Path) {
+    if let Ok(handle) = fs::File::open(path) {
         let _ = handle.sync_all();
     }
-    Ok(())
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = fs::File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()
-}
-
-fn remove_if_present(path: &Path) {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {}
-    }
 }
 
 #[cfg(test)]
