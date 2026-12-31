@@ -4984,3 +4984,20 @@ release 冷构建耗时 **17 分 02 秒**；探针本身 **35.41 s**；`1 passed
 | 4 | 膜光谱 | 3.29 ms | 6.77 ms | 10.03 ms | 55.5 ms |
 
 同一二进制同一栈的 2 层无膜均值两次分别是 60.1 µs 与 33.5 µs（p50 24.3 µs）——本机有并行构建，绝对数字只能当量级。p99/p50 在 2–3 层为 5–9 倍、max 又高一个数量级，而同一栈内所有采样的求值路径完全相同，因此尾部来自调度与缓存争用而非数据相关分支；分位数门禁只能在独占机器上做，本轮只记录不设阈。
+
+## 8.103 2026-12-31 L40 发布包清单的读者
+
+8.103.1 结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_editor_app --lib` | **157 passed / 0 failed**（155 + 2 新增） |
+| `material_panel_opens_the_package_it_published` | 清单八字段与发布时一致（`program_hash` = `preview.program.hash()`、`xml_bytes` = `stack.xml` 长度）；新面板打开后 `opened package smooth rev 0 (hash ok)`，revision 0、不脏、验证清空 |
+| `material_panel_rejects_a_package_that_does_not_match_its_manifest` | 栈 XML +1 字节 → `declares`；`revision` 重名 → `more than once`；`version: 9` → `unsupported publish manifest version 9` |
+
+8.103.2 说明
+
+* 清单读取是行级扫描（crate 没有 JSON 依赖），因此依赖 `publish_manifest` 的写出格式：每字段一行、不嵌套。写成一行会被判为缺字段，这一点已写进文档的“仍未完成”。
+* 字段重名不再“取第一个”：读函数返回全部出现，出现两次直接报错。手改清单时静默选择信任哪个哈希是更坏的结果。
+* 包被改过时仍可打开，哈希不一致只进状态行——拒绝打开会让操作者无从取证“到底哪里变了”。
+* 打开动作清空验证状态与状态图/时间轴（它们属于旧会话），并保留 `publish_dir` 指向包目录，方便随后继续编辑再发布。

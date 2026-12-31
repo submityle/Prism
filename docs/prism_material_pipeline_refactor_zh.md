@@ -5765,6 +5765,41 @@ L12 硬化了层栈 XML，L18/L22 硬化了状态绑定文档，L28 硬化了预
 2. 未做按权剪枝：粗糙度恰为 0 的界面仍按 8 瓣展开，`8^N` 里有一部分是恒为零的瓣。
 3. 分位数没有门禁（只在文档里），因为本机无法排除其他会话的干扰。
 
+#### 17.7.86 L40：把发布包的清单变成可读数据（2026-12-31）
+
+§17.7.82 把发布做成了目录级事务，但产物一直**只有写没有读**：`publish.json` 是谁都不消费的副产物。本节给它一个读者，并把“清单可以骗人、栈本身不能”作为契约写进代码。
+
+17.7.86.1 新接口
+
+| 项 | 形状 |
+| --- | --- |
+| `MaterialPublishedPackage` | `material`、`revision`、`validation_status`、`film_spectrum`、`medium_model`、`decision`、`program_hash: Option<u64>`、`xml_bytes` |
+| `read_published_package(dir)` | 读 `<dir>/publish.json` 与 `<dir>/stack.xml`，只做**不需要重编译**的交叉校验 |
+| `MaterialLayerStackPanel::open_package(dir)` | 打开包：解析栈 → 换入工作台 → 清空验证/状态/时间轴 → 重编译并比对清单里的 `program_hash` |
+| 动作键 | `material:package:open`（用已配置的发布目录）、`material:package:open:<dir>`（显式目录） |
+
+17.7.86.2 清单是数据，栈是真相
+
+1. **版本先于字段**：`version != 1` 直接拒绝，报 `unsupported publish manifest version 9 (expected 1)`，不会先解析半个文件再报错。
+2. **字节数对账**：`xml_bytes` 必须等于 `stack.xml` 的真实长度，否则报 `<path> holds 1344 bytes but publish.json declares 1343`——这一条能在不解栈的情况下抓住“打包后被改过”的包。
+3. **字段不许重名**：读函数返回某个键的**全部**出现；出现两次即报 `names the "revision" field more than once`。手改清单时“取第一个”等于悄悄选择信任哪个哈希，这里明确拒绝。
+4. **哈希只看重编译**：清单里的 `program_hash` 只是被记录的主张，`open_package` 用当前 profile 重编译后比对，状态行给出 `hash ok` / `hash mismatch: manifest A, recompiled B` / `hash unverified`（没有可编译程序）/ `hash not recorded`（清单里是 `null`）。
+5. **不一致也允许打开**：只有上述结构性问题才是错误；哈希不一致只写进状态行。理由是“包漂移了”恰恰是操作者最需要看进去的现场，拒绝打开会让人无从取证。
+
+17.7.86.3 证据
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_editor_app --lib` | **157 passed / 0 failed**（原 155 + 新增 2） |
+| `material_panel_opens_the_package_it_published` | 发布 → 读清单（八个字段逐项对账，`program_hash` 等于发布时的 `preview.program.hash()`）→ 新面板 `material:package:open` → 状态 `opened package smooth rev 0 (hash ok)`、revision 0、不脏、验证被清空、`publish_dir` 指向包目录 |
+| `material_panel_rejects_a_package_that_does_not_match_its_manifest` | 栈 XML 多一个换行 → 报 `declares`；清单里 `revision` 重复 → 报 `more than once`；`version` 改 9 → 报 `unsupported publish manifest version 9` |
+
+17.7.86.4 仍未完成
+
+1. 没有按钮：`material:package:open` 目前只有动作键（与 `material:publish:<dir>` 一致），面板工具栏没有“Open”按钮，也没有目录选择器。
+2. 没有反向写入：打开后不记录“这个包来自哪个包目录以外的上下文”，也没有把清单里的 `layered_costs` 读回面板。
+3. 清单读取是行级扫描而不是通用 JSON 解析器——它依赖 `publish_manifest` 的写出格式（每字段一行、不嵌套），一份被格式化成一行的清单会被判为缺字段。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
