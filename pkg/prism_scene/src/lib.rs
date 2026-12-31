@@ -70,6 +70,8 @@ pub mod cost;
 pub mod edit_history;
 #[cfg(feature = "materialize")]
 pub mod entity_update;
+#[cfg(feature = "materialize")]
+pub mod export;
 pub mod identity;
 pub mod identity_migration;
 pub mod instance;
@@ -133,6 +135,12 @@ pub use entity_update::{
     ComponentWrite, EntityUpdateError, EntityUpdateFailure, EntityUpdateOutcome,
     EntityUpdateReport, MigrateError, SlotClass, SlotDetail, SlotLayout, SlotUpdate,
     TreeUpdateDetail, TypedUpdate, UpdateCandidate, UpdateClass, UpdateRequest,
+};
+#[cfg(feature = "materialize")]
+pub use export::{
+    export_scene_template, ComponentEncoder, EncoderRegistrationError, EntityField, ExportError,
+    ExportFailure, ExportLimits, ExportRequest, ExportStats, ExportedChild, ExportedTemplate,
+    TemplateEncoderRegistry,
 };
 pub use identity::{LocalEntityId, NameTable, PersistentId, PersistentIdBuilder};
 pub use identity_migration::{
@@ -252,6 +260,12 @@ pub mod prelude {
         EditHistory, EditKind, EditLimits, InstanceRestorer, IrreversibleEdit, IrreversibleReason,
         OverflowPolicy, RedoReceipt, Reversibility, ReversibleEdit, RollbackReceipt, UndoReceipt,
     };
+    #[cfg(feature = "materialize")]
+    pub use crate::export::{
+        export_scene_template, ComponentEncoder, EncoderRegistrationError, EntityField,
+        ExportError, ExportFailure, ExportLimits, ExportRequest, ExportStats, ExportedChild,
+        ExportedTemplate, TemplateEncoderRegistry,
+    };
     pub use crate::identity::{LocalEntityId, NameTable, PersistentId, PersistentIdBuilder};
     pub use crate::instance::SceneInstance;
     pub use crate::instantiate::{
@@ -347,6 +361,10 @@ mod edit_history_tests;
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/entity_update.rs"]
 mod entity_update_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/export.rs"]
+mod export_tests;
 
 #[cfg(test)]
 #[path = "../text/unit/identity.rs"]
