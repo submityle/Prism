@@ -1655,3 +1655,7 @@ fn encode_residency_frames(
 #[cfg(test)]
 #[path = "../text/unit/aoi_bandwidth_tests.rs"]
 mod aoi_bandwidth_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/bandwidth_compression_tests.rs"]
+mod bandwidth_compression_tests;

@@ -24,6 +24,17 @@
 //!   absorbed. A full snapshot is a delta from [`ResidencyVersion::EMPTY`], so
 //!   there is exactly one copy path.
 //!
+//! The delta body is a canonical flat layout: six `u16` section counts followed
+//! by the records of each section. [`ResidencyDelta::encode_body_v1`] produces
+//! that layout and [`ResidencyDelta::decode_body_v1`] parses it. On the wire the
+//! body travels in the compacted form defined by [`crate::delta_codec`] (a
+//! one-byte-prefix integer code plus per-record control bytes), which reproduces
+//! the flat layout byte for byte on decode and is what
+//! [`ResidencyDelta::encode_body`] and [`ResidencyDelta::decode_body`] use. The
+//! frame's protocol version byte selects the form: `2` is compacted, `1` is the
+//! legacy flat body, which stays readable so an old sender's frames still
+//! decode.
+//!
 //! Every length, count, and index is validated before the corresponding bytes
 //! are read, budgets fail closed without publishing a partial message, and no
 //! path panics on malformed input.
@@ -36,6 +47,9 @@ use prism_world_persist::{
     LocalInstanceId, OverrideDelta, PersistentId, SceneSegmentError, SceneTreeKey,
 };
 
+use crate::delta_codec::{
+    compact_decode, compact_encode, BodyFormat, BodySchema, CodecBudget, DeltaCodecError,
+};
 use crate::delta_common::{
     self, put_tree_key, put_u128, put_u16, put_u32, put_u64, read_tree_key, ByteReader,
     ChunkAccept, ChunkBuffer, ChunkFrameHeader, ChunkHeaderKey, DeltaFrameError, Envelope,
@@ -44,7 +58,15 @@ use crate::delta_common::{
 use crate::SectorId;
 
 /// Version of the residency wire protocol implemented by this module.
-pub const RESIDENCY_PROTOCOL_VERSION: u8 = 1;
+///
+/// Version two carries the compact delta body of [`crate::delta_codec`]. Version
+/// one carried the flat fixed-width body and is still accepted on decode, so a
+/// version-one peer keeps working against a version-two sender; see
+/// [`ResidencyDelta::encode_body_v1`] and [`ResidencyDelta::decode_body_v1`].
+pub const RESIDENCY_PROTOCOL_VERSION: u8 = 2;
+
+/// Older residency protocol versions this module still decodes.
+pub const RESIDENCY_LEGACY_PROTOCOL_VERSIONS: &[u8] = &[1];
 
 /// Maximum number of chunks one delta message may be split into.
 pub const MAX_RESIDENCY_CHUNKS: u16 = 64;
@@ -61,6 +83,7 @@ const DELTA_FRAME_OVERHEAD: usize = delta_common::CHUNK_FRAME_OVERHEAD;
 const ENVELOPE: Envelope = Envelope {
     magic: MAGIC,
     version: RESIDENCY_PROTOCOL_VERSION,
+    legacy_versions: RESIDENCY_LEGACY_PROTOCOL_VERSIONS,
     chunk_kind: KIND_DELTA_CHUNK,
     resync_kind: KIND_RESYNC_REQUEST,
 };
@@ -228,6 +251,26 @@ impl ResidencyBudget {
         Ok(())
     }
 
+    /// Derives the compaction decode budget this budget implies.
+    ///
+    /// The three dimensions follow the four count limits and the message byte
+    /// limit one for one, so a body that fits this budget can never exceed the
+    /// compaction budget, and a body that exceeds it is rejected before any
+    /// allocation.
+    pub fn codec_budget(&self) -> CodecBudget {
+        let entries = self
+            .max_sectors
+            .saturating_mul(2)
+            .saturating_add(self.max_trees.saturating_mul(2))
+            .saturating_add(self.max_bindings)
+            .saturating_add(self.max_variants);
+        let bytes = self.max_message_bytes;
+        let work = bytes
+            .saturating_mul(2)
+            .saturating_add(entries.saturating_mul(2));
+        CodecBudget::new(work, bytes, entries)
+    }
+
     /// Returns the largest chunk payload that still fits one frame.
     fn chunk_payload_capacity(&self) -> Result<usize, ResidencyError> {
         self.validate()?;
@@ -392,6 +435,8 @@ pub enum ResidencyError {
     Scene(SceneSegmentError),
     /// The persistence override codec rejected a variant payload.
     Codec(CodecError),
+    /// The compaction layer rejected a delta body.
+    Compression(DeltaCodecError),
     /// An allocation failed before any bytes were published.
     AllocationFailed,
 }
@@ -1114,6 +1159,7 @@ impl ResidencyDelta {
             let frame = delta_common::encode_chunk(
                 &ENVELOPE,
                 ChunkFrameHeader {
+                    version: RESIDENCY_PROTOCOL_VERSION,
                     base: self.base.0,
                     target: self.target.0,
                     total: chunk_total,
@@ -1135,7 +1181,30 @@ impl ResidencyDelta {
         Ok(frames)
     }
 
-    /// Encodes the canonical delta body (without chunk framing).
+    /// Encodes the compact delta body (without chunk framing).
+    ///
+    /// The compact body is the protocol version two body: it is what
+    /// [`Self::encode_frames`] frames, what [`Self::validate`] measures, and what
+    /// the bandwidth ledger prices. The compaction is record-local and
+    /// deterministic, so the same delta always produces the same bytes and one
+    /// operation always contributes the same byte count wherever it sits in the
+    /// body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidencyError::Compression`] when the compaction layer rejects
+    /// the raw body, plus every error [`Self::encode_body_v1`] can raise.
+    pub fn encode_body(&self) -> Result<Vec<u8>, ResidencyError> {
+        let raw = self.encode_body_v1()?;
+        compact_encode(BodySchema::Residency, &raw).map_err(ResidencyError::Compression)
+    }
+
+    /// Encodes the version one flat delta body (without chunk framing).
+    ///
+    /// This is the layout a version one peer expects: every record fixed width,
+    /// every tree key 24 bytes, every coordinate 8 bytes. It is kept because the
+    /// protocol still accepts version one frames on decode, and because the
+    /// compaction layer is defined as a transformation of exactly this body.
     ///
     /// # Errors
     ///
@@ -1143,9 +1212,9 @@ impl ResidencyDelta {
     /// payload cannot be represented, [`ResidencyError::Codec`] when the
     /// persistence override codec rejects a variant, and
     /// [`ResidencyError::AllocationFailed`] when the body cannot be allocated.
-    pub fn encode_body(&self) -> Result<Vec<u8>, ResidencyError> {
+    pub fn encode_body_v1(&self) -> Result<Vec<u8>, ResidencyError> {
         let mut body = Vec::new();
-        body.try_reserve_exact(self.body_capacity_hint())
+        body.try_reserve_exact(self.raw_body_capacity_hint())
             .map_err(|_| ResidencyError::AllocationFailed)?;
         for count in [
             self.sections.sector_removals.len(),
@@ -1217,7 +1286,7 @@ impl ResidencyDelta {
     /// Variant override payloads are excluded because their size is only known
     /// once the persistence override codec has run; the value is used to size
     /// the body buffer in a single allocation.
-    fn body_capacity_hint(&self) -> usize {
+    fn raw_body_capacity_hint(&self) -> usize {
         let variant_fixed = self.sections.variant_updates.len() * (TREE_BYTES + 3);
         BODY_SECTION_COUNT * 2
             + self.sector_count() * SECTOR_BYTES
@@ -1226,7 +1295,30 @@ impl ResidencyDelta {
             + variant_fixed
     }
 
-    /// Decodes a canonical delta body under the given header and budget.
+    /// Decodes a compact delta body under the given header and budget.
+    ///
+    /// The compact body is expanded first and then validated by exactly the
+    /// version one parser, so compaction cannot admit anything the flat body
+    /// would reject.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidencyError::Compression`] when the compact body is damaged,
+    /// not canonical, or over the decode budget, plus every error
+    /// [`Self::decode_body_v1`] can raise.
+    pub fn decode_body(
+        body: &[u8],
+        base: ResidencyVersion,
+        target: ResidencyVersion,
+        budget: &ResidencyBudget,
+    ) -> Result<Self, ResidencyError> {
+        let codec_budget = budget.codec_budget();
+        let raw = compact_decode(BodySchema::Residency, body, &codec_budget)
+            .map_err(ResidencyError::Compression)?;
+        Self::decode_body_v1(&raw, base, target, budget)
+    }
+
+    /// Decodes a version one flat delta body under the given header and budget.
     ///
     /// Every declared count is checked against the budget before the
     /// corresponding bytes are read.
@@ -1238,7 +1330,7 @@ impl ResidencyDelta {
     /// canonicalisation error for unordered or repeated keys, and
     /// [`ResidencyError::Codec`]/[`ResidencyError::Scene`] when a variant is
     /// rejected by the persistence contracts.
-    pub fn decode_body(
+    pub fn decode_body_v1(
         body: &[u8],
         base: ResidencyVersion,
         target: ResidencyVersion,
@@ -1334,6 +1426,7 @@ impl ResidencyDelta {
 /// One chunk of a canonical residency delta.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResidencyDeltaChunk {
+    format: BodyFormat,
     base: ResidencyVersion,
     target: ResidencyVersion,
     index: u16,
@@ -1371,6 +1464,7 @@ impl ResidencyDeltaChunk {
             return Err(ResidencyError::InvalidVersionSpan { base, target });
         }
         Ok(Self {
+            format: BodyFormat::Compact,
             base,
             target,
             index,
@@ -1379,6 +1473,27 @@ impl ResidencyDeltaChunk {
             body_checksum,
             payload,
         })
+    }
+
+    /// Returns this chunk relabelled with `format`.
+    ///
+    /// The format decides how a receiver reads the reassembled body. It
+    /// travels in the frame's protocol version byte, so a chunk relabelled
+    /// here must agree with the version its frame declares.
+    #[must_use]
+    pub fn with_format(mut self, format: BodyFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Returns the body format this chunk carries.
+    ///
+    /// # Errors
+    ///
+    /// Nothing; the accessor exists so a receiver can prove it agrees with the
+    /// declared protocol version before decoding.
+    pub const fn format(&self) -> BodyFormat {
+        self.format
     }
 
     /// Returns the generation this delta applies to.
@@ -1466,6 +1581,7 @@ pub fn encode_frame(
         ResidencyFrame::DeltaChunk(chunk) => delta_common::encode_chunk(
             &ENVELOPE,
             ChunkFrameHeader {
+                version: chunk.format.version(),
                 base: chunk.base.0,
                 target: chunk.target.0,
                 total: chunk.total,
@@ -1508,15 +1624,22 @@ pub fn decode_frame(
         budget.max_message_bytes(),
         MAX_RESIDENCY_CHUNKS,
     )? {
-        SharedFrame::Chunk(chunk) => Ok(ResidencyFrame::DeltaChunk(ResidencyDeltaChunk::new(
-            ResidencyVersion(chunk.base),
-            ResidencyVersion(chunk.target),
-            chunk.index,
-            chunk.total,
-            chunk.body_bytes,
-            chunk.body_checksum,
-            chunk.payload,
-        )?)),
+        SharedFrame::Chunk(chunk) => {
+            let format = BodyFormat::from_protocol_version(chunk.version)
+                .ok_or(ResidencyError::UnsupportedVersion(chunk.version))?;
+            Ok(ResidencyFrame::DeltaChunk(
+                ResidencyDeltaChunk::new(
+                    ResidencyVersion(chunk.base),
+                    ResidencyVersion(chunk.target),
+                    chunk.index,
+                    chunk.total,
+                    chunk.body_bytes,
+                    chunk.body_checksum,
+                    chunk.payload,
+                )
+                .map(|chunk| chunk.with_format(format))?,
+            ))
+        }
         SharedFrame::Resync { have } => Ok(ResidencyFrame::ResyncRequest(
             ResidencyResyncRequest::new(ResidencyVersion(have)),
         )),
@@ -1628,6 +1751,7 @@ impl ResidencyChunkAssembler {
         chunk: ResidencyDeltaChunk,
     ) -> Result<ResidencyAssembly, ResidencyError> {
         let key = ChunkHeaderKey {
+            version: chunk.format().version(),
             base: chunk.base.0,
             target: chunk.target.0,
             total: chunk.total,
@@ -1649,12 +1773,21 @@ impl ResidencyChunkAssembler {
             ChunkAccept::Duplicate { index } => Ok(ResidencyAssembly::Duplicate { index }),
             ChunkAccept::Complete => {
                 let body = self.buffer.assemble()?;
-                let delta = ResidencyDelta::decode_body(
-                    &body,
-                    ResidencyVersion(key.base),
-                    ResidencyVersion(key.target),
-                    &self.budget,
-                )?;
+                let format = chunk.format();
+                let delta = match format {
+                    BodyFormat::Raw => ResidencyDelta::decode_body_v1(
+                        &body,
+                        ResidencyVersion(key.base),
+                        ResidencyVersion(key.target),
+                        &self.budget,
+                    ),
+                    BodyFormat::Compact => ResidencyDelta::decode_body(
+                        &body,
+                        ResidencyVersion(key.base),
+                        ResidencyVersion(key.target),
+                        &self.budget,
+                    ),
+                }?;
                 self.buffer.reset();
                 Ok(ResidencyAssembly::Complete(delta))
             }

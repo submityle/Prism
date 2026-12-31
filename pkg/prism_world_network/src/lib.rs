@@ -18,6 +18,7 @@ mod aoi;
 mod bandwidth;
 #[cfg(feature = "crypto")]
 mod crypto_transport;
+mod delta_codec;
 mod delta_common;
 mod firewall;
 mod move_auth;
@@ -60,6 +61,10 @@ pub use bandwidth::{
 pub use crypto_transport::{
     Aes256GcmTransport, CryptoTransportError, CryptoTransportErrorSource, ReplayWindow,
 };
+pub use delta_codec::{
+    compact_decode, compact_encode, BodyFormat, BodySchema, CodecBudget, CodecBudgetDimension,
+    DeltaCodecError, BODY_COUNTS_BYTES,
+};
 pub use firewall::{FirewallError, FirewallStats, FirewallVerdict, ReplicationFirewall};
 pub use move_auth::{
     BudgetUsage, FrameOutcome, MoveAuthBudget, MoveAuthError, MoveAuthPolicy, MoveAuthStats,
@@ -89,7 +94,8 @@ pub use residency_delta::{
     ResidencyBudgetKind, ResidencyChunkAssembler, ResidencyDelta, ResidencyDeltaChunk,
     ResidencyDeltaSections, ResidencyError, ResidencyFrame, ResidencyGate, ResidencyKey,
     ResidencyResyncRequest, ResidencyState, ResidencyVersion, ResidentTree, ResyncCause,
-    TreeRebinding, TreeVariantUpdate, MAX_RESIDENCY_CHUNKS, RESIDENCY_PROTOCOL_VERSION,
+    TreeRebinding, TreeVariantUpdate, MAX_RESIDENCY_CHUNKS, RESIDENCY_LEGACY_PROTOCOL_VERSIONS,
+    RESIDENCY_PROTOCOL_VERSION,
 };
 pub use scene_tree_delta::{
     decode_frame as decode_scene_tree_frame, encode_frame as encode_scene_tree_frame,
@@ -98,7 +104,8 @@ pub use scene_tree_delta::{
     SceneTreeChunkAssembler, SceneTreeDelta, SceneTreeDeltaChunk, SceneTreeDeltaSections,
     SceneTreeEntry, SceneTreeError, SceneTreeFrame, SceneTreeGate, SceneTreeListKey,
     SceneTreeOpTag, SceneTreeResyncCause, SceneTreeResyncRequest, SceneTreeState, SceneTreeVersion,
-    VariantUpdate, MAX_SCENE_TREE_CHUNKS, SCENE_TREE_PROTOCOL_VERSION,
+    VariantUpdate, MAX_SCENE_TREE_CHUNKS, SCENE_TREE_LEGACY_PROTOCOL_VERSIONS,
+    SCENE_TREE_PROTOCOL_VERSION,
 };
 pub use server_mesh::{
     AbortOutcome, AdmissionError, ApplyOutcome, AuthorityEpoch, AuthorityLease, AuthorityLoad,

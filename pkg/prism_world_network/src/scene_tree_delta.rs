@@ -43,6 +43,15 @@
 //! components: length(4) followed by the persistence override-delta bytes
 //! ```
 //!
+//! That flat layout is the *canonical* form of the body: it is what
+//! [`SceneTreeDelta::encode_body_v1`] produces and what
+//! [`SceneTreeDelta::decode_body_v1`] parses. On the wire the body travels in
+//! the compacted form defined by [`crate::delta_codec`], which reproduces this
+//! layout byte for byte on decode and is what [`SceneTreeDelta::encode_body`]
+//! and [`SceneTreeDelta::decode_body`] use. The frame's protocol version byte
+//! selects the form: `2` is compacted, `1` is the legacy flat body, which stays
+//! readable so an old sender's frames still decode.
+//!
 //! Every length, count, tag, and index is validated before the corresponding
 //! bytes are read, budgets fail closed without publishing a partial message, and
 //! no path panics on malformed input.
@@ -55,6 +64,9 @@ use prism_world_persist::{
     OverrideValue, PersistentId, SceneSegmentError, SceneTreeKey, MAX_INSTANCE_TIER,
 };
 
+use crate::delta_codec::{
+    compact_decode, compact_encode, BodyFormat, BodySchema, CodecBudget, DeltaCodecError,
+};
 use crate::delta_common::{
     self, put_tree_key, put_u128, put_u16, put_u32, put_u64, read_tree_key, ByteReader,
     ChunkAccept, ChunkBuffer, ChunkFrameHeader, ChunkHeaderKey, DeltaFrameError, Envelope,
@@ -62,7 +74,15 @@ use crate::delta_common::{
 };
 
 /// Version of the scene tree wire protocol implemented by this module.
-pub const SCENE_TREE_PROTOCOL_VERSION: u8 = 1;
+///
+/// Version two carries the compact delta body of [`crate::delta_codec`]. Version
+/// one carried the flat fixed-width body and is still accepted on decode, so a
+/// version-one peer keeps working against a version-two sender; see
+/// [`SceneTreeDelta::encode_body_v1`] and [`SceneTreeDelta::decode_body_v1`].
+pub const SCENE_TREE_PROTOCOL_VERSION: u8 = 2;
+
+/// Older scene tree protocol versions this module still decodes.
+pub const SCENE_TREE_LEGACY_PROTOCOL_VERSIONS: &[u8] = &[1];
 
 /// Maximum number of chunks one scene tree delta message may be split into.
 pub const MAX_SCENE_TREE_CHUNKS: u16 = 64;
@@ -77,6 +97,7 @@ const KIND_RESYNC_REQUEST: u8 = 2;
 const ENVELOPE: Envelope = Envelope {
     magic: MAGIC,
     version: SCENE_TREE_PROTOCOL_VERSION,
+    legacy_versions: SCENE_TREE_LEGACY_PROTOCOL_VERSIONS,
     chunk_kind: KIND_DELTA_CHUNK,
     resync_kind: KIND_RESYNC_REQUEST,
 };
@@ -196,6 +217,24 @@ impl SceneTreeBudget {
     /// Returns the chunk limit of one delta message.
     pub const fn max_chunks(&self) -> usize {
         self.max_chunks
+    }
+
+    /// Derives the compaction decode budget this budget implies.
+    ///
+    /// The three dimensions follow the tree and instance record limits and the
+    /// message byte limit one for one, so a body that fits this budget can never
+    /// exceed the compaction budget, and a body that exceeds it is rejected
+    /// before any allocation.
+    pub fn codec_budget(&self) -> CodecBudget {
+        let entries = self
+            .max_trees
+            .saturating_mul(2)
+            .saturating_add(self.max_instances);
+        let bytes = self.max_message_bytes;
+        let work = bytes
+            .saturating_mul(2)
+            .saturating_add(entries.saturating_mul(2));
+        CodecBudget::new(work, bytes, entries)
     }
 
     /// Rejects an unusable budget.
@@ -407,6 +446,8 @@ pub enum SceneTreeError {
     Scene(SceneSegmentError),
     /// The persistence override-delta codec rejected a component payload.
     Codec(CodecError),
+    /// The compaction layer rejected a delta body.
+    Compression(DeltaCodecError),
     /// An allocation failed before any state was published.
     AllocationFailed,
 }
@@ -1481,6 +1522,7 @@ impl SceneTreeDelta {
             let frame = delta_common::encode_chunk(
                 &ENVELOPE,
                 ChunkFrameHeader {
+                    version: SCENE_TREE_PROTOCOL_VERSION,
                     base: self.base.0,
                     target: self.target.0,
                     total: chunk_total,
@@ -1502,7 +1544,28 @@ impl SceneTreeDelta {
         Ok(frames)
     }
 
-    /// Encodes the canonical delta body without chunk framing.
+    /// Encodes the compact delta body without chunk framing.
+    ///
+    /// The compact body is the protocol version two body: it is what
+    /// [`Self::encode_frames`] frames, what [`Self::validate`] measures, and what
+    /// the bandwidth ledger prices. The compaction is record-local and
+    /// deterministic, so one operation always contributes the same byte count
+    /// wherever it sits in the body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneTreeError::Compression`] when the compaction layer rejects
+    /// the raw body, plus every error [`Self::encode_body_v1`] can raise.
+    pub fn encode_body(&self) -> Result<Vec<u8>, SceneTreeError> {
+        let raw = self.encode_body_v1()?;
+        compact_encode(BodySchema::SceneTree, &raw).map_err(SceneTreeError::Compression)
+    }
+
+    /// Encodes the version one flat delta body without chunk framing.
+    ///
+    /// This is the layout a version one peer expects. It is kept because the
+    /// protocol still accepts version one frames on decode, and because the
+    /// compaction layer is defined as a transformation of exactly this body.
     ///
     /// # Errors
     ///
@@ -1510,9 +1573,9 @@ impl SceneTreeDelta {
     /// cannot be represented, [`SceneTreeError::Codec`] when the persistence
     /// override codec rejects a component payload, and
     /// [`SceneTreeError::AllocationFailed`] when the body cannot be allocated.
-    pub fn encode_body(&self) -> Result<Vec<u8>, SceneTreeError> {
+    pub fn encode_body_v1(&self) -> Result<Vec<u8>, SceneTreeError> {
         let mut body = Vec::new();
-        body.try_reserve_exact(self.body_capacity_hint())
+        body.try_reserve_exact(self.raw_body_capacity_hint())
             .map_err(|_| SceneTreeError::AllocationFailed)?;
         for count in [
             self.sections.tree_additions.len(),
@@ -1563,7 +1626,7 @@ impl SceneTreeDelta {
     }
 
     /// Returns the exact byte length of the fixed-width portion of the body.
-    fn body_capacity_hint(&self) -> usize {
+    fn raw_body_capacity_hint(&self) -> usize {
         BODY_SECTION_COUNT * 2
             + self.tree_count() * (TAG_BYTES + TREE_KEY_BYTES)
             + self.component_count() * COMPONENT_LEN_BYTES
@@ -1571,7 +1634,30 @@ impl SceneTreeDelta {
             + self.instance_count() * (TAG_BYTES + TREE_KEY_BYTES + LOCAL_BYTES)
     }
 
-    /// Decodes a canonical delta body under the given header and budget.
+    /// Decodes a compact delta body under the given header and budget.
+    ///
+    /// The compact body is expanded first and then validated by exactly the
+    /// version one parser, so compaction cannot admit anything the flat body
+    /// would reject.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneTreeError::Compression`] when the compact body is damaged,
+    /// not canonical, or over the decode budget, plus every error
+    /// [`Self::decode_body_v1`] can raise.
+    pub fn decode_body(
+        body: &[u8],
+        base: SceneTreeVersion,
+        target: SceneTreeVersion,
+        budget: &SceneTreeBudget,
+    ) -> Result<Self, SceneTreeError> {
+        let codec_budget = budget.codec_budget();
+        let raw = compact_decode(BodySchema::SceneTree, body, &codec_budget)
+            .map_err(SceneTreeError::Compression)?;
+        Self::decode_body_v1(&raw, base, target, budget)
+    }
+
+    /// Decodes a version one flat delta body under the given header and budget.
     ///
     /// Every declared count and every op tag is checked before the corresponding
     /// bytes are read, and the decoded delta must satisfy the same budget the
@@ -1585,7 +1671,7 @@ impl SceneTreeDelta {
     /// that does not belong to its section, and
     /// [`SceneTreeError::Codec`]/[`SceneTreeError::Scene`] when a component or
     /// variant value is rejected by the persistence contracts.
-    pub fn decode_body(
+    pub fn decode_body_v1(
         body: &[u8],
         base: SceneTreeVersion,
         target: SceneTreeVersion,
@@ -1718,6 +1804,7 @@ impl SceneTreeDelta {
 /// One chunk of a canonical scene tree delta.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SceneTreeDeltaChunk {
+    format: BodyFormat,
     base: SceneTreeVersion,
     target: SceneTreeVersion,
     index: u16,
@@ -1755,6 +1842,7 @@ impl SceneTreeDeltaChunk {
             return Err(SceneTreeError::InvalidVersionSpan { base, target });
         }
         Ok(Self {
+            format: BodyFormat::Compact,
             base,
             target,
             index,
@@ -1763,6 +1851,22 @@ impl SceneTreeDeltaChunk {
             body_checksum,
             payload,
         })
+    }
+
+    /// Returns this chunk relabelled with `format`.
+    ///
+    /// The format decides how a receiver reads the reassembled body. It
+    /// travels in the frame's protocol version byte, so a chunk relabelled
+    /// here must agree with the version its frame declares.
+    #[must_use]
+    pub fn with_format(mut self, format: BodyFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Returns the body format this chunk carries.
+    pub const fn format(&self) -> BodyFormat {
+        self.format
     }
 
     /// Returns the generation this delta applies to.
@@ -1849,6 +1953,7 @@ pub fn encode_frame(
         SceneTreeFrame::DeltaChunk(chunk) => delta_common::encode_chunk(
             &ENVELOPE,
             ChunkFrameHeader {
+                version: chunk.format.version(),
                 base: chunk.base.0,
                 target: chunk.target.0,
                 total: chunk.total,
@@ -1892,15 +1997,22 @@ pub fn decode_frame(
         budget.max_message_bytes(),
         budget.chunk_ceiling(),
     )? {
-        SharedFrame::Chunk(chunk) => Ok(SceneTreeFrame::DeltaChunk(SceneTreeDeltaChunk::new(
-            SceneTreeVersion(chunk.base),
-            SceneTreeVersion(chunk.target),
-            chunk.index,
-            chunk.total,
-            chunk.body_bytes,
-            chunk.body_checksum,
-            chunk.payload,
-        )?)),
+        SharedFrame::Chunk(chunk) => {
+            let format = BodyFormat::from_protocol_version(chunk.version)
+                .ok_or(SceneTreeError::UnsupportedVersion(chunk.version))?;
+            Ok(SceneTreeFrame::DeltaChunk(
+                SceneTreeDeltaChunk::new(
+                    SceneTreeVersion(chunk.base),
+                    SceneTreeVersion(chunk.target),
+                    chunk.index,
+                    chunk.total,
+                    chunk.body_bytes,
+                    chunk.body_checksum,
+                    chunk.payload,
+                )
+                .map(|chunk| chunk.with_format(format))?,
+            ))
+        }
         SharedFrame::Resync { have } => Ok(SceneTreeFrame::ResyncRequest(
             SceneTreeResyncRequest::new(SceneTreeVersion(have)),
         )),
@@ -1976,6 +2088,7 @@ impl SceneTreeChunkAssembler {
         chunk: SceneTreeDeltaChunk,
     ) -> Result<SceneTreeAssembly, SceneTreeError> {
         let key = ChunkHeaderKey {
+            version: chunk.format().version(),
             base: chunk.base.0,
             target: chunk.target.0,
             total: chunk.total,
@@ -1997,12 +2110,21 @@ impl SceneTreeChunkAssembler {
             ChunkAccept::Duplicate { index } => Ok(SceneTreeAssembly::Duplicate { index }),
             ChunkAccept::Complete => {
                 let body = self.buffer.assemble()?;
-                let delta = SceneTreeDelta::decode_body(
-                    &body,
-                    SceneTreeVersion(key.base),
-                    SceneTreeVersion(key.target),
-                    &self.budget,
-                )?;
+                let format = chunk.format();
+                let delta = match format {
+                    BodyFormat::Raw => SceneTreeDelta::decode_body_v1(
+                        &body,
+                        SceneTreeVersion(key.base),
+                        SceneTreeVersion(key.target),
+                        &self.budget,
+                    ),
+                    BodyFormat::Compact => SceneTreeDelta::decode_body(
+                        &body,
+                        SceneTreeVersion(key.base),
+                        SceneTreeVersion(key.target),
+                        &self.budget,
+                    ),
+                }?;
                 self.buffer.reset();
                 Ok(SceneTreeAssembly::Complete(delta))
             }

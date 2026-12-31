@@ -68,17 +68,33 @@ pub(crate) const TREE_KEY_BYTES: usize = 24;
 pub(crate) struct Envelope {
     /// Four-byte standalone frame marker.
     pub(crate) magic: [u8; 4],
-    /// Protocol version carried at offset four.
+    /// Protocol version this protocol emits.
     pub(crate) version: u8,
+    /// Older protocol versions this protocol still accepts.
+    ///
+    /// A legacy version is not an alias for the current one: the version byte is
+    /// what tells a receiver which body layout the payload carries, so accepting
+    /// a legacy version here only admits the frame; the protocol still decides
+    /// whether it can decode that body.
+    pub(crate) legacy_versions: &'static [u8],
     /// Frame kind of one delta chunk.
     pub(crate) chunk_kind: u8,
     /// Frame kind of a full-snapshot request.
     pub(crate) resync_kind: u8,
 }
 
+impl Envelope {
+    /// Returns whether this protocol accepts `version`.
+    pub(crate) fn accepts(&self, version: u8) -> bool {
+        version == self.version || self.legacy_versions.contains(&version)
+    }
+}
+
 /// One chunk frame about to be encoded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ChunkFrameHeader<'a> {
+    /// Protocol version this frame declares.
+    pub(crate) version: u8,
     /// Generation the delta applies to.
     pub(crate) base: u64,
     /// Generation the delta produces.
@@ -98,6 +114,8 @@ pub(crate) struct ChunkFrameHeader<'a> {
 /// One decoded chunk frame, still in protocol-neutral form.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SharedChunk {
+    /// Protocol version the frame declared.
+    pub(crate) version: u8,
     /// Generation the delta applies to.
     pub(crate) base: u64,
     /// Generation the delta produces.
@@ -202,6 +220,8 @@ pub(crate) enum DeltaFrameError {
 /// The message header every chunk of one delta must agree on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ChunkHeaderKey {
+    /// Protocol version the chunk declared.
+    pub(crate) version: u8,
     /// Generation the delta applies to.
     pub(crate) base: u64,
     /// Generation the delta produces.
@@ -217,6 +237,9 @@ pub(crate) struct ChunkHeaderKey {
 impl ChunkHeaderKey {
     /// Returns the name of the first header field that disagrees, if any.
     fn disagreement(self, other: Self) -> Option<&'static str> {
+        if self.version != other.version {
+            return Some("protocol_version");
+        }
         if self.base != other.base {
             return Some("base_version");
         }
@@ -420,6 +443,9 @@ pub(crate) fn encode_chunk(
             target: header.target,
         });
     }
+    if !envelope.accepts(header.version) {
+        return Err(DeltaFrameError::UnsupportedVersion(header.version));
+    }
     let body_bytes =
         u32::try_from(header.body_bytes).map_err(|_| DeltaFrameError::LengthOverflow)?;
     let chunk_len =
@@ -429,7 +455,7 @@ pub(crate) fn encode_chunk(
         .try_reserve_exact(CHUNK_FRAME_OVERHEAD + header.payload.len())
         .map_err(|_| DeltaFrameError::AllocationFailed)?;
     bytes.extend_from_slice(&envelope.magic);
-    bytes.push(envelope.version);
+    bytes.push(header.version);
     bytes.push(envelope.chunk_kind);
     put_u64(&mut bytes, header.base);
     put_u64(&mut bytes, header.target);
@@ -492,7 +518,7 @@ pub(crate) fn decode_frame(
     if magic != envelope.magic {
         return Err(DeltaFrameError::InvalidMagic(magic));
     }
-    if bytes[4] != envelope.version {
+    if !envelope.accepts(bytes[4]) {
         return Err(DeltaFrameError::UnsupportedVersion(bytes[4]));
     }
     if bytes[5] == envelope.chunk_kind {
@@ -526,6 +552,7 @@ fn decode_chunk(
     max_message_bytes: usize,
     max_chunks: u16,
 ) -> Result<SharedFrame, DeltaFrameError> {
+    let version = bytes[4];
     if bytes.len() < CHUNK_FRAME_OVERHEAD {
         return Err(DeltaFrameError::UnexpectedEof);
     }
@@ -600,6 +627,7 @@ fn decode_chunk(
         .map_err(|_| DeltaFrameError::AllocationFailed)?;
     owned.extend_from_slice(payload);
     Ok(SharedFrame::Chunk(SharedChunk {
+        version,
         base,
         target,
         index,

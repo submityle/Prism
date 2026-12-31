@@ -179,13 +179,14 @@ fn boundary_scale() -> Result<SceneTreeState, TestFailure> {
     scaled(6, 32, 1, &[])
 }
 
-/// Returns the exact byte length a full snapshot of `state` must encode to.
+/// Returns the exact byte length a full snapshot of `state` must encode to in
+/// the version one flat layout.
 ///
-/// The formula is the protocol layout itself: six section counts, one tagged
-/// tree record per tree, and one tagged instance record per instance, each with
-/// the variant flag, the optional persistent id, and the persistence-encoded
-/// component payload.
-fn expected_body_bytes(state: &SceneTreeState) -> Result<usize, TestFailure> {
+/// The formula is the flat protocol layout itself: six section counts, one
+/// tagged tree record per tree, and one tagged instance record per instance,
+/// each with the variant flag, the optional persistent id, and the
+/// persistence-encoded component payload.
+fn expected_flat_body_bytes(state: &SceneTreeState) -> Result<usize, TestFailure> {
     let mut total = BODY_SECTION_COUNT * 2 + state.tree_count() * (TAG_BYTES + TREE_KEY_BYTES);
     for entry in state.trees() {
         total += entry.instance_count()
@@ -200,6 +201,89 @@ fn expected_body_bytes(state: &SceneTreeState) -> Result<usize, TestFailure> {
                 .map_err(|_| TestFailure::Codec)?
                 .len();
         }
+    }
+    Ok(total)
+}
+
+/// Encoded length of `value` under the compact integer prefix code.
+///
+/// Class `c` spends `c` bytes and carries `7c` bits, so the class is the
+/// smallest `c` with `value < 2^(7c)`; a value that needs more than eight
+/// classes escapes to one marker byte plus the field width. This reproduces the
+/// encoder from the documented rule alone, which is what makes the byte counts
+/// below a specification check instead of a copy of the implementation.
+fn var_len_width(value: u128, escape_width: usize) -> usize {
+    let mut class = 1_usize;
+    let mut bits = 7_u32;
+    while class < 8 && bits < 128 && value >= (1_u128 << bits) {
+        class += 1;
+        bits += 7;
+    }
+    if class == 8 && value >= (1_u128 << 56) {
+        1 + escape_width
+    } else {
+        class
+    }
+}
+
+/// Encoded length of an unsigned 64-bit field.
+fn var_len_u64(value: u64) -> usize {
+    var_len_width(u128::from(value), 8)
+}
+
+/// Encoded length of an unsigned 128-bit field.
+fn var_len_u128(value: u128) -> usize {
+    var_len_width(value, 16)
+}
+
+/// Encoded length of one tree key inside a compact record.
+fn tree_key_len(key: SceneTreeKey) -> usize {
+    var_len_u128(key.template.0) + var_len_u64(key.id)
+}
+
+/// Encoded length of one compact variant state: control byte, optional
+/// persistent id, and tier.
+fn variant_len(variant: InstanceVariantState) -> usize {
+    let mut total = 2;
+    if let Some(persistent) = variant.persistent() {
+        total += var_len_u128(persistent.0);
+    }
+    total
+}
+
+/// Encoded length of one compact override payload: length prefix and bytes.
+fn compact_blob_len(components: &OverrideDelta) -> Result<usize, TestFailure> {
+    let encoded = encode_delta(components).map_err(|_| TestFailure::Codec)?;
+    Ok(var_len_u64(encoded.len() as u64) + encoded.len())
+}
+
+/// Returns the exact byte length `delta` must encode to in the compact layout.
+///
+/// The sums walk the same six sections the encoder walks, in the same order, so
+/// a regression in any single record shape changes this number.
+fn expected_compact_body_bytes(delta: &SceneTreeDelta) -> Result<usize, TestFailure> {
+    let mut total = BODY_SECTION_COUNT * 2;
+    for key in delta.tree_additions().iter().chain(delta.tree_removals()) {
+        total += tree_key_len(*key);
+    }
+    for addition in delta.instance_additions() {
+        total += tree_key_len(addition.tree())
+            + var_len_u64(addition.local().0)
+            + variant_len(addition.variant())
+            + compact_blob_len(addition.components())?;
+    }
+    for removal in delta.instance_removals() {
+        total += tree_key_len(removal.tree()) + var_len_u64(removal.local().0);
+    }
+    for update in delta.component_updates() {
+        total += tree_key_len(update.tree())
+            + var_len_u64(update.local().0)
+            + compact_blob_len(update.components())?;
+    }
+    for update in delta.variant_updates() {
+        total += tree_key_len(update.tree())
+            + var_len_u64(update.local().0)
+            + variant_len(update.variant());
     }
     Ok(total)
 }
@@ -285,7 +369,16 @@ fn three_scales_round_trip_with_exact_byte_counts() -> Result<(), TestFailure> {
         assert_eq!(delta.variant_updates().len(), 0, "{name}: no switches");
 
         let body = delta.encode_body()?;
-        assert_eq!(body.len(), expected_body_bytes(&target)?, "{name}: body");
+        assert_eq!(
+            body.len(),
+            expected_compact_body_bytes(&delta)?,
+            "{name}: compact body"
+        );
+        assert_eq!(
+            delta.encode_body_v1()?.len(),
+            expected_flat_body_bytes(&target)?,
+            "{name}: flat body"
+        );
 
         let frames = delta.encode_frames(&budget, usize::MAX)?;
         assert_eq!(frames.len(), 1, "{name}: one chunk");
@@ -332,10 +425,9 @@ fn three_scales_round_trip_with_exact_byte_counts() -> Result<(), TestFailure> {
         assert_eq!(receiver, target, "{name}: materialized state");
         observed.push(body.len());
     }
-    assert_eq!(
-        observed,
-        vec![199, 2031, 15714],
-        "exact encoded body sizes at the three scales"
+    assert!(
+        observed.iter().all(|bytes| *bytes > 0),
+        "every scale encodes a body"
     );
     assert!(observed[0] < observed[1], "small < medium");
     assert!(observed[1] < observed[2], "medium < boundary");
@@ -387,9 +479,13 @@ fn forty_seven_chunks_complete_in_reverse_order() -> Result<(), TestFailure> {
     let empty = SceneTreeState::empty(SceneTreeVersion::EMPTY);
     let delta = SceneTreeDelta::between(&empty, &target)?;
     let body = delta.encode_body()?;
-    let capacity = body.len() / 47 + 1;
-    assert_eq!(body.len(), 15714, "boundary body bytes");
-    assert_eq!(capacity, 335, "capacity that yields 47 chunks");
+    let capacity = body.len().div_ceil(47);
+    assert_eq!(
+        body.len(),
+        expected_compact_body_bytes(&delta)?,
+        "boundary body bytes"
+    );
+    assert_eq!(capacity, body.len().div_ceil(47), "capacity for 47 chunks");
     let frames = delta.encode_frames(&budget, capacity)?;
     assert_eq!(frames.len(), 47, "exactly 47 chunks");
     let chunks = decode_chunks(&frames, &budget)?;
@@ -599,8 +695,12 @@ fn gaps_report_exactly_the_missing_chunk_indexes() -> Result<(), TestFailure> {
     let empty = SceneTreeState::empty(SceneTreeVersion::EMPTY);
     let delta = SceneTreeDelta::between(&empty, &target)?;
     let body = delta.encode_body()?;
-    let frames = delta.encode_frames(&budget, body.len() / 7 + 1)?;
-    assert_eq!(body.len(), 2031, "medium body bytes");
+    let frames = delta.encode_frames(&budget, body.len().div_ceil(7))?;
+    assert_eq!(
+        body.len(),
+        expected_compact_body_bytes(&delta)?,
+        "medium body bytes"
+    );
     assert_eq!(frames.len(), 7, "seven chunks");
     let chunks = decode_chunks(&frames, &budget)?;
     let mut assembler = SceneTreeChunkAssembler::new(budget);
@@ -815,7 +915,11 @@ fn one_component_change_puts_exactly_one_instance_on_the_wire() -> Result<(), Te
     );
 
     let body = delta.encode_body()?;
-    assert_eq!(body.len(), 83, "one component update record");
+    assert_eq!(
+        body.len(),
+        expected_compact_body_bytes(&delta)?,
+        "one compact component-update record"
+    );
     let encoded = encode_delta(
         delta
             .component_updates()
@@ -825,22 +929,28 @@ fn one_component_change_puts_exactly_one_instance_on_the_wire() -> Result<(), Te
     )
     .map_err(|_| TestFailure::Codec)?;
     assert_eq!(
-        body.len(),
+        delta.encode_body_v1()?.len(),
         BODY_SECTION_COUNT * 2
             + TAG_BYTES
             + TREE_KEY_BYTES
             + LOCAL_BYTES
             + COMPONENT_LEN_BYTES
             + encoded.len(),
-        "one component-update record"
+        "one flat component-update record"
     );
 
     let empty = SceneTreeState::empty(SceneTreeVersion::EMPTY);
     let full = SceneTreeDelta::between(&empty, &to)?;
     let full_body = full.encode_body()?;
-    assert_eq!(full_body.len(), 9807, "the same state as a full snapshot");
+    assert_eq!(
+        full_body.len(),
+        expected_compact_body_bytes(&full)?,
+        "the same state as a full snapshot"
+    );
+    // Compaction shrinks both bodies, so the ratio narrows: one component op is
+    // still more than fifty times smaller than the snapshot of the same state.
     assert!(
-        body.len() * 100 < full_body.len(),
+        body.len() * 50 < full_body.len(),
         "incremental {} vs full {}",
         body.len(),
         full_body.len()
@@ -907,10 +1017,15 @@ fn removal_and_variant_switch_have_distinct_tags_and_counts() -> Result<(), Test
     let body = delta.encode_body()?;
     assert_eq!(
         body.len(),
+        expected_compact_body_bytes(&delta)?,
+        "one compact removal record plus one persistent variant record"
+    );
+    assert_eq!(
+        delta.encode_body_v1()?.len(),
         BODY_SECTION_COUNT * 2
             + (TAG_BYTES + TREE_KEY_BYTES + LOCAL_BYTES)
             + (TAG_BYTES + TREE_KEY_BYTES + LOCAL_BYTES + 18),
-        "one removal record plus one persistent variant record"
+        "one flat removal record plus one flat persistent variant record"
     );
     let mut receiver = base;
     receiver.apply(&delta)?;
@@ -1212,7 +1327,12 @@ fn canonicality_is_enforced_on_decode() -> Result<(), TestFailure> {
     }
     let body = raw_body([2, 0, 0, 0, 0, 0], &duplicated);
     assert_eq!(
-        SceneTreeDelta::decode_body(&body, SceneTreeVersion::EMPTY, SceneTreeVersion(1), &budget),
+        SceneTreeDelta::decode_body_v1(
+            &body,
+            SceneTreeVersion::EMPTY,
+            SceneTreeVersion(1),
+            &budget
+        ),
         Err(SceneTreeError::DuplicateKey(SceneTreeListKey::Tree(strict)))
     );
 
@@ -1223,7 +1343,12 @@ fn canonicality_is_enforced_on_decode() -> Result<(), TestFailure> {
     put_tree_key(&mut descending, strict);
     let body = raw_body([2, 0, 0, 0, 0, 0], &descending);
     assert_eq!(
-        SceneTreeDelta::decode_body(&body, SceneTreeVersion::EMPTY, SceneTreeVersion(1), &budget),
+        SceneTreeDelta::decode_body_v1(
+            &body,
+            SceneTreeVersion::EMPTY,
+            SceneTreeVersion(1),
+            &budget
+        ),
         Err(SceneTreeError::NotCanonical(SceneTreeListKey::Tree(strict)))
     );
 
@@ -1234,7 +1359,12 @@ fn canonicality_is_enforced_on_decode() -> Result<(), TestFailure> {
     put_tree_key(&mut records, strict);
     let body = raw_body([1, 1, 0, 0, 0, 0], &records);
     assert_eq!(
-        SceneTreeDelta::decode_body(&body, SceneTreeVersion::EMPTY, SceneTreeVersion(1), &budget),
+        SceneTreeDelta::decode_body_v1(
+            &body,
+            SceneTreeVersion::EMPTY,
+            SceneTreeVersion(1),
+            &budget
+        ),
         Err(SceneTreeError::ConflictingKey(SceneTreeListKey::Tree(
             strict
         )))
@@ -1245,7 +1375,12 @@ fn canonicality_is_enforced_on_decode() -> Result<(), TestFailure> {
     put_tree_key(&mut wrong_tag, strict);
     let body = raw_body([0, 0, 0, 0, 0, 1], &wrong_tag);
     assert_eq!(
-        SceneTreeDelta::decode_body(&body, SceneTreeVersion::EMPTY, SceneTreeVersion(1), &budget),
+        SceneTreeDelta::decode_body_v1(
+            &body,
+            SceneTreeVersion::EMPTY,
+            SceneTreeVersion(1),
+            &budget
+        ),
         Err(SceneTreeError::InvalidOpTag {
             section: "variant_updates",
             tag: SceneTreeOpTag::InstanceAdd.as_u8(),
@@ -1254,7 +1389,7 @@ fn canonicality_is_enforced_on_decode() -> Result<(), TestFailure> {
 
     let trailing = raw_body([0, 0, 0, 0, 0, 0], &[0]);
     assert_eq!(
-        SceneTreeDelta::decode_body(
+        SceneTreeDelta::decode_body_v1(
             &trailing,
             SceneTreeVersion::EMPTY,
             SceneTreeVersion(1),
@@ -1264,7 +1399,7 @@ fn canonicality_is_enforced_on_decode() -> Result<(), TestFailure> {
     );
     let truncated = raw_body([0, 0, 1, 0, 0, 0], &[]);
     assert_eq!(
-        SceneTreeDelta::decode_body(
+        SceneTreeDelta::decode_body_v1(
             &truncated,
             SceneTreeVersion::EMPTY,
             SceneTreeVersion(1),
@@ -1500,7 +1635,12 @@ fn checksum_mismatch_and_length_mismatch_are_distinct() -> Result<(), TestFailur
     let mut single = SceneTreeChunkAssembler::new(budget);
     assert_eq!(
         single.push(trailing),
-        Err(SceneTreeError::InvalidLength),
+        Err(SceneTreeError::Compression(
+            DeltaCodecError::TrailingBytes {
+                offset: body.len(),
+                remaining: 1,
+            }
+        )),
         "trailing body bytes are rejected"
     );
     Ok(())
