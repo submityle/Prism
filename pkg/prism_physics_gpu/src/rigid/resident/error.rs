@@ -140,6 +140,39 @@ pub enum ResidentRigidError {
         /// The generation the handle was minted at.
         generation: u32,
     },
+    /// A body handle addressed a slot this world never handed out.
+    ///
+    /// Handles are minted by
+    /// [`add_body`](super::GpuResidentRigidWorld::add_body); a slot index at or
+    /// past the configured body capacity is not one of them. This is what a
+    /// handle from a *different* world, or a forged one, looks like.
+    BodyHandleUnknown {
+        /// The slot the handle named.
+        slot: u32,
+    },
+    /// A body handle named a slot that is not live at that generation.
+    ///
+    /// A handle is a `(slot, generation)` pair. Removing a body bumps the slot's
+    /// generation, so the same handle used twice — the duplicate case — and a
+    /// handle whose slot has since been reused by a *different* body are both
+    /// this error rather than a silent removal of the wrong body.
+    BodyHandleReleased {
+        /// The slot the handle named.
+        slot: u32,
+        /// The generation the handle was minted at.
+        generation: u32,
+    },
+    /// A body could not be added because every configured slot is live.
+    ///
+    /// Body capacity is fixed at construction so the bind groups, the joint row
+    /// table, and the hierarchy's leaf set survive mutation; growing it means
+    /// rebuilding the world. Nothing is mutated by the refused add.
+    BodyCapacityExceeded {
+        /// The number of live bodies the add would have produced.
+        bodies: usize,
+        /// The configured body capacity.
+        capacity: u32,
+    },
     /// The per-frame pair capacity was exceeded.
     ///
     /// The frame that overflowed is not continued: the device clamps its work
@@ -264,6 +297,19 @@ impl fmt::Display for ResidentRigidError {
             ResidentRigidError::JointHandleReleased { slot, generation } => write!(
                 f,
                 "joint handle for slot {slot} at generation {generation} has already been removed"
+            ),
+            ResidentRigidError::BodyHandleUnknown { slot } => write!(
+                f,
+                "body handle names slot {slot}, which this world never issued"
+            ),
+            ResidentRigidError::BodyHandleReleased { slot, generation } => write!(
+                f,
+                "body handle for slot {slot} at generation {generation} has already been removed"
+            ),
+            ResidentRigidError::BodyCapacityExceeded { bodies, capacity } => write!(
+                f,
+                "adding a body would hold {bodies} bodies but the configured body capacity is \
+                 {capacity}"
             ),
             ResidentRigidError::PairCapacityExceeded { capacity } => write!(
                 f,

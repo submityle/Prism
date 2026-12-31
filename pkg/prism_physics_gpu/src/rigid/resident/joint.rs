@@ -577,15 +577,22 @@ pub(crate) struct ArticulationLists {
     ///
     /// The same partition as [`Self::component_bodies`], transposed: a mutation
     /// that has to wake "the island body `a` is in" reads it directly instead of
-    /// searching the slabs.
+    /// searching the slabs. A retired body slot holds [`ISLAND_NONE`]: it is in no
+    /// island, so a wake addressed to it has nowhere to go.
     pub body_island: Vec<u32>,
     /// Incident joint indices, ascending per body.
     pub body_joints: Vec<u32>,
-    /// `body count + 1` boundaries into [`Self::body_joints`].
+    /// `body stride + 1` boundaries into [`Self::body_joints`].
     pub body_joint_offsets: Vec<u32>,
 }
 
-/// Builds the connectivity lists for the joint slot table over `body_count` bodies.
+/// The island id of a body slot that is in no island.
+///
+/// Retired body slots are not islands of their own: an island of one is still
+/// something the sleep and wake passes test, and a retired slot must not be.
+pub(crate) const ISLAND_NONE: u32 = u32::MAX;
+
+/// Builds the connectivity lists for the joint slot table over `stride` body lanes.
 ///
 /// `slots` is the packed slot table, so the body pair of each live joint is
 /// already validated and in range; a retired slot (`None`, or a slot the device
@@ -593,12 +600,23 @@ pub(crate) struct ArticulationLists {
 /// incident joint is an island of one: it keeps the unarticulated sleep rule and
 /// can be woken by contacts alone.
 ///
+/// `live` marks which body lanes are in use. A retired lane appears in no list: it
+/// is in no island (its [`ArticulationLists::body_island`] entry is [`ISLAND_NONE`]),
+/// so neither the island walks nor the island count see it, and it has no incident
+/// joints by construction — removing a body kills them.
+///
 /// The lists are a pure function of the live *set* — not of the slot indices, and
 /// not of the order the joints were authored or re-added in — so a world that
 /// added a joint in a different order gets the same islands.
-pub(crate) fn articulation_lists(slots: &[Option<GpuJoint>], body_count: u32) -> ArticulationLists {
-    let count = body_count as usize;
-    let live: Vec<(u32, &GpuJoint)> = slots
+pub(crate) fn articulation_lists(
+    slots: &[Option<GpuJoint>],
+    body_stride: u32,
+    live: &[bool],
+) -> ArticulationLists {
+    let count = body_stride as usize;
+    let is_live = |index: u32| live.get(index as usize).copied().unwrap_or(false);
+    let live_count = (0..body_stride).filter(|index| is_live(*index)).count();
+    let edges: Vec<(u32, &GpuJoint)> = slots
         .iter()
         .enumerate()
         .filter_map(|(slot, joint)| {
@@ -610,7 +628,7 @@ pub(crate) fn articulation_lists(slots: &[Option<GpuJoint>], body_count: u32) ->
     // Union-find over the joint edges. Path halving with the smaller root winning
     // keeps the representative of an island equal to its smallest body index, so
     // the island numbering below is a function of the body set alone.
-    let mut parent: Vec<u32> = (0..body_count).collect();
+    let mut parent: Vec<u32> = (0..body_stride).collect();
     fn find(parent: &mut [u32], mut index: u32) -> u32 {
         while parent[index as usize] != index {
             let grandparent = parent[parent[index as usize] as usize];
@@ -619,7 +637,7 @@ pub(crate) fn articulation_lists(slots: &[Option<GpuJoint>], body_count: u32) ->
         }
         index
     }
-    for (_, joint) in &live {
+    for (_, joint) in &edges {
         let (a, b) = (joint.ab[0], joint.ab[1]);
         let (root_a, root_b) = (find(&mut parent, a), find(&mut parent, b));
         if root_a != root_b {
@@ -631,36 +649,49 @@ pub(crate) fn articulation_lists(slots: &[Option<GpuJoint>], body_count: u32) ->
             parent[high as usize] = low;
         }
     }
-    let mut island_of = vec![0u32; count];
+    // A retired lane is in no island. No live joint can name one — removing a body
+    // kills its incident joints — so an edge onto a retired lane would be a
+    // contradiction; skipping such a lane drops the edge, which keeps the islands a
+    // function of the live set rather than of a stale row.
+    let mut island_of = vec![ISLAND_NONE; count];
     let mut island_count = 0u32;
-    for index in 0..body_count {
+    for index in 0..body_stride {
+        if !is_live(index) {
+            continue;
+        }
         let root = find(&mut parent, index);
         if root == index {
             island_of[index as usize] = island_count;
             island_count += 1;
         } else {
-            // The representative is a smaller body index, whose island id is
-            // already assigned: the sweep is ascending.
+            // The representative is a smaller live body index (the smaller root
+            // always wins), whose island id is already assigned: the sweep is
+            // ascending.
             island_of[index as usize] = island_of[root as usize];
         }
     }
     let mut island_offsets = vec![0u32; island_count as usize + 1];
-    for island in &island_of {
-        island_offsets[*island as usize + 1] += 1;
+    for index in 0..body_stride {
+        if is_live(index) {
+            island_offsets[island_of[index as usize] as usize + 1] += 1;
+        }
     }
     for island in 0..island_count as usize {
         island_offsets[island + 1] += island_offsets[island];
     }
     let mut cursor = island_offsets[..island_count as usize].to_vec();
-    let mut component_bodies = vec![0u32; count];
-    for index in 0..body_count {
+    let mut component_bodies = vec![0u32; live_count];
+    for index in 0..body_stride {
+        if !is_live(index) {
+            continue;
+        }
         let slot = &mut cursor[island_of[index as usize] as usize];
         component_bodies[*slot as usize] = index;
         *slot += 1;
     }
 
     let mut body_joint_offsets = vec![0u32; count + 1];
-    for (_, joint) in &live {
+    for (_, joint) in &edges {
         body_joint_offsets[joint.ab[0] as usize + 1] += 1;
         if joint.ab[1] != joint.ab[0] {
             body_joint_offsets[joint.ab[1] as usize + 1] += 1;
@@ -671,7 +702,7 @@ pub(crate) fn articulation_lists(slots: &[Option<GpuJoint>], body_count: u32) ->
     }
     let mut tails = body_joint_offsets[..count].to_vec();
     let mut body_joints = vec![0u32; body_joint_offsets[count] as usize];
-    for (index, joint) in &live {
+    for (index, joint) in &edges {
         let (a, b) = (joint.ab[0], joint.ab[1]);
         // A body's slab lists each incident joint once; a self-joint would list
         // its body twice, and validation rejects one, but the slab stays

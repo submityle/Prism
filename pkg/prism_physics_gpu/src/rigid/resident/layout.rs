@@ -258,6 +258,36 @@ impl GpuBody {
     pub(crate) fn is_asleep(self) -> bool {
         (self.flags[0] & crate::rigid::resident::FLAG_ASLEEP) != 0
     }
+
+    /// The lane a retired body slot holds.
+    ///
+    /// A retired lane keeps its place in every per-body array — the buffers and
+    /// the bind groups are fixed at construction, so slots are reused rather than
+    /// reclaimed — and the retired shape kind is what every pass keys on to skip
+    /// it: no dynamic flag (so it is never integrated, never woken, and counts as
+    /// immovable in a joint row), no contacts (the broad phase refuses a retired
+    /// partner and `update_aabb` gives it an inverted box, which overlaps nothing
+    /// and contributes nothing to the refit), and no published instance row.
+    ///
+    /// Every other field is zero, so a retired lane that some pass does read — the
+    /// body positions `read_bodies` reports, for instance — reads a body at rest at
+    /// the origin with zero velocities rather than a stale pose.
+    pub(crate) fn retired() -> GpuBody {
+        GpuBody {
+            flags: [0, crate::rigid::resident::SHAPE_RETIRED, 0, 0],
+            ..GpuBody::default()
+        }
+    }
+
+    /// Whether this lane is a retired slot.
+    pub(crate) fn is_retired(self) -> bool {
+        self.flags[1] == crate::rigid::resident::SHAPE_RETIRED
+    }
+
+    /// The shape kind this lane carries.
+    pub(crate) fn shape_kind(self) -> u32 {
+        self.flags[1]
+    }
 }
 
 #[cfg(test)]

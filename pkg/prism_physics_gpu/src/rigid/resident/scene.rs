@@ -583,6 +583,36 @@ pub struct ResidentWorldConfig {
     pub sleep_angular_velocity: f32,
     /// How long a body must stay quiet before it sleeps, in seconds.
     pub sleep_time: f32,
+    /// Body slots the world reserves, or `None` — the default — for exactly as
+    /// many slots as the authored scene has bodies.
+    ///
+    /// Slot capacity is what makes
+    /// [`add_body`](super::GpuResidentRigidWorld::add_body) possible: the arrays
+    /// the bind groups are built around are allocated once, at construction, so a
+    /// body added later must land in a lane that already exists.
+    ///
+    /// One spare slot costs **484 bytes of device memory**: the 176-byte body
+    /// record, its 176-byte readback lane, 96 bytes of per-body scratch (wake
+    /// flags, incidence counts and tails, joint row counts, tails and fanout, body
+    /// to joint offsets, island membership and offsets, the instance row table)
+    /// and 36 bytes for its hierarchy leaf (two `vec4` bounds and a parent link).
+    /// The pair and incidence capacities follow the slot count unless they are set
+    /// explicitly, so filling the capacity cannot overflow them.
+    ///
+    /// Capacity is fixed after construction, and the reason it cannot grow is the
+    /// same reason the world has one: every bind group, the hierarchy's leaf set
+    /// and the three scan pyramids are bound to buffers sized from it, so a
+    /// reallocation would rebuild all of them and drop the warm-start state the
+    /// world exists to keep. Growing the world is therefore a rebuild — the one
+    /// operation [`add_body`](super::GpuResidentRigidWorld::add_body) exists to
+    /// avoid — and reserving capacity up front is how a caller avoids it.
+    ///
+    /// `None` (the default) reserves exactly the authored count, which leaves an
+    /// existing scene byte-identical — same allocations, same trajectories — and
+    /// makes adding a body to such a world
+    /// [`BodyCapacityExceeded`](super::ResidentRigidError::BodyCapacityExceeded)
+    /// rather than a silent reallocation.
+    pub body_capacity: Option<u32>,
     /// Candidate pair slots allocated per frame, or `None` for the default
     /// sizing heuristic.
     pub pair_capacity: Option<u32>,
@@ -700,6 +730,7 @@ impl Default for ResidentWorldConfig {
             sleep_linear_velocity: 0.05,
             sleep_angular_velocity: 0.05,
             sleep_time: 0.5,
+            body_capacity: None,
             pair_capacity: None,
             joint_capacity: 0,
             joint_damping: ResidentJointDamping::ZERO,
@@ -781,6 +812,20 @@ impl ResidentWorldConfig {
             if capacity > super::MAX_PAIR_CAPACITY {
                 return Err(ResidentRigidError::InvalidInput {
                     what: "pair capacity",
+                    reason: "exceeds the largest indirect dispatch the device can express",
+                });
+            }
+        }
+        if let Some(capacity) = self.body_capacity {
+            if capacity == 0 {
+                return Err(ResidentRigidError::InvalidInput {
+                    what: "body capacity",
+                    reason: "must be at least one body slot",
+                });
+            }
+            if capacity > super::MAX_BODY_CAPACITY {
+                return Err(ResidentRigidError::InvalidInput {
+                    what: "body capacity",
                     reason: "exceeds the largest indirect dispatch the device can express",
                 });
             }

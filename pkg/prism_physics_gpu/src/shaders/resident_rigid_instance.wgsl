@@ -17,6 +17,11 @@
 
 const INSTANCE_ROW_NONE: u32 = 0xffffffffu;
 
+// Shape kind of a retired body slot; must match `SHAPE_RETIRED` in
+// `resident_rigid_step.wgsl`. A retired slot publishes nothing, whatever the row
+// table says.
+const SHAPE_RETIRED: u32 = 4u;
+
 // Set once per publish pass, by invocation zero of the pass. The step path's
 // revision counter, one lane past the counters `reset_scratch` clears, so it only
 // ever counts up.
@@ -78,6 +83,9 @@ fn publish_instances(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let row = row_of_body[index];
     if (row == INSTANCE_ROW_NONE) {
+        return;
+    }
+    if (bodies[index].flags.y == SHAPE_RETIRED) {
         return;
     }
 

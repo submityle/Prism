@@ -642,8 +642,8 @@ pub use joint::{
 };
 pub use scene::{ResidentBody, ResidentShape, ResidentWorldConfig, DEFAULT_FRICTION};
 pub use world::{
-    GpuResidentRigidWorld, ResidentBodySnapshot, ResidentContactManifoldSnapshot,
-    ResidentContactPointSnapshot, ResidentMetrics,
+    GpuResidentRigidWorld, ResidentBodyHandle, ResidentBodySnapshot,
+    ResidentContactManifoldSnapshot, ResidentContactPointSnapshot, ResidentMetrics,
 };
 
 /// Body flag: the body moves under forces (it has a positive inverse mass).
@@ -668,6 +668,15 @@ pub(crate) const SHAPE_BOX: u32 = 1;
 pub(crate) const SHAPE_HALFSPACE: u32 = 2;
 /// Shape kind: capsule (segment `a`-`b` plus radius).
 pub(crate) const SHAPE_CAPSULE: u32 = 3;
+/// Shape kind of a retired body slot.
+///
+/// A slot that [`remove_body`](world::GpuResidentRigidWorld::remove_body) has
+/// returned to the free list stays in the arrays — the bind groups and the
+/// hierarchy's leaf set are fixed at construction, so lanes are reused, never
+/// reclaimed — and this kind is what every pass keys on to skip it: no contacts,
+/// no joint row, no instance row, an inverted bounding box, and a cleared
+/// dynamic flag.
+pub(crate) const SHAPE_RETIRED: u32 = 4;
 
 /// Largest pair count the resident indirect argument block can express.
 ///
@@ -682,6 +691,14 @@ pub(crate) const MAX_PAIR_CAPACITY: u32 = 65_535 * 64;
 /// `65_535` workgroups of 64 would silently truncate every joint-shaped
 /// dispatch, so it is a configuration error instead.
 pub(crate) const MAX_JOINT_CAPACITY: u32 = 65_535 * 64;
+
+/// Largest body capacity the resident indirect argument block can express.
+///
+/// The same one-lane bound as [`MAX_PAIR_CAPACITY`]: the per-body dispatch
+/// arguments are built on the device from the body array length, and a capacity
+/// above `65_535` workgroups of 64 would silently truncate them, so it is a
+/// configuration error instead.
+pub(crate) const MAX_BODY_CAPACITY: u32 = 65_535 * 64;
 
 /// Validates a scene and configuration without touching a device.
 ///
@@ -708,6 +725,18 @@ pub fn validate_scene(
     if u32::try_from(bodies.len()).is_err() {
         return Err(ResidentRigidError::TooManyBodies {
             bodies: bodies.len(),
+        });
+    }
+    // Slot capacity reserves room for bodies added after construction, so a
+    // capacity below the authored count could not hold the scene it was built
+    // from. `ResidentWorldConfig::validated` bounds it from above.
+    let reserved = config
+        .body_capacity
+        .map(|capacity| usize::try_from(capacity).unwrap_or(usize::MAX));
+    if reserved.is_some_and(|capacity| capacity < bodies.len()) {
+        return Err(ResidentRigidError::InvalidInput {
+            what: "body capacity",
+            reason: "is smaller than the authored body count",
         });
     }
     for body in bodies {

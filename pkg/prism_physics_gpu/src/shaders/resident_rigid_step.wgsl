@@ -65,10 +65,19 @@ const SHAPE_SPHERE: u32 = 0u;
 const SHAPE_BOX: u32 = 1u;
 const SHAPE_HALFSPACE: u32 = 2u;
 const SHAPE_CAPSULE: u32 = 3u;
+// A body slot that has been returned to the free list. The lane stays in every
+// per-body array — the buffers and the leaf set are fixed at construction, so
+// slots are reused, never reclaimed — and this kind is what every pass keys on to
+// skip it: no contacts, no joint row, no instance row, and an inverted box.
+const SHAPE_RETIRED: u32 = 4u;
 
 const FLAG_DYNAMIC: u32 = 1u;
 const FLAG_ASLEEP: u32 = 2u;
 const FLAG_WAKE: u32 = 4u;
+
+// Extent of the inverted box a spare or retired body slot carries. Must match
+// `RETIRED_EXTENT` in `../rigid/resident/world.rs`.
+const RETIRED_EXTENT: f32 = 3.0e38;
 
 const COUNTER_PAIRS: u32 = 0u;
 const COUNTER_OVERFLOW: u32 = 1u;
@@ -491,6 +500,15 @@ fn update_aabb(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let body = bodies[i];
     let kind = body.flags.y;
+    // A retired slot owns a leaf but must never be a candidate: hand the refit an
+    // inverted box. `overlaps` rejects it against every real box, and because the
+    // refit is a component-wise min/max it contributes nothing to any ancestor, so
+    // the rest of the tree is exactly what it would be without the slot.
+    if (kind == SHAPE_RETIRED) {
+        aabb_min[i] = vec4<f32>(RETIRED_EXTENT, RETIRED_EXTENT, RETIRED_EXTENT, 0.0);
+        aabb_max[i] = vec4<f32>(-RETIRED_EXTENT, -RETIRED_EXTENT, -RETIRED_EXTENT, 0.0);
+        return;
+    }
     var lo = body.pos.xyz;
     var hi = body.pos.xyz;
     if (kind == SHAPE_SPHERE) {
@@ -627,7 +645,9 @@ fn gather_neighbors(owner_slot: u32, write_base: i32) -> u32 {
                         // Halfspaces own their pairs (see `owner_pairs`): listing
                         // them here as well would emit each halfspace contact
                         // twice and double its impulse.
-                        if (slot > owner_slot && bodies[partner].flags.y != SHAPE_HALFSPACE) {
+                        if (slot > owner_slot
+                            && bodies[partner].flags.y != SHAPE_HALFSPACE
+                            && bodies[partner].flags.y != SHAPE_RETIRED) {
                             if (write_base >= 0) {
                                 let at = u32(write_base) + emitted;
                                 if (at < params.counts.z) {
@@ -662,12 +682,21 @@ fn gather_neighbors(owner_slot: u32, write_base: i32) -> u32 {
 // box, so it can never be a tree candidate and instead owns its pairs).
 fn owner_pairs(owner_slot: u32, write_base: i32) -> u32 {
     let owner_body = sorted_indices[owner_slot];
+    // A retired slot is not a body: skip it without walking the tree. Its inverted
+    // box would fail every overlap test anyway, so this is the same answer for less
+    // work — and the halfspace branch below enumerates bodies by index, where an
+    // inverted box is not consulted at all.
+    if (bodies[owner_body].flags.y == SHAPE_RETIRED) {
+        return 0u;
+    }
     if (bodies[owner_body].flags.y != SHAPE_HALFSPACE) {
         return gather_neighbors(owner_slot, write_base);
     }
     var emitted: u32 = 0u;
     for (var other = 0u; other < params.counts.x; other = other + 1u) {
-        if (other == owner_body || bodies[other].flags.y == SHAPE_HALFSPACE) {
+        if (other == owner_body
+            || bodies[other].flags.y == SHAPE_HALFSPACE
+            || bodies[other].flags.y == SHAPE_RETIRED) {
             continue;
         }
         if (write_base >= 0) {

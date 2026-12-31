@@ -74,17 +74,48 @@ use super::instance::{
 use super::joint::{
     articulation_lists, check_body_range, pack_joint_from_poses, pack_joints,
     validate_joint_geometry, ResidentJoint, ResidentJointDamping, ResidentJointHandle,
-    ResidentJointSnapshot,
+    ResidentJointSnapshot, ISLAND_NONE,
 };
 use super::layout::{
     GpuBody, GpuImpulse, GpuJoint, GpuJointImpulse, GpuManifold, GpuParams, COUNTER_ARRAY_LEN,
     JOINT_KIND_DEAD, MAX_POINTS,
 };
 use super::scene::{ResidentBody, ResidentShape, ResidentWorldConfig};
-use super::{validate_scene_with_joints, FLAG_DYNAMIC};
+use super::{
+    pair_is_supported, validate_scene_with_joints, FLAG_DYNAMIC, SHAPE_BOX, SHAPE_CAPSULE,
+    SHAPE_HALFSPACE, SHAPE_SPHERE,
+};
 
 /// Workgroup size of every resident kernel, matching `@workgroup_size(64)`.
 const WORKGROUP: u32 = 64;
+
+/// Byte offset of the `counts` lane in [`GpuParams`].
+///
+/// A body mutation rewrites it in place; the layout is `gravity, damping, soft,
+/// counts`, so the offset is three `vec4`s rather than a magic 48.
+const PARAMS_COUNTS_OFFSET: u64 = core::mem::offset_of!(GpuParams, counts) as u64;
+
+/// Extent of the inverted box a spare or retired body slot carries.
+///
+/// The hierarchy's leaf set is fixed at the body *slot* count, so every spare slot
+/// owns a leaf and has to be given a box at construction. An inverted box is the
+/// right placeholder: `overlaps` rejects it against every real box, the bounds
+/// refit takes a component-wise min/max so it contributes nothing to any ancestor,
+/// and a subtree of nothing but spare slots stays the cleared identity. It must
+/// match the retired branch of `update_aabb` in `resident_rigid_step.wgsl`.
+pub(crate) const RETIRED_EXTENT: f32 = 3.0e38;
+
+/// How far the region a removal probes for resting neighbours is grown.
+///
+/// Two cells of the default slop: a body that was resting on the departing one
+/// touched it to within the solver's own tolerance, so a box that overlaps only
+/// inside this margin was still in contact.
+const WAKE_MARGIN: f32 = 0.05;
+
+/// The inverted box a spare or retired body slot carries.
+fn retired_box() -> Aabb {
+    Aabb::new(Vec3::splat(RETIRED_EXTENT), Vec3::splat(-RETIRED_EXTENT))
+}
 
 /// Largest workgroup count this device class accepts along one dimension; must
 /// match `MAX_GROUPS` in `resident_rigid_args.wgsl`.
@@ -166,10 +197,11 @@ fn next_world_id() -> u64 {
 /// A uniform buffer the host may rewrite with [`Queue::write_buffer`].
 ///
 /// `buffer::uniform` is a write-once buffer: correct for the parameter blocks a
-/// frame never edits, wrong for the three a mutation republishes (the joint extent
-/// in the joint block and the joint-args block, the island and joint counts in the
-/// articulation block). Those need `COPY_DST` as well, and only the mutation writes
-/// them, so they stay out of the step path exactly like the rest.
+/// frame never edits, wrong for the four a mutation republishes (the body extent
+/// in the parameter block, the joint extent in the joint block and the joint-args
+/// block, the island and joint counts in the articulation block). Those need
+/// `COPY_DST` as well, and only a mutation writes them, so they stay out of the
+/// step path exactly like the rest.
 fn writable_uniform<T: Pod>(device: &Device, queue: &Queue, label: &str, value: &T) -> Buffer {
     let buffer = device.create_buffer(&BufferDescriptor {
         label: Some(label),
@@ -344,6 +376,58 @@ struct JointParams {
     counts: [u32; 4],
     /// x position-projection factor, yzw reserved.
     info: [f32; 4],
+}
+
+/// A handle that names one live body of a world.
+///
+/// The handle is what [`GpuResidentRigidWorld::add_body`] hands back and what
+/// [`GpuResidentRigidWorld::remove_body`] takes. It is deliberately not an
+/// index: a removed slot is reused, so a bare index would silently address a
+/// different body after the removal. `slot` names the array lane, `generation`
+/// changes every time that lane is retired, and `world` identifies the world
+/// that minted it — a stale handle and a foreign handle are both rejected with a
+/// typed error rather than acting on whatever is in the slot now.
+///
+/// A handle from [`GpuResidentRigidWorld::body_handle`] is the same value the
+/// corresponding `add_body` returned, so an authored body index converts into a
+/// handle and back without keeping a side table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResidentBodyHandle {
+    /// The array slot this handle names.
+    slot: u32,
+    /// The generation the slot was at when the handle was minted.
+    generation: u32,
+    /// The world that minted the handle.
+    world: u64,
+}
+
+impl ResidentBodyHandle {
+    /// The slot this handle names, for diagnostics.
+    #[must_use]
+    pub const fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    /// The generation this handle was minted at, for diagnostics.
+    #[must_use]
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// The id of the world that minted this handle, for diagnostics.
+    #[must_use]
+    pub const fn world(&self) -> u64 {
+        self.world
+    }
+
+    /// Mints a handle for `slot` at `generation` in `world`.
+    pub(crate) const fn new(slot: u32, generation: u32, world: u64) -> Self {
+        Self {
+            slot,
+            generation,
+            world,
+        }
+    }
 }
 
 /// A host-side view of one body, as read back by
@@ -759,10 +843,32 @@ pub struct GpuResidentRigidWorld {
     /// Relaxation iterations per substep.
     relax_iterations: u32,
 
-    /// Number of simulated bodies.
+    /// Number of live bodies.
+    ///
+    /// A body authoring call changes this; a step never does.
     body_count: u32,
-    /// Capacity of the per-body scratch arrays (body count plus one sentinel).
+    /// Body slots the world reserved at construction.
+    ///
+    /// Every per-body array and the hierarchy's leaf set are allocated at this
+    /// count, so a runtime [`Self::add_body`] writes a lane that already exists
+    /// rather than reallocating a buffer a bind group holds. Fixed for the life of
+    /// the world: growing it means rebuilding.
     body_capacity: u32,
+    /// Length of the per-body arrays: [`Self::body_capacity`] plus one sentinel
+    /// lane.
+    ///
+    /// The per-body scans turn a histogram into slab offsets by reading one
+    /// boundary past the last body, and the only pass that clears those arrays is
+    /// bounded by the array length itself, so the sentinel has to be inside that
+    /// bound.
+    body_stride: u32,
+    /// One past the highest live body slot, i.e. the extent every per-body pass is
+    /// dispatched over.
+    ///
+    /// Shrinks back over retired slots the way [`Self::joint_extent`] does, so a
+    /// world whose spare slots are all above the extent pays nothing for them on
+    /// the step path beyond the arrays themselves.
+    body_extent: u32,
     /// Capacity of the candidate-pair buffers.
     pair_capacity: u32,
     /// Capacity of the incidence slab.
@@ -796,6 +902,36 @@ pub struct GpuResidentRigidWorld {
     island_bodies: Vec<u32>,
     /// `island_count + 1` slab boundaries into [`Self::island_bodies`].
     island_offsets: Vec<u32>,
+    /// Host mirror of the body lanes, one per slot.
+    ///
+    /// The authoritative record of what each slot *is* — inverse mass, shape kind,
+    /// liveness — as opposed to where it currently is. None of it changes on the
+    /// device (a body's mass and shape are fixed for its life), so the mirror is
+    /// exact without a readback, and the two runtime decisions that must not
+    /// synchronise the device read it: whether a body can be woken, and whether a
+    /// shape pair has a kernel. A retired lane holds
+    /// [`GpuBody::retired`](super::layout::GpuBody).
+    body_authored: Vec<GpuBody>,
+    /// Generation of every body slot, bumped when a slot is retired.
+    ///
+    /// A handle is `(slot, generation)`, so this is what makes a spent handle
+    /// distinguishable from a live one that happens to name the same slot after
+    /// reuse.
+    body_generations: Vec<u32>,
+    /// Host mirror of the authored box of every slot.
+    ///
+    /// Written once per body at construction or at the moment it is added, and
+    /// reverted to [`retired_box`] when its slot retires — the pose the device
+    /// holds is never read back for it. This is what lets a removal wake the bodies
+    /// that were resting on the departing one without a readback: a sleeping body
+    /// only ever wakes because something touches it, and the something just left.
+    body_boxes: Vec<Aabb>,
+    /// Spare body slots, LIFO: the last entry is handed out first.
+    ///
+    /// Initialised with the slots above the authored block in ascending order, so
+    /// the first runtime add takes slot `body_count`, the next `body_count + 1`,
+    /// and so on; a removal pushes its slot back and the next add reuses it.
+    body_free: Vec<u32>,
     /// The island each body belongs to, indexed by body. The transpose of
     /// [`Self::island_bodies`], maintained by [`Self::rebake_articulation`] so a
     /// mutation can name "the island body `a` is in" without scanning the slabs.
@@ -1010,13 +1146,36 @@ impl GpuResidentRigidWorld {
         config: ResidentWorldConfig,
     ) -> Result<GpuResidentRigidWorld, ResidentRigidError> {
         validate_scene_with_joints(bodies, joints, config)?;
-        let view = shapes_and_boxes(bodies)?;
+        let mut view = shapes_and_boxes(bodies)?;
         let count = view.bodies.len();
 
         let device = ctx.device().clone();
         let queue = ctx.queue().clone();
         let body_count = u32::try_from(count)
             .map_err(|_| ResidentRigidError::TooManyBodies { bodies: count })?;
+        // Slot capacity. Bodies are added to and removed from *slots* after
+        // construction, so every per-body array — and the hierarchy's leaf set —
+        // is allocated at the slot count rather than at the authored count.
+        // `None` reserves exactly the authored count, which is what leaves a world
+        // built before runtime authoring existed byte-for-byte the world it was.
+        let body_capacity = config.body_capacity.unwrap_or(body_count);
+        if body_capacity < body_count {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "body capacity",
+                reason: "is smaller than the authored body count",
+            });
+        }
+        // One lane past the last slot is the sentinel the per-body scans need:
+        // their last boundary has to be a zero the cleared arrays supply.
+        let body_stride = body_capacity
+            .checked_add(1)
+            .ok_or(ResidentRigidError::TooManyBodies { bodies: count })?;
+        // Spare slots start retired: the body array and the leaf boxes are padded
+        // to the slot count, so a later `add_body` writes a lane that already
+        // exists instead of resizing a buffer a bind group holds.
+        view.bodies
+            .resize(body_capacity as usize, GpuBody::retired());
+        view.boxes.resize(body_capacity as usize, retired_box());
         let packed_joints = pack_joints(joints, bodies, config.joint_damping)?;
         let joint_count = u32::try_from(packed_joints.len()).map_err(|_| {
             ResidentRigidError::JointCapacityExceeded {
@@ -1043,18 +1202,14 @@ impl GpuResidentRigidWorld {
         // slab the quiet test reads. Both are properties of the live joint set,
         // baked here — and re-baked by every mutation — so no device pass has to
         // re-derive them.
-        let articulation = articulation_lists(&joint_table, body_count);
+        let body_authored = view.bodies.clone();
+        let live_mask: Vec<bool> = (0..body_stride).map(|index| index < body_count).collect();
+        let articulation = articulation_lists(&joint_table, body_stride, &live_mask);
         let island_count = u32::try_from(articulation.component_offsets.len().saturating_sub(1))
             .map_err(|_| ResidentRigidError::TooManyBodies { bodies: count })?;
 
-        // The per-body scratch arrays carry one extra lane. The incidence scan
-        // needs a zero sentinel past the last body to turn a histogram into slab
-        // offsets, and the only pass that clears those arrays is bounded by
-        // `counts.y`, so the sentinel has to live inside that bound.
-        let body_capacity = body_count + 1;
-
         let pair_capacity = config.pair_capacity.unwrap_or_else(|| {
-            body_count
+            body_capacity
                 .saturating_mul(16)
                 .saturating_add(256)
                 .clamp(1024, 4_194_304)
@@ -1114,10 +1269,10 @@ impl GpuResidentRigidWorld {
             .map_err(|_| ResidentRigidError::TooManyBodies { bodies: count })?;
         let num_internal = u32::try_from(tree.num_internal())
             .map_err(|_| ResidentRigidError::TooManyBodies { bodies: count })?;
-        if leaf_count != body_count {
+        if leaf_count != body_capacity {
             return Err(ResidentRigidError::InvalidInput {
                 what: "hierarchy",
-                reason: "the resident build did not produce one leaf per body",
+                reason: "the resident build did not produce one leaf per body slot",
             });
         }
 
@@ -1147,7 +1302,7 @@ impl GpuResidentRigidWorld {
                 soft.impulse_scale,
                 config.slop,
             ],
-            counts: [body_count, body_capacity, pair_capacity, leaf_count],
+            counts: [body_count, body_stride, pair_capacity, leaf_count],
             tree: [
                 num_internal,
                 inner.root,
@@ -1164,10 +1319,12 @@ impl GpuResidentRigidWorld {
         };
 
         // ---- buffers -------------------------------------------------------
-        let params = buffer::uniform(&device, "resident-rigid-params", &params_value);
+        // Writable: a body mutation republishes the dispatch extents in the
+        // parameter block (see `publish_body_counts`).
+        let params = writable_uniform(&device, &queue, "resident-rigid-params", &params_value);
         let bodies_buf = buffer::storage_rw_init(&device, "resident-rigid-bodies", &view.bodies);
         let wake_flags =
-            buffer::storage_rw_zeroed(&device, "resident-rigid-wake", u64::from(body_capacity) * 4);
+            buffer::storage_rw_zeroed(&device, "resident-rigid-wake", u64::from(body_stride) * 4);
         let counters = buffer::storage_rw_zeroed(&device, "resident-rigid-counters", COUNTER_BYTES);
         // Frame zero must build its pair set: the first frame has no previous
         // movement report, so the gate would skip it and start the world with no
@@ -1228,7 +1385,7 @@ impl GpuResidentRigidWorld {
         // ragdoll, where `joint_capacity == joint count`.
         let joint_row_capacity = joint_slots.saturating_mul(JOINT_ROWS).saturating_mul(2);
         let joint_params_value = JointParams {
-            counts: [joint_count, body_count, joint_row_capacity, JOINT_ROWS],
+            counts: [joint_count, body_stride, joint_row_capacity, JOINT_ROWS],
             // x the fraction of the pose error one projection removes, y the
             // substep duration the motor's effort cap is expressed against.
             info: [1.0, config.substep(), 0.0, 0.0],
@@ -1247,17 +1404,17 @@ impl GpuResidentRigidWorld {
         let joint_row_counts = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-joint-row-counts",
-            u64::from(body_capacity) * 4,
+            u64::from(body_stride) * 4,
         );
         let joint_row_tails = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-joint-row-tails",
-            u64::from(body_capacity) * 4,
+            u64::from(body_stride) * 4,
         );
         let joint_fanout = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-joint-fanout",
-            u64::from(body_capacity) * 4,
+            u64::from(body_stride) * 4,
         );
         let joint_pairs = buffer::storage_rw_zeroed(
             &device,
@@ -1274,7 +1431,7 @@ impl GpuResidentRigidWorld {
         // `component_bodies` holds every body exactly once; `component_offsets` has
         // one island boundary per body plus the sentinel.
         let articulation_params_value = ArticulationParams {
-            counts: [body_count, body_capacity, island_count, joint_count],
+            counts: [body_count, body_stride, island_count, joint_count],
             info: [
                 config.time_step,
                 config.sleep_linear_velocity * config.sleep_linear_velocity,
@@ -1300,10 +1457,13 @@ impl GpuResidentRigidWorld {
                 bytemuck::cast_slice(&articulation.body_joints),
             );
         }
+        // `stride + 1`: one slab boundary per body lane *plus* the terminal one the
+        // last lane's `[i + 1]` reads. Without it the rebake's write of the whole
+        // prefix-sum array overruns the buffer by one lane.
         let body_joint_offsets = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-body-joint-offsets",
-            u64::from(body_count + 1) * 4,
+            (u64::from(body_stride) + 1) * 4,
         );
         if !articulation.body_joint_offsets.is_empty() {
             queue.write_buffer(
@@ -1315,7 +1475,7 @@ impl GpuResidentRigidWorld {
         let component_bodies = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-component-bodies",
-            u64::from(body_count) * 4,
+            u64::from(body_stride) * 4,
         );
         if !articulation.component_bodies.is_empty() {
             queue.write_buffer(
@@ -1324,10 +1484,12 @@ impl GpuResidentRigidWorld {
                 bytemuck::cast_slice(&articulation.component_bodies),
             );
         }
+        // `stride + 1` for the same reason: `island_count + 1` boundaries, and the
+        // rebake writes all of them.
         let component_offsets = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-component-offsets",
-            u64::from(body_count + 1) * 4,
+            (u64::from(body_stride) + 1) * 4,
         );
         if !articulation.component_offsets.is_empty() {
             queue.write_buffer(
@@ -1344,12 +1506,12 @@ impl GpuResidentRigidWorld {
         let body_counts = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-body-counts",
-            u64::from(body_capacity) * 4,
+            u64::from(body_stride) * 4,
         );
         let body_tails = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-body-tails",
-            u64::from(body_capacity) * 4,
+            u64::from(body_stride) * 4,
         );
         let incidence = buffer::storage_rw_zeroed(
             &device,
@@ -1374,10 +1536,12 @@ impl GpuResidentRigidWorld {
             usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        // Sized at capacity: a readback after a mutation copies the whole live
+        // extent, which can be any prefix of the slots.
         let body_staging = buffer::staging(
             &device,
             "resident-rigid-body-staging",
-            u64::from(body_count) * BODY_BYTES,
+            u64::from(body_capacity) * BODY_BYTES,
         );
         // ---- published instance table --------------------------------------
         // Only allocated when the scene asked to publish: `None` is the default
@@ -1395,7 +1559,7 @@ impl GpuResidentRigidWorld {
             buffer::storage_rw_zeroed(
                 &device,
                 "resident-rigid-instance-rows",
-                u64::from(body_count) * 4,
+                u64::from(body_stride) * 4,
             )
         });
         let instance_params = publish.then(|| {
@@ -2041,11 +2205,11 @@ impl GpuResidentRigidWorld {
             &JointArgsParams {
                 counts: [
                     joint_count,
-                    // Body capacity, not body count: the row table carries one
-                    // sentinel slot past the last body, `joint_clear` fills it,
-                    // and the per-body passes that only need the body count guard
-                    // themselves.
-                    body_capacity,
+                    // Body stride, not body count: the row table carries one
+                    // sentinel slot past the last body slot, `joint_clear` fills
+                    // it, and the per-body passes that only need the body count
+                    // guard themselves.
+                    body_stride,
                     COUNTER_MOVED as u32,
                     0,
                 ],
@@ -2053,12 +2217,11 @@ impl GpuResidentRigidWorld {
                     WORKGROUP,
                     WORKGROUP,
                     u32::try_from(SCAN_BLOCK).unwrap_or(u32::MAX),
-                    // The joint row scan covers `body_capacity` elements and folds
+                    // The joint row scan covers `body_stride` elements and folds
                     // by one block per level, so its pyramid depth is a pure
                     // function of that capacity — the same function
                     // `ScanChain::new` uses to size the chain.
-                    u32::try_from(scan_level_lens(body_capacity as usize).len())
-                        .unwrap_or(u32::MAX),
+                    u32::try_from(scan_level_lens(body_stride as usize).len()).unwrap_or(u32::MAX),
                 ],
             },
         );
@@ -2128,7 +2291,7 @@ impl GpuResidentRigidWorld {
             &device,
             "resident-rigid-body-scan",
             body_counts.clone(),
-            body_capacity as usize,
+            body_stride as usize,
         );
         // The joint row table uses the same count/scan/fill shape as the contact
         // incidence table, so it reuses the same scan chain; the level-0 buffer
@@ -2138,7 +2301,7 @@ impl GpuResidentRigidWorld {
             &device,
             "resident-rigid-joint-row-scan",
             joint_row_counts.clone(),
-            body_capacity as usize,
+            body_stride as usize,
         );
 
         // ---- metrics ring --------------------------------------------------
@@ -2163,6 +2326,8 @@ impl GpuResidentRigidWorld {
             relax_iterations: config.relax_iterations,
             body_count,
             body_capacity,
+            body_stride,
+            body_extent: body_count,
             pair_capacity,
             incidence_capacity,
             joint_count,
@@ -2173,6 +2338,8 @@ impl GpuResidentRigidWorld {
             island_count,
             island_bodies: articulation.component_bodies.clone(),
             island_offsets: articulation.component_offsets.clone(),
+            body_generations: vec![0; body_capacity as usize],
+            body_free: (body_count..body_capacity).rev().collect(),
             body_island: articulation.body_island.clone(),
             joint_table,
             joint_free: Vec::new(),
@@ -2181,10 +2348,12 @@ impl GpuResidentRigidWorld {
             joint_generations: vec![0; joint_slots as usize],
             leaf_count,
             num_internal,
-            instance_rows: vec![INSTANCE_ROW_NONE; body_count as usize],
+            instance_rows: vec![INSTANCE_ROW_NONE; body_stride as usize],
             instance_mapped: 0,
             params,
             bodies: bodies_buf,
+            body_authored,
+            body_boxes: view.boxes.clone(),
             wake_flags,
             counters,
             pairs_a,
@@ -2249,10 +2418,26 @@ impl GpuResidentRigidWorld {
         self.config
     }
 
-    /// The number of bodies in the world.
+    /// The number of live bodies in the world.
+    ///
+    /// This is the count a runtime mutation changes: it names bodies, not slots,
+    /// so a removed body disappears from it while its slot stays reserved for the
+    /// next [`add_body`](Self::add_body).
     #[must_use]
     pub fn body_count(&self) -> u32 {
         self.body_count
+    }
+
+    /// The number of body slots this world reserved.
+    ///
+    /// Equal to the authored body count unless
+    /// [`ResidentWorldConfig::body_capacity`](super::ResidentWorldConfig::body_capacity)
+    /// asked for more. The slot count fixes every per-body and per-leaf buffer, so
+    /// it is also the ceiling on live bodies: it cannot grow after construction,
+    /// because the bind groups and the hierarchy hold those buffers.
+    #[must_use]
+    pub fn body_capacity(&self) -> u32 {
+        self.body_capacity
     }
 
     /// The number of candidate-pair slots this world allocated.
@@ -2728,7 +2913,11 @@ impl GpuResidentRigidWorld {
             });
 
         let parity = self.parity;
-        let body_count = self.body_count;
+        // Every per-body pass is dispatched over the live extent, not the slot
+        // capacity: a retired or never-used slot above the extent is skipped both
+        // by the dispatch bound and by the retired shape kind, so spare capacity
+        // costs the arrays it reserves and nothing per frame.
+        let body_count = self.body_extent;
         let leaf_count = self.leaf_count;
 
         // Frame prologue: turn the previous frame's movement flag into this
@@ -2760,7 +2949,7 @@ impl GpuResidentRigidWorld {
             &mut encoder,
             &self.pipelines.reset_scratch,
             "reset-scratch",
-            self.body_capacity.max(leaf_count),
+            self.body_stride.max(leaf_count),
             parity,
         );
         self.dispatch(
@@ -3243,10 +3432,10 @@ impl GpuResidentRigidWorld {
     /// body of this world or `linear` is not finite.
     pub fn wake_body(&mut self, index: u32, linear: Vec3) -> Result<(), ResidentRigidError> {
         self.refuse_if_poisoned()?;
-        if index >= self.body_count {
+        if index >= self.body_extent || !self.slot_is_live(index) {
             return Err(ResidentRigidError::InvalidInput {
                 what: "wake_body index",
-                reason: "index must address a body of this world",
+                reason: "index must address a live body of this world",
             });
         }
         if !linear.is_finite() {
@@ -3282,6 +3471,558 @@ impl GpuResidentRigidWorld {
             &1_u32.to_le_bytes(),
         );
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime body mutation
+    // -----------------------------------------------------------------------
+
+    /// The handle of the body in `slot`, or `None` when the slot holds no live
+    /// body.
+    ///
+    /// This is how an authored body index becomes a handle: the world mints the
+    /// same value [`add_body`](Self::add_body) would have returned for that slot,
+    /// generation included, so a caller that keeps indices can still address a
+    /// body across a removal that reused the slot.
+    #[must_use]
+    pub fn body_handle(&self, slot: u32) -> Option<ResidentBodyHandle> {
+        if slot >= self.body_capacity {
+            return None;
+        }
+        if !self.slot_is_live(slot) {
+            return None;
+        }
+        Some(ResidentBodyHandle::new(
+            slot,
+            self.body_generations
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(0),
+            self.world_id,
+        ))
+    }
+
+    /// Adds one body to a running world and returns the handle that names it.
+    ///
+    /// This is the runtime counterpart of the body list
+    /// [`new_with_joints`](Self::new_with_joints) takes: spawning a ragdoll, a
+    /// debris piece or a spawned prop no longer means rebuilding the world, which
+    /// would drop every warm-start impulse and re-upload the hierarchy. The body is
+    /// the same typed description the constructor accepts and it is validated by the
+    /// same rules, so a body is rejected for the same reason whether it was authored
+    /// or added.
+    ///
+    /// # Contract
+    ///
+    /// * **No host synchronisation.** The slot, the generations and the shape-pair
+    ///   matrix are all host state, so an add never reads the device back:
+    ///   [`host_sync_count`](Self::host_sync_count) does not move. No bind group is
+    ///   rebuilt either — every buffer was allocated at capacity — so the cost does
+    ///   not grow with the number of mutations the world has seen.
+    /// * **The cost is one lane, one submit.** 176 bytes for the body, 16 for the
+    ///   parameter counts, 4 for the articulation count and 4 for the publish count
+    ///   (when the world publishes), plus the articulation rebake — the joint
+    ///   adjacency, the island lists and the component offsets, `O(live bodies +
+    ///   joints)` host bytes — plus one submitted command buffer holding the box
+    ///   rewrite of the live extent and the full hierarchy refit (`leaf_count`
+    ///   invocations of `build_bounds`, plus `num_internal` of `clear_bounds`).
+    ///   Nothing is allocated and nothing is read back.
+    /// * **The slot is reused, never reclaimed.** A new body takes the lowest free
+    ///   slot, so filling spare capacity the first time grows the dispatched extent
+    ///   by one body and nothing else; after a removal the slot comes back from the
+    ///   free list with its previous pose. Only the extent bounds the per-frame
+    ///   passes, so a world with capacity and no live bodies still costs its leaves
+    ///   and nothing per body.
+    /// * **Nothing partial on rejection.**
+    ///   [`BodyCapacityExceeded`](ResidentRigidError::BodyCapacityExceeded), the
+    ///   constructor's body rejections and
+    ///   [`UnsupportedPair`](ResidentRigidError::UnsupportedPair) are all raised
+    ///   before the first device write: a refused add leaves the free list, the
+    ///   generations, the device lanes and the articulation tables untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`WorldPoisoned`](ResidentRigidError::WorldPoisoned) for a world that has
+    /// latched a run-time fault, [`BodyCapacityExceeded`](ResidentRigidError::BodyCapacityExceeded)
+    /// when every slot is live, the constructor's own body rejections
+    /// ([`InvalidInput`](ResidentRigidError::InvalidInput),
+    /// [`UnsupportedShape`](ResidentRigidError::UnsupportedShape)) and
+    /// [`UnsupportedPair`](ResidentRigidError::UnsupportedPair) when the new body's
+    /// shape has no manifold kernel against a live body's shape (in practice: a
+    /// second halfspace).
+    pub fn add_body(
+        &mut self,
+        body: ResidentBody,
+    ) -> Result<ResidentBodyHandle, ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+        // Reserve the slot without committing: every rejection below returns before
+        // the first write, so a refused add cannot leave a half-mutated world.
+        let Some(slot) = self.body_free.last().copied() else {
+            return Err(ResidentRigidError::BodyCapacityExceeded {
+                bodies: self.body_count as usize + 1,
+                capacity: self.body_capacity,
+            });
+        };
+        let body = body.validated()?;
+        self.check_added_pairs(body.shape)?;
+        let packed = pack_body(&body);
+
+        // The lane first: the refit below reads it, and the frame that follows is
+        // the first that sees the body.
+        self.queue.write_buffer(
+            &self.bodies,
+            u64::from(slot) * BODY_BYTES,
+            bytemuck::bytes_of(&packed),
+        );
+        // A slot that has been used before may still be mapped to a scene row. A new
+        // body starts unpublished — the caller maps it with `author_instance_rows` —
+        // so the stale mapping is dropped here rather than publishing a body into a
+        // row the caller believes is still the previous one's.
+        if self.instance_mapped > 0 {
+            self.instance_rows[slot as usize] = INSTANCE_ROW_NONE;
+            if let Some(table) = &self.instance_row_table {
+                self.queue.write_buffer(
+                    table,
+                    u64::from(slot) * 4,
+                    &INSTANCE_ROW_NONE.to_le_bytes(),
+                );
+            }
+        }
+        self.body_authored[slot as usize] = packed;
+        self.body_boxes[slot as usize] = body_aabb(&body);
+        self.body_count += 1;
+        self.body_extent = self.body_extent.max(slot + 1);
+        self.body_free.pop();
+
+        self.publish_body_counts();
+        self.refit_boxes(self.body_extent);
+        self.rebake_articulation();
+        Ok(ResidentBodyHandle::new(
+            slot,
+            self.body_generations
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(0),
+            self.world_id,
+        ))
+    }
+
+    /// Removes one body from a running world.
+    ///
+    /// The body's slot is retired — not reclaimed — and its incidence of the world
+    /// goes with it: **every joint attached to the body is killed**, because a joint
+    /// row naming a retired slot would be a dangling row, and refusing instead would
+    /// put the burden of unwinding a ragdoll on every caller. The alternative
+    /// contract (refuse until the caller removes the joints) would make the common
+    /// case — "delete this body and its constraints" — a two-step dance through a
+    /// typed error, and would still need the same sweep to be written by hand. The
+    /// incident joints are therefore retired here, in one mutation, and their
+    /// handles become [`BodyHandleReleased`](ResidentRigidError::BodyHandleReleased)
+    /// like any other removed joint's.
+    ///
+    /// # Contract
+    ///
+    /// * **The island wakes first.** A body that is about to vanish must not leave
+    ///   its neighbours in a sleep state they only inherited because it was there:
+    ///   the island the body belonged to — and, because islands here are made of
+    ///   joints rather than contacts, every body whose authored box touched the
+    ///   departing one — is woken *before* the body is retired, so the remaining
+    ///   members integrate, re-settle and fall asleep again on their own terms. That
+    ///   second wake is a host pass over the mirrored boxes: no dispatch, no
+    ///   readback, and a body that is merely near without touching stays asleep.
+    ///   This is the same wake a joint mutation performs, for the same
+    ///   reason.
+    /// * **No host synchronisation.** Nothing here needs a readback: the incident
+    ///   joints come from the host-side joint table, the island from the host-side
+    ///   articulation tables and the masses from the host-side body mirror this
+    ///   world keeps for exactly this purpose.
+    ///   [`host_sync_count`](Self::host_sync_count) does not move.
+    /// * **What it uploads.** One retired body lane (176 bytes), one 4-byte kind
+    ///   stamp and one 64-byte impulse clear per killed joint, the parameter blocks
+    ///   whose counts changed, the articulation tables the rebake rewrites, and one
+    ///   hierarchy refit over the pre-removal extent so the retired leaf's box is
+    ///   inverted before the next broad phase. No bind group is rebuilt.
+    /// * **A published body stops publishing.** If the body was mapped to a scene
+    ///   row its mapping is dropped and the row it last published is blanked, so a
+    ///   renderer sampling the table cannot draw the final pose of a body that no
+    ///   longer exists.
+    /// * **Nothing partial on rejection.** A foreign world, an out-of-range slot and
+    ///   a spent generation all fail before the first write.
+    ///
+    /// # Errors
+    ///
+    /// [`WorldPoisoned`](ResidentRigidError::WorldPoisoned) for a world that has
+    /// latched a run-time fault,
+    /// [`BodyHandleUnknown`](ResidentRigidError::BodyHandleUnknown) for a handle from
+    /// another world or a slot this world never issued, and
+    /// [`BodyHandleReleased`](ResidentRigidError::BodyHandleReleased) for a handle
+    /// whose body has already been removed.
+    pub fn remove_body(&mut self, handle: ResidentBodyHandle) -> Result<(), ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+        let slot = self.slot_of_live_body(handle)?;
+
+        // Wake first, while the tables still include the body: the neighbours keep
+        // their velocity state and their timer, and "one member of this island is
+        // about to vanish" must not read as "everything is still at rest".
+        self.wake_island(slot);
+        self.wake_touched(slot);
+
+        // A joint row may not name a retired slot, so the joints die with the body.
+        self.retire_incident_joints(slot);
+
+        // The retired lane is written before the refit: `update_aabb` reads it and
+        // gives the leaf an inverted box, which is what takes the slot out of the
+        // broad phase without touching the tree's shape.
+        let extent_before = self.body_extent;
+        let retired = GpuBody::retired();
+        self.queue.write_buffer(
+            &self.bodies,
+            u64::from(slot) * BODY_BYTES,
+            bytemuck::bytes_of(&retired),
+        );
+        self.body_authored[slot as usize] = retired;
+        self.body_boxes[slot as usize] = retired_box();
+        self.body_count -= 1;
+        if let Some(generation) = self.body_generations.get_mut(slot as usize) {
+            *generation = generation.wrapping_add(1);
+        }
+        self.body_free.push(slot);
+
+        if let Some(row) = self
+            .instance_rows
+            .get_mut(slot as usize)
+            .filter(|row| **row != INSTANCE_ROW_NONE)
+        {
+            let published = *row;
+            *row = INSTANCE_ROW_NONE;
+            self.instance_mapped = self.instance_mapped.saturating_sub(1);
+            if let Some(table) = &self.instances {
+                let blank = ResidentInstanceRow::zeroed();
+                self.queue.write_buffer(
+                    table,
+                    u64::from(published) * INSTANCE_ROW_BYTES,
+                    bytemuck::bytes_of(&blank),
+                );
+            }
+        }
+        if let Some(table) = &self.instance_row_table {
+            self.queue
+                .write_buffer(table, u64::from(slot) * 4, &INSTANCE_ROW_NONE.to_le_bytes());
+        }
+
+        // Refit over the extent the body was still inside, then shrink the extent
+        // over the retired lanes at the top of it. Both orders are needed: the refit
+        // has to see the retired lane, and the extent has to be the post-removal one
+        // before the frame's per-body passes run.
+        self.refit_boxes(extent_before);
+        while self.body_extent > 0
+            && self
+                .body_authored
+                .get(self.body_extent as usize - 1)
+                .is_some_and(|lane: &GpuBody| lane.is_retired())
+        {
+            self.body_extent -= 1;
+        }
+        self.publish_body_counts();
+        self.rebake_articulation();
+        Ok(())
+    }
+
+    /// Whether `slot` holds a live body.
+    fn slot_is_live(&self, slot: u32) -> bool {
+        self.body_authored
+            .get(slot as usize)
+            .is_some_and(|body| !body.is_retired())
+    }
+
+    /// Resolves a handle to the slot of a live body.
+    fn slot_of_live_body(&self, handle: ResidentBodyHandle) -> Result<u32, ResidentRigidError> {
+        let slot = handle.slot();
+        if handle.world() != self.world_id || slot >= self.body_capacity {
+            return Err(ResidentRigidError::BodyHandleUnknown { slot });
+        }
+        // A live slot whose generation moved on is a *stale* handle: the caller
+        // kept it across a removal and another body took the slot. Without this
+        // check the stale handle would retire the body that replaced it.
+        let generation = self
+            .body_generations
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(0);
+        if !self.slot_is_live(slot) || generation != handle.generation() {
+            return Err(ResidentRigidError::BodyHandleReleased {
+                slot,
+                generation: handle.generation(),
+            });
+        }
+        Ok(slot)
+    }
+
+    /// Checks the new body's shape against every live body's shape.
+    ///
+    /// The pair matrix is the constructor's: `pair_is_supported` decides, and the
+    /// only pair it rejects is two halfspaces, which have no bounded contact patch.
+    /// A single live halfspace combined with a new one is the case that matters, but
+    /// the loop is written against the matrix rather than against that one pair so
+    /// the two checks cannot drift apart.
+    fn check_added_pairs(&self, shape: ResidentShape) -> Result<(), ResidentRigidError> {
+        for lane in &self.body_authored {
+            if lane.is_retired() {
+                continue;
+            }
+            let Some(other) = shape_of_kind(lane.shape_kind()) else {
+                continue;
+            };
+            if !pair_is_supported(shape, other) {
+                return Err(ResidentRigidError::UnsupportedPair {
+                    a: shape.name(),
+                    b: other.name(),
+                });
+            }
+        }
+        // The new body is not in the mirror yet, so its diagonal is checked here —
+        // and only when a body of the same kind is already live, because a lone body
+        // never forms a pair with itself.
+        if !pair_is_supported(shape, shape)
+            && self
+                .body_authored
+                .iter()
+                .any(|lane| !lane.is_retired() && lane.shape_kind() == shape.kind())
+        {
+            return Err(ResidentRigidError::UnsupportedPair {
+                a: shape.name(),
+                b: shape.name(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Retires every joint attached to `body`, returning how many were killed.
+    ///
+    /// This is the joint-side half of [`remove_body`](Self::remove_body): the joints
+    /// are stamped dead exactly as [`remove_joint`](Self::remove_joint) stamps them,
+    /// so their handles become released, their impulses are cleared and their slots
+    /// return to the joint free list. The rebake at the end of the mutation rewrites
+    /// the articulation tables; nothing here publishes counts.
+    fn retire_incident_joints(&mut self, body: u32) -> u32 {
+        let mut killed = 0_u32;
+        for slot in 0..self.joint_slots {
+            let index = slot as usize;
+            let Some(joint) = self.joint_table.get(index).copied().flatten() else {
+                continue;
+            };
+            if joint.ab[0] != body && joint.ab[1] != body {
+                continue;
+            }
+            self.joint_table[index] = None;
+            self.queue.write_buffer(
+                &self.joints,
+                u64::from(slot) * JOINT_BYTES + JOINT_KIND_OFFSET as u64,
+                &JOINT_KIND_DEAD.to_le_bytes(),
+            );
+            self.clear_slot_impulses(slot);
+            self.joint_count = self.joint_count.saturating_sub(1);
+            if let Some(generation) = self.joint_generations.get_mut(index) {
+                *generation = generation.wrapping_add(1);
+            }
+            self.joint_free.push(slot);
+            killed += 1;
+        }
+        while self.joint_extent > 0
+            && self
+                .joint_table
+                .get(self.joint_extent as usize - 1)
+                .is_none_or(Option::is_none)
+        {
+            self.joint_extent -= 1;
+        }
+        killed
+    }
+
+    /// Wakes every dynamic body of the island `body` belongs to.
+    ///
+    /// The mass column comes from the host mirror, not from a readback: a body's
+    /// inverse mass is authored and never changes on the device, so the mirror is
+    /// the same answer for free.
+    fn wake_island(&mut self, body: u32) {
+        let Some(island) = self.body_island.get(body as usize).copied() else {
+            return;
+        };
+        if island == ISLAND_NONE {
+            return;
+        }
+        let island = island as usize;
+        let (Some(start), Some(end)) = (
+            self.island_offsets.get(island).copied(),
+            self.island_offsets.get(island + 1).copied(),
+        ) else {
+            return;
+        };
+        let Some(members) = self.island_bodies.get(start as usize..end as usize) else {
+            return;
+        };
+        // Copied out: the wake writes below take `&mut self`.
+        let members = members.to_vec();
+        for member in members {
+            // A static body is never "awake": it does not integrate, and stamping the
+            // dynamic flag on it would make the sleep stage treat it as promotable.
+            let dynamic = self
+                .body_authored
+                .get(member as usize)
+                .is_some_and(|lane| !lane.is_retired() && lane.material[0] > 0.0);
+            if dynamic {
+                self.wake_lane(member);
+            }
+        }
+        self.write_moved();
+    }
+
+    /// Wakes every body whose box touches the departing body's box.
+    ///
+    /// Islands here are made of joints, not contacts, so
+    /// [`wake_island`](Self::wake_island) cannot see a box that merely *rests* on
+    /// the one being removed — and a resting body is exactly the one that loses its
+    /// support. The contact graph lives on the device, so the alternative would be a
+    /// readback; this walks the host mirror of the authored boxes instead, which is
+    /// exact for the same reason [`Self::body_authored`] is: a body's box only moves
+    /// when the host moves it. Cost is one host pass over the live extent per
+    /// removal — no dispatch, no readback.
+    fn wake_touched(&mut self, slot: u32) -> u32 {
+        let Some(departing) = self.body_boxes.get(slot as usize).copied() else {
+            return 0;
+        };
+        let region = Aabb::new(
+            departing.min - Vec3::splat(WAKE_MARGIN),
+            departing.max + Vec3::splat(WAKE_MARGIN),
+        );
+        // Collected first: the wake writes below take `&mut self`.
+        let mut woke: Vec<u32> = Vec::new();
+        for (index, lane) in self.body_authored.iter().enumerate() {
+            if index as u32 == slot || lane.is_retired() || lane.material[0] <= 0.0 {
+                continue;
+            }
+            // The mirror cannot tell a sleeping body from an awake one — the sleep
+            // bit is device state, and this lane never sees a device write — so the
+            // test is the box alone. Waking a body that was already awake costs it
+            // one quiet period and nothing else.
+            let Some(boxes) = self.body_boxes.get(index).copied() else {
+                continue;
+            };
+            if boxes.min.x > region.max.x
+                || region.min.x > boxes.max.x
+                || boxes.min.y > region.max.y
+                || region.min.y > boxes.max.y
+                || boxes.min.z > region.max.z
+                || region.min.z > boxes.max.z
+            {
+                continue;
+            }
+            woke.push(index as u32);
+        }
+        for body in &woke {
+            self.wake_lane(*body);
+        }
+        if !woke.is_empty() {
+            self.write_moved();
+        }
+        u32::try_from(woke.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Marks one lane awake.
+    ///
+    /// Writing the dynamic flag replaces `flags.x` wholesale, which is what clears
+    /// the sleep bit; the quiet timer restarts because the time a body spent asleep
+    /// must not re-promote it the moment something touches it.
+    fn wake_lane(&mut self, body: u32) {
+        let lane = u64::from(body) * BODY_BYTES;
+        let flags = core::mem::offset_of!(GpuBody, flags) as u64;
+        self.queue
+            .write_buffer(&self.bodies, lane + flags, &FLAG_DYNAMIC.to_le_bytes());
+        self.queue.write_buffer(
+            &self.bodies,
+            lane + BODY_QUIET_TIMER_OFFSET,
+            &0.0_f32.to_le_bytes(),
+        );
+    }
+
+    /// Reopens the movement gate for the frame that follows a mutation.
+    fn write_moved(&mut self) {
+        self.queue.write_buffer(
+            &self.counters,
+            COUNTER_MOVED as u64 * 4,
+            &1_u32.to_le_bytes(),
+        );
+    }
+
+    /// Publishes the body counts a mutation changed.
+    ///
+    /// Three blocks carry a body count: the frame parameters (`counts.x` the live
+    /// extent every per-body pass is dispatched over, `counts.y` the lane stride the
+    /// scans fold, `counts.z`/`counts.w` the capacities, which never change), the
+    /// articulation parameters (`counts.x`, the per-body timer pass) and, when the
+    /// world publishes, the instance parameters (`counts.x`, the publish pass). The
+    /// joint parameters are the joint mutation's business; a body mutation only
+    /// changes them through the rebake.
+    fn publish_body_counts(&mut self) {
+        let counts = [
+            self.body_extent.to_le_bytes(),
+            self.body_stride.to_le_bytes(),
+            self.pair_capacity.to_le_bytes(),
+            self.leaf_count.to_le_bytes(),
+        ]
+        .concat();
+        self.queue
+            .write_buffer(&self.params, PARAMS_COUNTS_OFFSET, &counts);
+        self.queue.write_buffer(
+            &self.articulation_params,
+            0,
+            &self.body_extent.to_le_bytes(),
+        );
+        if let Some(params) = &self.instance_params {
+            self.queue
+                .write_buffer(params, 0, &self.body_extent.to_le_bytes());
+        }
+    }
+
+    /// Refits the hierarchy after a body mutation, in the frame's own submission
+    /// form but on its own submit.
+    ///
+    /// `update_aabb` rewrites the primitive boxes from the body lanes, `clear_bounds`
+    /// retires the interior nodes and `build_bounds` climbs back — the same three
+    /// passes the frame runs, over `extent` instead of the frame's extent, so a lane
+    /// that has just been retired is inside the rewrite and gets its inverted box.
+    /// One encoder, one submit, no readback. The frame's own refit stays where it is,
+    /// so the two never disagree: this one is submitted after it and before the next
+    /// frame's broad phase.
+    fn refit_boxes(&mut self, extent: u32) {
+        let parity = self.parity;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("resident-rigid-body-mutation-refit"),
+            });
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.update_aabb,
+            "mutation-update-aabb",
+            extent,
+            parity,
+        );
+        self.dispatch_single(
+            &mut encoder,
+            &self.pipelines.clear_bounds,
+            "mutation-clear-bounds",
+            &self.bg_clear,
+            self.num_internal.div_ceil(WORKGROUP),
+        );
+        self.dispatch_single(
+            &mut encoder,
+            &self.pipelines.build_bounds,
+            "mutation-build-bounds",
+            &self.bg_bbox,
+            self.leaf_count.div_ceil(WORKGROUP),
+        );
+        self.queue.submit([encoder.finish()]);
     }
 
     // -----------------------------------------------------------------------
@@ -3396,7 +4137,7 @@ impl GpuResidentRigidWorld {
         self.joint_extent = self.joint_extent.max(slot + 1);
 
         self.rebake_articulation();
-        self.wake_island_of(body_a as u32, &table);
+        self.wake_island(u32::try_from(body_a).unwrap_or(u32::MAX));
         Ok(ResidentJointHandle::new(
             slot,
             self.joint_generations[index],
@@ -3610,7 +4351,8 @@ impl GpuResidentRigidWorld {
     /// because a labelling pass would have to agree with itself across frames for
     /// the sleep timers to mean anything.
     fn rebake_articulation(&mut self) {
-        let lists = articulation_lists(&self.joint_table, self.body_count);
+        let live = live_body_mask(&self.body_authored);
+        let lists = articulation_lists(&self.joint_table, self.body_stride, &live);
         self.island_count = lists.component_offsets.len().saturating_sub(1) as u32;
         if !lists.body_joints.is_empty() {
             self.queue.write_buffer(
@@ -3660,46 +4402,6 @@ impl GpuResidentRigidWorld {
         );
     }
 
-    /// Wakes every dynamic body of the island `body` now belongs to.
-    ///
-    /// `table` is the readback the caller already has in hand; it is what makes the
-    /// dynamic/static distinction available without a second sync.
-    fn wake_island_of(&mut self, body: u32, table: &[GpuBody]) {
-        let island = self.body_island[body as usize] as usize;
-        let (Some(start), Some(end)) = (
-            self.island_offsets.get(island),
-            self.island_offsets.get(island + 1),
-        ) else {
-            return;
-        };
-        let members = self.island_bodies[*start as usize..*end as usize].to_vec();
-        let flags = core::mem::offset_of!(GpuBody, flags) as u64;
-        for member in members {
-            // A static body is never "awake": it does not integrate, and stamping the
-            // dynamic flag on it would make the sleep stage treat it as promotable.
-            let dynamic = table
-                .get(member as usize)
-                .is_some_and(|state| state.material[0] > 0.0);
-            if dynamic {
-                let lane = u64::from(member) * BODY_BYTES;
-                self.queue
-                    .write_buffer(&self.bodies, lane + flags, &FLAG_DYNAMIC.to_le_bytes());
-                // Without this the island would fall straight back asleep: the
-                // timer it accumulated before the mutation is still there.
-                self.queue.write_buffer(
-                    &self.bodies,
-                    lane + BODY_QUIET_TIMER_OFFSET,
-                    &0.0_f32.to_le_bytes(),
-                );
-            }
-        }
-        self.queue.write_buffer(
-            &self.counters,
-            COUNTER_MOVED as u64 * 4,
-            &1_u32.to_le_bytes(),
-        );
-    }
-
     /// Reads every body's current state back to the host.
     ///
     /// This is an explicit, counted host synchronisation point: it copies the
@@ -3722,7 +4424,11 @@ impl GpuResidentRigidWorld {
                 orientation: body.orientation(),
                 linear_velocity: body.linear_velocity(),
                 angular_velocity: body.angular_velocity(),
-                asleep: body.is_asleep(),
+                // A retired lane has no simulation state to report; "at rest" is
+                // the only honest answer, and it keeps the flag contract (a body
+                // that does not integrate is not awake) true for callers that
+                // iterate the slot range.
+                asleep: body.is_asleep() || body.is_retired(),
             })
             .collect())
     }
@@ -3743,7 +4449,7 @@ impl GpuResidentRigidWorld {
             &mut encoder,
             &self.bodies,
             &self.body_staging,
-            u64::from(self.body_count) * BODY_BYTES,
+            u64::from(self.body_extent) * BODY_BYTES,
         );
         self.queue.submit([encoder.finish()]);
 
@@ -3754,7 +4460,7 @@ impl GpuResidentRigidWorld {
             "resident-rigid.read_bodies",
         )
         .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
-        Ok(packed.into_iter().take(self.body_count as usize).collect())
+        Ok(packed.into_iter().take(self.body_extent as usize).collect())
     }
 
     /// Copies the pair slots, the manifolds the last frame built and the impulses
@@ -4181,6 +4887,40 @@ struct SceneView {
 }
 
 /// Validates each body, then packs it and derives its primitive box.
+/// `body_authored` as a liveness mask, one entry per slot.
+///
+/// The articulation rebake takes the mask rather than the lanes because it needs to
+/// know which slots exist, not what they are: a retired slot is skipped by every
+/// list it builds, so a stale joint edge to it is dropped instead of writing a row
+/// into a body that no longer integrates.
+fn live_body_mask(lanes: &[GpuBody]) -> Vec<bool> {
+    lanes.iter().map(|lane| !lane.is_retired()).collect()
+}
+
+/// A stand-in shape of the given kind, for the pair matrix.
+///
+/// `pair_is_supported` is a predicate over shape *kinds* — the magnitudes of the
+/// radius, the half extents and the plane offset never enter it — so a mutation can
+/// ask the same matrix the constructor asks without re-reading the shapes.
+fn shape_of_kind(kind: u32) -> Option<ResidentShape> {
+    match kind {
+        SHAPE_SPHERE => Some(ResidentShape::Sphere { radius: 1.0 }),
+        SHAPE_BOX => Some(ResidentShape::Box {
+            half_extents: Vec3::ONE,
+        }),
+        SHAPE_CAPSULE => Some(ResidentShape::Capsule {
+            a: -Vec3::Y,
+            b: Vec3::Y,
+            radius: 1.0,
+        }),
+        SHAPE_HALFSPACE => Some(ResidentShape::Halfspace {
+            normal: Vec3::Y,
+            offset: 0.0,
+        }),
+        _ => None,
+    }
+}
+
 fn shapes_and_boxes(bodies: &[ResidentBody]) -> Result<SceneView, ResidentRigidError> {
     let mut packed = Vec::with_capacity(bodies.len());
     let mut boxes = Vec::with_capacity(bodies.len());
