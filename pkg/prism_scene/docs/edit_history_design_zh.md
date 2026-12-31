@@ -257,3 +257,111 @@ y.to_bits)>)` 按树内 local 顺序排列的快照 + `entity_count()` +
   `SceneInstance` 猜模板」的实现（世界里没有模板表，猜测会破坏 fail-closed）。
 - `EditUnit::id` 单调递增但 `clear()` 不重置（只影响 receipt 可读性）。
 - 日志不做线程安全包装：`EditHistory` 是 `!Sync` 的编辑器侧单线程对象。
+
+## 2. 可持久化的编辑记录与确定性重放（`edit_log`，v0.20.0）
+
+§1 的撤销栈是**进程内**对象：`Step` 里放的是
+`Op::Once(FnOnce(&mut World)->bool)` / `Op::Repeat(FnMut(&mut World)->bool)`，闭包捕获
+任意 Rust 值，无法序列化，因此崩溃或重启后 undo/redo 全丢。本节记录把它们变成
+**可落盘、可重放、由值唯一确定**的记录层的口径与取舍。
+
+### 2.1 为什么是「第二份描述」而不是把闭包序列化
+
+闭包不可序列化是语言层事实，任何「序列化闭包」的方案都会退化成把闭包的操作数重新
+表达一遍。因此本模块不尝试省掉记录，而是**显式维护两份等价描述**：
+
+| 描述 | 用途 | 形式 |
+|---|---|---|
+| `EditCommand`（§1） | 当场执行 + undo/redo | 闭包对（`forward`/`inverse`） |
+| `EditRecord`（§2） | 落盘 + 跨进程重放 | 声明式数据（`EditOp` 列表） |
+
+两者的绑定点是 `EditCommand::with_record`：调用方在构造命令时同时给出声明式记录，
+`EditHistory` 把它随 `Step` 一起存下（`recorded_units()` 读回）。**没有记录的命令
+不会被静默跳过** —— 只要撤销栈里有一个 `Step` 没带 `record`，`recorded_units()`
+返回 `EditLogError::UnrecordedUnit { unit }`，因为「部分单元可重放」比「全不可重放」
+更危险。
+
+### 2.2 wire 格式（`PWED` / 版本 1）
+
+记录帧（一帧 = 一个 undo 单元）：
+
+```
+magic "PWED" (4) | version u16 | flags u16 | unit_id u64 | op_count u32 | body_len u32
+| body (body_len) | crc32 u32           (CRC-32 IEEE，覆盖前 24 字节头 + body)
+```
+
+`body` 是 `op_count` 个 op，op 由 tag 分派：
+
+| tag | 变体 | 载荷 |
+|---|---|---|
+| 1 | `Value` | `instance u64 | component u64 | 前像 presence+bytes | 后像 presence+bytes` |
+| 2 | `Overrides` | `instance u64 | 前像 presence+bytes | 后像 presence+bytes`（字节 = `OVRD` 规范编码，原样搬运） |
+| 3 | `Instances` | 两侧 `InstanceDelta`（`removed` 严格升序 `u64` 列表 + `added` 的 `InstanceSeed` 列表） |
+| 4 | `Anchor` | `instance u64 | 前像 presence+u32 | 后像 presence+u32` |
+
+重放目标 `SceneEditState` 自己的编码（`PWSX` / 版本 1）同样由值唯一确定：
+`BTreeMap<(instance, component), bytes>` / `BTreeMap<instance, bytes>` /
+`BTreeMap<local, InstanceSeed>` / `BTreeMap<local, u32>` 四个全序映射，键升序写出，
+`count` 前缀 + 定长字段 + 长度前缀载荷。
+
+**唯一性如何被强制**：`decode_record` / `SceneEditState::decode` 在结构校验之后
+**重新编码一遍**并与输入逐字节比较，不等即 `EditLogError::NonCanonical { offset }`。
+因此「非规范但可解析」的输入（乱序键、非零保留位、可选侧用非 0/1 的 presence 字节、
+多余尾部字节）全部 fail-closed，而不是被宽容接受后再写出不同的字节。这是「解码后
+重编码必须逐字节等于输入」这条要求的落点。
+
+### 2.3 错误分层
+
+`EditLogError` 的变体按发现顺序分层，且每层都不产出值：
+
+1. **帧层**：`BadMagic` / `UnsupportedVersion` / `NonZeroReserved` / `Truncated` /
+   `LengthMismatch` / `TrailingBytes` / `ChecksumMismatch` / `LengthOverflow`；
+2. **结构层**：`BadOpTag` / `BadPresence` / `EmptyRecord` / `UnsortedInstances` /
+   `DeltaOverlap` / `SelfParent` / `DuplicateTarget`；
+3. **规范层**：`NonCanonical`；
+4. **序列层**：`UnitOrder` / `UnrecordedUnit`；
+5. **预算层**：`Budget { kind, limit, requested }`。
+
+顺序是刻意的：先证「这段字节是本格式的帧」，再证「字段是合法组合」，再证「这是该值
+的唯一写法」，最后才谈预算 —— 否则一个被篡改的长度前缀会以「预算不足」的面目出现。
+
+### 2.4 重放 != 撤销
+
+- `replay(&baseline, &units)`：按 `units` **升序**、每个单元 `ops` **正序**，取每
+  个 op 的**前像**（forward 侧）施加到纯数据状态上，是从基线到终态的**正向折叠**。
+  它不读撤销栈、不读 `inverse`、不碰 ECS。
+- `rewind(&state, &units)`：按 `units` 降序、每个单元 `ops` 降序，取**后像**
+  （inverse 侧）。
+
+两者的独立性由测试 `replay_uses_the_forward_side_only` 固定：把记录的 inverse 侧
+全部写成哨兵字节，`replay` 的结果不受任何影响；`rewind` 若被误当 `replay` 用，
+结果会带上哨兵而被断言抓住。等价的证明方式是**双向**的：
+
+- `replay(baseline, units) == 记录的终态`（逐字节比较 `SceneEditState::encode()`）；
+- `rewind(replay(baseline, units), units) == baseline`（同一比较）。
+
+两条都成立才说明「记录 + 基线」是那个状态转移的**完备**描述：只满足前者可能只是
+碰巧到达同一状态，只满足后者可能只是逆运算自洽。
+
+### 2.5 三维预算（fail-closed）
+
+`EditLogBudget { max_units, max_bytes, max_work }`，默认
+`{1024, 4 MiB, 262_144}`；`work` = 每单元 1 + 每 op 1 + 每存在的一侧 1（结构 op 再把
+两侧 `InstanceDelta` 的 `removed.len() + 2*added.len()` 计入）。`EditLogBuilder::
+push`/`push_all` 固定按 **units → bytes → work** 检查，任一维不足即返回
+`Budget { .. }`，且**先编码到暂存缓冲再落地**：被拒的那次 push 一个字节都不写、
+计数一分都不涨；`push_all` 要么整批进、要么整批不进。
+
+### 2.6 边界与未完成
+
+- 本模块不做文件 IO：持久化通道是
+  `prism_world_persist::EditJournal`（`PWJE` 段族，见
+  `pkg/prism_world_persist/docs/prism_world_persist_edit_journal_zh.md`）。两者之间
+  的契约只有两个数：`encode_record` 的字节 + `RecordedUnit::work()`；为什么持久化
+  通道放在那个 crate 而不是这里，见该文档 §1。
+- `EditOp::Value` / `Overrides` 的载荷是**调用方规范化的不透明字节**。本模块不定义
+  组件值的线格式（`Component` trait 没有序列化钩子），因此「同一个组件值的两种等价
+  写法」在记录层看起来就是两条不同的记录 —— 唯一性只到「同一份字节」这一层。
+- 组件级 override 回放仍需要 provider（与 §1.12 同一条边界）。
+- `Instances` 的 `InstanceSeed` 只带 `template` / `tier` / `parent`，不带组件初值：
+  结构性重放的目标是「树的形状 + 身份」，值由后续 `Value` op 补齐。

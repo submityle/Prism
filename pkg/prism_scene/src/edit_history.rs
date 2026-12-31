@@ -59,6 +59,7 @@ use prism_ecs::component::{Component, ComponentId};
 use prism_ecs::entity::Entity;
 use prism_ecs::world::World;
 
+use crate::edit_log::{EditLogError, EditRecord, RecordedUnit};
 use crate::entity_update::ComponentWrite;
 use crate::instance::SceneInstance;
 use crate::nested_cascade::InstanceVariant;
@@ -278,6 +279,12 @@ struct PreparedEdit {
     inverse: Option<Op>,
     bytes: usize,
     reversibility: Reversibility,
+    /// The declarative record the command carried, if any.
+    ///
+    /// It travels with the prepared edit rather than staying on the command so
+    /// that the recorded form of a unit is captured at *prepare* time, next to
+    /// the closures that describe the same transition.
+    record: Option<EditRecord>,
     /// Whatever the forward run produced and the journal cannot remember.
     ///
     /// A reversible edit produces nothing the journal needs to report (its
@@ -518,9 +525,46 @@ enum CommandBody {
 /// [`apply_hot_reload`](EditCommand::apply_hot_reload).
 pub struct EditCommand {
     body: CommandBody,
+    /// The declarative description of this command, when the caller supplied
+    /// one.
+    ///
+    /// The journal's own record of an edit is a pair of closures, which cannot
+    /// cross a process boundary. A command that carries an
+    /// [`EditRecord`](crate::edit_log::EditRecord) can therefore be written to
+    /// the edit log and replayed later; a command without one is still a valid
+    /// in-memory edit, but the unit it ends up in is reported as unrecorded by
+    /// [`EditHistory::recorded_units`].
+    record: Option<EditRecord>,
 }
 
 impl EditCommand {
+    /// Wraps a command body with no persistable record.
+    fn new(body: CommandBody) -> Self {
+        Self { body, record: None }
+    }
+
+    /// Attaches the declarative record that makes this command persistable.
+    ///
+    /// The record describes the same transition as the command's closures. The
+    /// journal does not cross-check the two — a caller that describes a
+    /// different transition gets a log that replays to a different state — so
+    /// the pairing belongs in the same expression that builds the command.
+    ///
+    /// A record is optional because a reload has no exact inverse to describe.
+    /// [`EditHistory::recorded_units`] refuses such a unit rather than writing a
+    /// half-described one.
+    #[must_use]
+    pub fn with_record(mut self, record: EditRecord) -> Self {
+        self.record = Some(record);
+        self
+    }
+
+    /// The declarative record attached to this command, if any.
+    #[must_use]
+    pub fn recorded(&self) -> Option<&EditRecord> {
+        self.record.as_ref()
+    }
+
     /// Sets component `C` on `entity` to `value`, remembering the old value.
     ///
     /// The old value is read here, while the command is built, so the inverse is
@@ -550,17 +594,15 @@ impl EditCommand {
         let inverse = Op::Repeat(Box::new(move |world: &mut World| {
             write_value::<C>(world, entity, previous.as_ref())
         }));
-        Ok(Self {
-            body: CommandBody::Component(ComponentEdit {
-                target: entity,
-                component,
-                was_present,
-                probe: has_component::<C>,
-                forward,
-                inverse,
-                bytes: component_edit_bytes::<C>(),
-            }),
-        })
+        Ok(Self::new(CommandBody::Component(ComponentEdit {
+            target: entity,
+            component,
+            was_present,
+            probe: has_component::<C>,
+            forward,
+            inverse,
+            bytes: component_edit_bytes::<C>(),
+        })))
     }
 
     /// Removes component `C` from `entity`, remembering the removed value.
@@ -590,17 +632,15 @@ impl EditCommand {
         let inverse = Op::Repeat(Box::new(move |world: &mut World| {
             write_value::<C>(world, entity, Some(&previous))
         }));
-        Ok(Self {
-            body: CommandBody::Component(ComponentEdit {
-                target: entity,
-                component,
-                was_present: true,
-                probe: has_component::<C>,
-                forward,
-                inverse,
-                bytes: component_edit_bytes::<C>(),
-            }),
-        })
+        Ok(Self::new(CommandBody::Component(ComponentEdit {
+            target: entity,
+            component,
+            was_present: true,
+            probe: has_component::<C>,
+            forward,
+            inverse,
+            bytes: component_edit_bytes::<C>(),
+        })))
     }
 
     /// Spawns one nested instance of `template` through `provider`.
@@ -654,15 +694,13 @@ impl EditCommand {
             let _ = tree.despawn_tree(world);
             true
         }));
-        Ok(Self {
-            body: CommandBody::Insert(InsertEdit {
-                template,
-                validate,
-                forward,
-                inverse,
-                bytes: instance_edit_bytes(false),
-            }),
-        })
+        Ok(Self::new(CommandBody::Insert(InsertEdit {
+            template,
+            validate,
+            forward,
+            inverse,
+            bytes: instance_edit_bytes(false),
+        })))
     }
 
     /// Removes one live scene tree, optionally recording how to rebuild it.
@@ -717,16 +755,14 @@ impl EditCommand {
                 true
             }))
         });
-        Ok(Self {
-            body: CommandBody::Remove(RemoveEdit {
-                root,
-                has_restorer,
-                slot,
-                forward,
-                inverse,
-                bytes: instance_edit_bytes(has_restorer),
-            }),
-        })
+        Ok(Self::new(CommandBody::Remove(RemoveEdit {
+            root,
+            has_restorer,
+            slot,
+            forward,
+            inverse,
+            bytes: instance_edit_bytes(has_restorer),
+        })))
     }
 
     /// Switches the variant of the instance anchored at `target`.
@@ -760,16 +796,14 @@ impl EditCommand {
         let inverse = Op::Repeat(Box::new(move |world: &mut World| {
             world.insert(target, previous.clone())
         }));
-        Ok(Self {
-            body: CommandBody::Variant(VariantEdit {
-                target,
-                forward,
-                inverse,
-                bytes: size_of::<SceneInstance>()
-                    .saturating_mul(2)
-                    .saturating_add(VARIANT_EDIT_OVERHEAD),
-            }),
-        })
+        Ok(Self::new(CommandBody::Variant(VariantEdit {
+            target,
+            forward,
+            inverse,
+            bytes: size_of::<SceneInstance>()
+                .saturating_mul(2)
+                .saturating_add(VARIANT_EDIT_OVERHEAD),
+        })))
     }
 
     /// Wraps a prepared template hot reload as an edit.
@@ -781,9 +815,7 @@ impl EditCommand {
     /// [`EditHistory::apply_barrier`] will run it.
     #[must_use]
     pub fn apply_hot_reload(prepared: PreparedReload) -> Self {
-        Self {
-            body: CommandBody::Reload(Box::new(ReloadEdit { prepared })),
-        }
+        Self::new(CommandBody::Reload(Box::new(ReloadEdit { prepared })))
     }
 
     /// The kind of edit this command performs.
@@ -848,6 +880,7 @@ impl EditCommand {
     /// Runs entirely on `&World`: nothing is written here, so a refused edit
     /// leaves the world (and any open transaction) exactly as it was.
     fn into_prepared(self, world: &World) -> Result<PreparedEdit, EditError> {
+        let record = self.record;
         match self.body {
             CommandBody::Component(edit) => {
                 if !world.contains(edit.target) {
@@ -862,6 +895,7 @@ impl EditCommand {
                     forward: edit.forward,
                     inverse: Some(edit.inverse),
                     bytes: edit.bytes,
+                    record,
                     reversibility: Reversibility::Exact,
                     products: None,
                 })
@@ -876,6 +910,7 @@ impl EditCommand {
                     forward: edit.forward,
                     inverse: Some(edit.inverse),
                     bytes: edit.bytes,
+                    record,
                     reversibility: Reversibility::IdentityChanging,
                     products: None,
                 })
@@ -895,6 +930,7 @@ impl EditCommand {
                     forward: edit.forward,
                     inverse: Some(inverse),
                     bytes: edit.bytes,
+                    record,
                     reversibility: Reversibility::IdentityChanging,
                     products: None,
                 })
@@ -908,6 +944,7 @@ impl EditCommand {
                     forward: edit.forward,
                     inverse: Some(edit.inverse),
                     bytes: edit.bytes,
+                    record,
                     reversibility: Reversibility::Exact,
                     products: None,
                 })
@@ -936,6 +973,7 @@ impl EditCommand {
                     reversibility: Reversibility::Irreversible(
                         IrreversibleReason::TypeErasedPayload,
                     ),
+                    record,
                     products: Some(products),
                 })
             }
@@ -949,6 +987,8 @@ struct Step {
     forward: Op,
     inverse: Op,
     reversibility: Reversibility,
+    /// The declarative record of this step, if the command carried one.
+    record: Option<EditRecord>,
 }
 
 /// One undo unit: the commands of a single transaction.
@@ -1131,6 +1171,41 @@ impl EditHistory {
     #[must_use]
     pub fn redo_units(&self) -> usize {
         self.redo.len()
+    }
+
+    /// The undo stack in persistable form, oldest unit first.
+    ///
+    /// This is the bridge from the live journal to
+    /// [`edit_log`](crate::edit_log): each unit's steps carry the declarative
+    /// record their command was built with, and the unit id the journal assigned
+    /// at commit. Encode the result with
+    /// [`encode_record`](crate::edit_log::encode_record) to append it to the edit
+    /// log.
+    ///
+    /// Only the undo stack is described. A unit on the redo stack has already
+    /// been undone, so the state a replay must reach is the one *after* the last
+    /// undo unit — writing a redo unit would produce a log whose forward fold
+    /// describes a state the world no longer holds.
+    ///
+    /// # Errors
+    /// Returns [`EditLogError::UnrecordedUnit`] when any step of any unit was
+    /// built without [`EditCommand::with_record`]. The refusal is per unit and
+    /// whole-log: a partially described history cannot be replayed, so the
+    /// journal reports the first unit that cannot be written rather than
+    /// silently skipping it.
+    pub fn recorded_units(&self) -> Result<Vec<RecordedUnit>, EditLogError> {
+        let mut units = Vec::with_capacity(self.undo.len());
+        for unit in &self.undo {
+            let mut ops = Vec::with_capacity(unit.steps.len());
+            for step in &unit.steps {
+                let Some(record) = step.record.as_ref() else {
+                    return Err(EditLogError::UnrecordedUnit { unit: unit.id });
+                };
+                ops.extend_from_slice(record.ops());
+            }
+            units.push(RecordedUnit::new(unit.id, ops)?);
+        }
+        Ok(units)
     }
 
     /// The charged bytes of both stacks together.
@@ -1524,6 +1599,7 @@ impl EditHistory {
             inverse,
             bytes,
             reversibility,
+            record,
             ..
         } = prepared;
         let Some(inverse) = inverse else {
@@ -1574,6 +1650,7 @@ impl EditHistory {
             forward,
             inverse,
             reversibility,
+            record,
         });
         unit.bytes = unit.bytes.saturating_add(bytes);
         Ok(())

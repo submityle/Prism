@@ -40,6 +40,8 @@ mod codec;
 mod crdt;
 #[cfg(feature = "std")]
 mod durable;
+#[cfg(feature = "std")]
+mod edit_journal;
 mod format;
 mod hash;
 #[cfg(feature = "std")]
@@ -78,6 +80,12 @@ pub use durable::{
     DefaultEventLogBackend, EventCursor, EventLogBackend, FileEventLogBackend, FileJournal,
     JournalError, JournalRecovery, RecoveryReason, ReplayBatch, SnapshotError, SnapshotStore,
     MAX_REPLAY_BATCH,
+};
+#[cfg(feature = "std")]
+pub use edit_journal::{
+    EditBudgetKind, EditEntry, EditJournal, EditJournalBudget, EditJournalError, EditRecovery,
+    EditRecoveryReason, EditSegmentMeta, EDIT_MAGIC, EDIT_SEGMENT_HEADER_LEN, EDIT_VERSION,
+    EDIT_VERSION_BASE, MAX_EDIT_ENTRIES_PER_BATCH, MAX_EDIT_ENTRY_BYTES, MAX_EDIT_SEGMENTS,
 };
 pub use format::{
     FormatError, FormatTag, FormatVersion, UnsupportedVersion, VersionPolicy, VersionRange,

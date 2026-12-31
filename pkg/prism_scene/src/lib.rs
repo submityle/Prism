@@ -68,6 +68,7 @@ pub mod cascade_rebuild;
 pub mod cost;
 #[cfg(feature = "materialize")]
 pub mod edit_history;
+pub mod edit_log;
 #[cfg(feature = "materialize")]
 pub mod entity_update;
 #[cfg(feature = "materialize")]
@@ -129,6 +130,13 @@ pub use edit_history::{
     BarrierReceipt, BudgetScope, ClearReceipt, CommitReceipt, EditCommand, EditError, EditHistory,
     EditKind, EditLimits, InstanceRestorer, IrreversibleEdit, IrreversibleReason, OverflowPolicy,
     RedoReceipt, Reversibility, ReversibleEdit, RollbackReceipt, UndoReceipt,
+};
+pub use edit_log::{
+    decode_record, decode_records, encode_record, record_frame_len, replay, rewind, EditLogBudget,
+    EditLogBudgetKind, EditLogBuilder, EditLogError, EditOp, EditRecord, InstanceDelta,
+    InstanceSeed, RecordedUnit, SceneEditState, ANCHOR_SLOT, EDIT_RECORD_HEADER_LEN,
+    EDIT_RECORD_MAGIC, EDIT_RECORD_TRAILER_LEN, EDIT_RECORD_VERSION, EDIT_STATE_MAGIC,
+    EDIT_STATE_VERSION,
 };
 #[cfg(feature = "materialize")]
 pub use entity_update::{
@@ -374,6 +382,10 @@ mod cost_tests;
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/edit_history.rs"]
 mod edit_history_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/edit_log.rs"]
+mod edit_log_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/entity_update.rs"]
