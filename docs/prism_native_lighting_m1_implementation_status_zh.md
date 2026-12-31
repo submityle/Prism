@@ -1382,3 +1382,79 @@ shader 侧只学会了"容忍"：word 5 的 bit0 决定块长（`select(0u,932u,
    `text/unit/shadow_*_mirror.rs`），D2 应当对它们做对拍而不是另写一套期望值。
 5. **遮挡 epoch**：仍然是 §34 那条——`radiance_revision` 不随遮挡变化，
    需要给 `HistoryEpochs` 增加遮挡项，否则移动遮挡体会留旧 GI。
+
+## §38 击点阴影采样已落库：点光与聚光，及"GI 真的变暗"的数值证据（2026-12-31）
+
+§37 把块发布了、shader 只学会容忍；这一节记录真正开始采样之后的样子。范围先说清楚：
+**点光六面 cube 与聚光已生效**，方向光级联与区域光仍是恒 `1.0`（读图前返回），
+因为它们各自缺前置（见 §38.4）。
+
+### 38.1 绑定：为什么是无条件的两条，且是 10/11 而不是 9/10
+
+- `NativeGiMaterialEvaluatorInput` 新增 `shadow_atlas: Option<TextureViewId>` 与
+  `shadow_sampler: Option<SamplerId>`，两者必须**成对**出现（`validate` 里
+  `is_some() != is_some()` 即 `InvalidMaterialEvaluator`）。成对而不合并成一个结构体，
+  是因为它们来自不同对象（视图来自 pool、采样器来自 sampler），合并会让调用方多造一层。
+- 绑定号是 **10（`texture_depth_2d_array`）与 11（`sampler_comparison`）**，不是方案里写的
+  9/10：bindless 变体下 group 1 的 binding 9 已被当前代数表占用（`material_sample.wesl:122`）。
+- **两条都在 layout 里无条件存在**。原因不是省事：pipeline layout 在设备创建时固定
+  （`ensure_evaluator_pipeline` 只换 shader 模块），条件化会让"有阴影"和"无阴影"两种
+  shader 无法共用同一个 layout。代价是一张 1×1 `Depth32Float` 的 dummy 图集与一个
+  `LessEqual` 比较采样器——"无阴影帧逐位不变"由**后缀 flag 门控**保证，dummy 只是让
+  布局成立；即便某个 gated 读取漏了门，dummy 的 1.0 深度也只会读成"全亮"而不是"全黑"。
+- 采样资源账：evaluator 现在用 1 张采样纹理 + 1 个采样器（上限 16/16）；storage 不变。
+
+### 38.2 数学：为什么必须与 composite 逐条对齐
+
+击点阴影的乘子乘在 `registered_light()` 的点光分支的 `illuminance` 上，也就是说直射项
+（`E·max(N·L,0)·visibility`）与 `gi_incident_diffuse_radiance` 用的是**同一个标量**。若任何
+一步与主可见性分歧，阴影边界会正好出现在直射与间接不一致的地方：
+
+- 锥门（聚光 `cos_outer`）、range 窗（点光与聚光的 `far`）一律**读图前**返回 1.0；
+- 投影用 `world-to-light-clip`（caster 上传的就是这个方向）再翻 y 轴——`0.5 - ndc.y*0.5`，
+  与 `shadow/composite.rs` 的 `world_to_uv` 同式；
+- 深度 bias 沿用槽位的 `depth_bias`/`normal_bias`/`texel_world_size`，法线偏移与斜率缩放
+  与 composite 同式（`normal_offset` 位一起读，所以两路对同一接收体位移一致）；
+- 核是 3×3（9 tap），与 composite 相同的半径——**不同的 tap 数会让半影边界整体偏移整数纹素**；
+- 只用 `textureSampleCompareLevel`（显式 LOD 0）。compute 没有导数，隐式 LOD 版本不允许。
+
+点光的面选择：层 = `layer_base + face`，面序与 `prism_render_architecture::lighting::shadow_point`
+的 `CubeFace::ALL`（+X,-X,+Y,-Y,+Z,-Z）一致；uv 的 v 向下。深度真源是
+`point_hardware_depth`，mirror 测试断言 shader 与它同式而不是各写一份。
+
+### 38.3 证据
+
+D1（`text/unit/gi_hit_shadow_mirror.rs`，8 条）：块起点与槽位 word 偏移、矩阵按列主序 decode、
+bias 上限、锥门与 range 门、以及一条**读计数**用例——它证明每条拒绝都在采样器被触达之前返回
+（不是"结果看起来一样"）。
+
+D2（`text/unit/gi_hit_shadow_gpu.rs`，2 条，真 Metal）：真比较采样器上，层 0 存 0.6、参考
+0.75 时返回 0.0（被遮），空层返回 1.0；生产 evaluator 带着整套 shadow decode 在同一 layout
+上链接成功。
+
+D2 数值（`src/tests.rs::physical_gpu_gi_hit_point_loses_its_punctual_light_to_the_frame_shadow_atlas`，
+53.61s）：生产 host graph 一帧内跑完 evaluator→candidate→GI recipe→composite，读
+`lighting.gi_output_buffer()` 前 4 lane：
+
+| 帧 | 内容 | 读数 | digest |
+|---|---|---|---|
+| 1 | 无阴影块 | `[0.03026615, 0.018916344, 0.009458172, 1.0]` | `0x82b349773c9f8e17` |
+| 2 | caster 层存 0.556（近于接收体 0.833） | `[0.0, 0.0, 0.0, 1.0]` | `0x713dfec6c0f22325` |
+| 3 | 同块、图集清空回 1.0 | 与帧 1 **逐位相同** | `0x82b349773c9f8e17` |
+
+三帧只有图集内容一个变量（同块、同几何、同材质），所以差值只能来自比较采样；帧 2 证明投影
+没落到面外，帧 3 证明不是恒遮蔽，且"恢复"是 `to_bits()` 级别的，不是容差内的。
+
+### 38.4 仍缺（一条都不含糊）
+
+1. **方向光级联的击点阴影**：块里有 16 个级联矩阵与 split 阶梯（`ShadowUniforms` 的前 16 槽），
+   缺的是把 composite 的级联选择逻辑参数化后共享——今天 shader 里返回 1.0。
+2. **区域光的击点阴影**：区域光的可见度是透射/面积核的结果（§28–§30），击点处需要同一套
+   变核 PCSS，代价是每个击点 24 tap，得先量。
+3. **`SHADOW_SAMPLING_WGSL` 没有真的被复用**：这一轮是在 evaluator 里按同一套式子重写了
+   投影/PCF（点光/聚光各一段）。这是已知的漂移风险，参数化共享仍是待办（§37.4 第 3 条没解决）。
+4. **遮挡 epoch 仍未做**：`HistoryEpochs` 没有遮挡项，移动遮挡体后 GI 历史会用 1/(n+1) 的
+   权重慢慢退，观感是"阴影滞后"而不是错误，但顶级标准下应当显式失效。
+5. **图集是夹具手写清出来的**：真 caster 队列 → atlas → 击点这条整链还缺一条用例
+   （`target_graph_with_trace` 传 `shadow: None`，所以夹具里没有 caster raster pass）。
+6. **聚光锥门与 PCF 的数值端到端**只在 D1 镜像里覆盖，没走 `gi_output` 读数；点光 cube 面才走了。
