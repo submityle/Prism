@@ -28,6 +28,7 @@ use prism_render_material_authoring::{
 use prism_render_shading::layered::LayeredSurfaceProvider;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -3306,6 +3307,15 @@ fn publish_manifest(
 ///
 /// A missing or unwritable directory fails while writing the temporaries, so
 /// no partial target file is created; temporary names are removed on failure.
+/// Publishes the `(xml, manifest)` pair as close to atomically as a plain
+/// directory allows.
+///
+/// Both payloads are staged and flushed first, so a failure before the renames
+/// leaves the directory untouched. `rename` is the only atomic primitive here
+/// and it covers one file, so the second rename can still fail after the first
+/// succeeded: when it does, the previous pair is restored instead of leaving a
+/// manifest next to an unrelated `xml`. Directory `fsync` is best effort —
+/// failing it must not turn a published pair into a failure.
 fn write_publish_files(
     dir: &Path,
     xml_name: &str,
@@ -3317,15 +3327,52 @@ fn write_publish_files(
     let manifest_path = dir.join(manifest_name);
     let xml_temp = dir.join(format!(".{xml_name}.tmp"));
     let manifest_temp = dir.join(format!(".{manifest_name}.tmp"));
-    let result = fs::write(&xml_temp, xml)
-        .and_then(|()| fs::write(&manifest_temp, manifest))
-        .and_then(|()| fs::rename(&xml_temp, &xml_path))
-        .and_then(|()| fs::rename(&manifest_temp, &manifest_path));
-    if result.is_err() {
-        let _ = fs::remove_file(&xml_temp);
-        let _ = fs::remove_file(&manifest_temp);
+
+    let staged = write_synced(&xml_temp, xml).and_then(|()| write_synced(&manifest_temp, manifest));
+    if let Err(error) = staged {
+        remove_if_present(&xml_temp);
+        remove_if_present(&manifest_temp);
+        return Err(error);
     }
-    result
+
+    // Captured after staging so a reader that sees the old pair keeps seeing it.
+    let previous_xml = fs::read(&xml_path).ok();
+    if let Err(error) = fs::rename(&xml_temp, &xml_path) {
+        remove_if_present(&xml_temp);
+        remove_if_present(&manifest_temp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&manifest_temp, &manifest_path) {
+        match previous_xml {
+            Some(bytes) => {
+                let _ = write_synced(&xml_temp, &bytes).and_then(|()| fs::rename(&xml_temp, &xml_path));
+            }
+            None => {
+                let _ = fs::remove_file(&xml_path);
+            }
+        }
+        remove_if_present(&xml_temp);
+        remove_if_present(&manifest_temp);
+        return Err(error);
+    }
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    Ok(())
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn remove_if_present(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
+    }
 }
 
 #[cfg(test)]

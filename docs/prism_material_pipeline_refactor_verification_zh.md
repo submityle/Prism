@@ -4683,3 +4683,14 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 - 参考 walk 在 `albedo=0.5, tau=3` 与 `albedo=0.95, tau=5` 上因掠射采样退化被跳过，故表内只有七格。
 - 探针是仪器不是门禁：它只打印行，不设阈值，避免把“参考实现自身的采样噪声”变成 CI 抖动源。
 - 在役模型的白炉不变量（`R + T = 1`）本轮保持不变；换模型会改变该不变量，必须与反射出口同一笔提交处理。
+
+## 8.89 2026-12-31 L29（二）发布的崩溃安全两阶段提交
+
+| 项 | 结果 |
+| --- | --- |
+| `-p prism_editor_app --lib` | **151 passed / 0 failed**（基线 150 + 1） |
+| 发布相关过滤 | 10 passed / 0 failed |
+| 新测试 | `material_panel_publish_keeps_the_previous_pair_when_a_write_fails` |
+| 失败注入 | 用同名目录占住 `<stem>.publish.json`，使第二次 `rename` 失败 |
+| 断言 | 结果 `Failed`、`<stem>.xml` 恢复上一版、目录无 `.tmp` 残留、状态前缀 `publish failed: ` |
+| 成功路径 | 既有 9 个发布用例全部通过，字节与目录内容不变 |

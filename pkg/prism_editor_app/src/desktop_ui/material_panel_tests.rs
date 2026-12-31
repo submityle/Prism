@@ -3115,3 +3115,50 @@ fn material_panel_lists_the_shipped_preset_manifest() {
         assert!(!panel.workbench().is_dirty());
     }
 }
+
+#[test]
+fn material_panel_publish_keeps_the_previous_pair_when_a_write_fails() {
+    let dir = Directory::new("rollback");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    let outcome = panel.publish();
+    let _ = published(&panel, outcome);
+    let first_xml = read_file(&dir.path().join("smooth.xml"));
+
+    // A directory squatting on the manifest path makes the second rename fail
+    // after the xml has already been replaced.
+    let manifest_path = dir.path().join("smooth.publish.json");
+    fs::remove_file(&manifest_path).expect("remove manifest");
+    fs::create_dir(&manifest_path).expect("squat the manifest path");
+
+    commit(
+        &mut panel,
+        "material:layer:coat:param:interface_roughness",
+        ActionValue::float(0.35),
+    );
+    panel.validate().unwrap();
+    let changed = panel.export_xml().unwrap();
+    assert_ne!(changed, first_xml, "the edit must change the payload");
+
+    let outcome = panel.publish();
+    assert!(
+        matches!(outcome, MaterialPublishOutcome::Failed { .. }),
+        "expected a failure, got {outcome:?}"
+    );
+    assert!(
+        panel.status().starts_with("publish failed: "),
+        "status: {}",
+        panel.status()
+    );
+    assert_eq!(
+        read_file(&dir.path().join("smooth.xml")),
+        first_xml,
+        "the previous xml must be restored"
+    );
+    assert_eq!(
+        directory_entries(dir.path()),
+        ["smooth.publish.json", "smooth.xml"],
+        "no temporary file may survive a failed publish"
+    );
+}
