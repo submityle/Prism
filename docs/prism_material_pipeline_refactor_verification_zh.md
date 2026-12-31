@@ -4912,4 +4912,4 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 * 比值只在 `bare > 0.02` 时生效：临界角之外界面已是全反射镜，薄膜无从着色。这条守卫在 CPU 与生成器里是同一个常量，改一处必须改另一处。
 * 比值上界 `8` 是防御性的：`bare` 趋零时比值会发散，钳位保证 `diffuse_reflectance` / `escape` 仍落在 clamp 内，不会把增益推成负值。
 * `diffuse_reflectance` 在粗糙介电界面上往往已经饱和到 0（裸界面与有膜界面都一样），所以色散证据取 `escape` 与 `return_factor`；测试同时接受“饱和为零”与“可分辨色差”两种形态。
-* 本轮只补 CPU 表与生成器形状；`physical_gpu_filmed_layers_match_cpu_interference_response` 覆盖粗糙膜，重跑结果会补记在本节末。
+* GPU 对拍在提交后于可编译窗口重跑：`physical_gpu_filmed_layers_match_cpu_interference_response` **1 passed / 0 failed，469.58 s**，`[film] tested=12 max_abs=0.000921 max_rel=0.000858`。上一版（L35）为 `0.003877 / 0.009842`，改善来自两侧的粗糙有膜增益表首次同源：此前 CPU 表用裸 Fresnel 广播、GPU 表用另一形状的标量，响应通道的差主要体现在多散射增益上。
