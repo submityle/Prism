@@ -1240,3 +1240,355 @@ fn hardware_area_hit_point_direct_term_matches_the_cpu_oracle() {
          plain-Lambert oracle vs OpenPBR worst {worst_oracle:e} (documented offset)"
     );
 }
+
+// --- Shadow block ----------------------------------------------------------
+//
+// The suffix's shadow block is the data layer the evaluator samples next
+// stage: the frame's `ShadowUniforms` and one inverse-projection matrix per
+// atlas layer, published behind the area rows and addressed only through the
+// header. These tests pin the ABI itself — byte identity when no shadow is
+// published, a full round trip when one is, and a named refusal for every way a
+// publication can be malformed.
+
+/// One column-major `mat4x4` per atlas layer, distinct per layer and finite.
+///
+/// A read-back that shifted a layer, or dropped the last one, cannot compare
+/// equal to this by accident.
+fn shadow_layer_matrices() -> Vec<f32> {
+    (0..incident_lighting::SHADOW_MATRIX_WORDS)
+        .map(|word| (word as f32 + 1.0) * 0.25)
+        .collect()
+}
+
+/// The narrow shape the suffix publishes, covering all three atlas groups:
+/// two spot layers at base 16, one area layer at base 24 and the point cube's
+/// six faces at base 32, so the extent is the whole 38-layer atlas.
+fn shadow_publication<'a>(
+    uniforms: &'a [u8],
+    matrices: &'a [u8],
+) -> incident_lighting::ShadowPublication<'a> {
+    incident_lighting::ShadowPublication {
+        uniforms,
+        matrices,
+        layer_count: crate::shadow::SHADOW_MATRIX_COUNT as u32,
+        spot_count: 2,
+        spot_base_layer: 16,
+        area_count: 1,
+        area_base_layer: 24,
+        point_cubes: 1,
+        point_base_layer: 32,
+    }
+}
+
+/// Header word 5 is the flag word, so a publication that carries no shadow keeps
+/// it at zero and stays byte-identical to the layout published before the block
+/// existed.
+///
+/// The expected vector below is written from that historical layout — five
+/// header words, three reserved zero words, the stylized block, then one row per
+/// light — and never consults the shadow helpers, so a moved row, a stray flag
+/// bit or a block appended to a shadow-free publication fails here.
+#[test]
+fn incident_shadow_absent_publication_is_byte_identical_to_the_historical_layout() {
+    let mut input = scene();
+    input.areas.push(rect_light());
+    let mut packed = Vec::new();
+    NativeGiIncidentLighting::Analytic(&input)
+        .append_with_shadow(&mut packed, None)
+        .unwrap();
+
+    let mut expected = Vec::new();
+    expected.extend([incident_lighting::MAGIC, 3, 2, 2, 1, 0, 0, 0]);
+    expected.extend_from_slice(bytemuck::cast_slice(core::slice::from_ref(&input.stylized)));
+    expected.extend_from_slice(bytemuck::cast_slice(input.directionals.as_slice()));
+    expected.extend_from_slice(bytemuck::cast_slice(input.punctuals.as_slice()));
+    expected.extend_from_slice(bytemuck::cast_slice(input.areas.as_slice()));
+    assert_eq!(
+        packed, expected,
+        "a shadow-free publication must keep the historical layout word for word"
+    );
+
+    // The shadow-aware entry point and the legacy one agree word for word when
+    // no block is published, so the production call site does not have to move.
+    let mut legacy = Vec::new();
+    NativeGiIncidentLighting::Analytic(&input)
+        .append(&mut legacy)
+        .unwrap();
+    assert_eq!(packed, legacy);
+    // `[MAGIC, mode, dc, pc, ac, flags, 0, 0]` with flags clear.
+    assert_eq!(&packed[5..8], &[0, 0, 0]);
+    assert_eq!(packed.len(), 24 + 2 * 8 + 2 * 20 + 28);
+    assert_eq!(
+        incident_lighting::read_shadow_block(&packed),
+        Err(incident_lighting::ShadowSuffixError::ShadowBlockAbsent)
+    );
+}
+
+/// The block's two tables survive publication and read-back byte for byte, and
+/// publishing it moves nothing that was already there.
+#[test]
+fn incident_shadow_suffix_round_trips_both_tables_byte_for_byte() {
+    let frame_uniforms = crate::shadow::ShadowUniforms::disabled();
+    let uniforms = bytemuck::bytes_of(&frame_uniforms);
+    let matrices = shadow_layer_matrices();
+    let matrix_bytes: &[u8] = bytemuck::cast_slice(&matrices);
+    let publication = shadow_publication(uniforms, matrix_bytes);
+
+    let input = scene();
+    let mut packed = Vec::new();
+    NativeGiIncidentLighting::Analytic(&input)
+        .append_with_shadow(&mut packed, Some(&publication))
+        .unwrap();
+
+    let rows = incident_lighting::suffix_words(2, 2, 0);
+    assert_eq!(packed[5], 1, "flag bit 0 announces the block");
+    assert_eq!(packed.len(), rows + incident_lighting::SHADOW_BLOCK_WORDS);
+    assert_eq!(
+        packed.len(),
+        incident_lighting::suffix_words_with_shadow(2, 2, 0)
+    );
+
+    // The light rows are untouched: a shadow publication only appends, and the
+    // flag word is the one word in the whole suffix that may differ.
+    let mut plain = Vec::new();
+    NativeGiIncidentLighting::Analytic(&input)
+        .append(&mut plain)
+        .unwrap();
+    assert_eq!(
+        &packed[..incident_lighting::FLAGS_WORD],
+        &plain[..incident_lighting::FLAGS_WORD]
+    );
+    assert_eq!(
+        &packed[incident_lighting::FLAGS_WORD + 1..rows],
+        &plain[incident_lighting::FLAGS_WORD + 1..]
+    );
+
+    let block = incident_lighting::read_shadow_block(&packed)
+        .expect("a publication this module just wrote must read back");
+    assert_eq!(block.layer_count, 38);
+    assert_eq!(block.spot_count, 2);
+    assert_eq!(block.spot_base_layer, 16);
+    assert_eq!(block.area_count, 1);
+    assert_eq!(block.area_base_layer, 24);
+    assert_eq!(block.point_cubes, 1);
+    assert_eq!(block.point_base_layer, 32);
+    // Both tables, byte for byte: the uniform block and every layer matrix.
+    assert_eq!(block.uniform_bytes().as_slice(), uniforms);
+    assert_eq!(block.matrix_bytes().as_slice(), matrix_bytes);
+    assert_eq!(
+        block.uniforms.len(),
+        incident_lighting::SHADOW_UNIFORM_WORDS,
+        "the reader must hand back the whole uniform block"
+    );
+    assert_eq!(block.matrices.len(), incident_lighting::SHADOW_MATRIX_WORDS);
+    // Column-major, by layer: layer 7 word 5 is the element the producer wrote.
+    let element = 7 * incident_lighting::SHADOW_MATRIX_WORDS_PER_LAYER + 5;
+    assert_eq!(block.matrices[element], matrices[element].to_bits());
+}
+
+/// Every malformed publication fails closed, by name, before it can append.
+#[test]
+fn incident_shadow_suffix_refuses_malformed_publications_by_name() {
+    use incident_lighting::{ShadowLayerGroup, ShadowSuffixError};
+
+    let frame_uniforms = crate::shadow::ShadowUniforms::disabled();
+    let uniforms = bytemuck::bytes_of(&frame_uniforms);
+    let matrices = shadow_layer_matrices();
+    let matrix_bytes: &[u8] = bytemuck::cast_slice(&matrices);
+    let good = shadow_publication(uniforms, matrix_bytes);
+    assert_eq!(good.validate(), Ok(()), "the fixture must be publishable");
+
+    // Wrong table lengths: the block has one fixed size, so a short or long
+    // table is a different ABI rather than something to pad.
+    let short_uniforms = shadow_publication(&uniforms[..uniforms.len() - 4], matrix_bytes);
+    assert_eq!(
+        short_uniforms.validate(),
+        Err(ShadowSuffixError::UniformBytes {
+            bytes: uniforms.len() - 4
+        })
+    );
+    let short_matrices = shadow_publication(uniforms, &matrix_bytes[..matrix_bytes.len() - 4]);
+    assert_eq!(
+        short_matrices.validate(),
+        Err(ShadowSuffixError::MatrixBytes {
+            bytes: matrix_bytes.len() - 4
+        })
+    );
+
+    // `base + count` past the atlas is refused for each group, including the
+    // point cube's six faces rather than its one cube.
+    let mut over = good;
+    over.spot_base_layer = 30;
+    over.spot_count = 10;
+    assert_eq!(
+        over.validate(),
+        Err(ShadowSuffixError::LayerRange {
+            group: ShadowLayerGroup::Spot,
+            base: 30,
+            count: 10,
+            capacity: 38,
+        })
+    );
+    let mut over = good;
+    over.area_base_layer = 38;
+    over.area_count = 1;
+    assert_eq!(
+        over.validate(),
+        Err(ShadowSuffixError::LayerRange {
+            group: ShadowLayerGroup::Area,
+            base: 38,
+            count: 1,
+            capacity: 38,
+        })
+    );
+    let mut over = good;
+    over.point_base_layer = 33;
+    over.point_cubes = 1;
+    assert_eq!(
+        over.validate(),
+        Err(ShadowSuffixError::LayerRange {
+            group: ShadowLayerGroup::Point,
+            base: 33,
+            count: 6,
+            capacity: 38,
+        })
+    );
+    let mut over = good;
+    over.layer_count = 39;
+    assert_eq!(
+        over.validate(),
+        Err(ShadowSuffixError::LayerCount {
+            layer_count: 39,
+            capacity: 38,
+        })
+    );
+
+    // A non-finite matrix element names the layer it sits in, so a producer can
+    // report which light lost its projection.
+    let mut broken = matrices.clone();
+    let element = 3 * incident_lighting::SHADOW_MATRIX_WORDS_PER_LAYER + 9;
+    broken[element] = f32::INFINITY;
+    let infinite: &[u8] = bytemuck::cast_slice(&broken);
+    let non_finite = shadow_publication(uniforms, infinite);
+    assert_eq!(
+        non_finite.validate(),
+        Err(ShadowSuffixError::NonFiniteMatrix { layer: 3 })
+    );
+
+    // Every refusal leaves the execution table untouched, and the published
+    // error type stays the one the ABI already has.
+    for publication in [short_uniforms, short_matrices, over, non_finite] {
+        let mut packed = vec![3, 7, 9];
+        assert_eq!(
+            NativeGiIncidentLighting::Analytic(&scene())
+                .append_with_shadow(&mut packed, Some(&publication)),
+            Err(TraceGpuError::InvalidIncidentLighting)
+        );
+        assert_eq!(packed, [3, 7, 9]);
+    }
+
+    // The reader refuses the same publication states, by name as well.
+    let mut published = Vec::new();
+    NativeGiIncidentLighting::Analytic(&scene())
+        .append_with_shadow(&mut published, Some(&good))
+        .unwrap();
+    assert_eq!(
+        incident_lighting::read_shadow_block(&published[..published.len() - 1]),
+        Err(ShadowSuffixError::Truncated {
+            published: published.len() - 1,
+            needed: published.len(),
+        })
+    );
+    assert_eq!(
+        incident_lighting::read_shadow_block(
+            &published[..incident_lighting::suffix_words(2, 2, 0)]
+        ),
+        Err(ShadowSuffixError::Truncated {
+            published: incident_lighting::suffix_words(2, 2, 0),
+            needed: incident_lighting::suffix_words(2, 2, 0)
+                + incident_lighting::SHADOW_BLOCK_HEADER_WORDS,
+        })
+    );
+    let mut trailing = published.clone();
+    trailing.push(0);
+    assert_eq!(
+        incident_lighting::read_shadow_block(&trailing),
+        Err(ShadowSuffixError::TrailingWords {
+            published: trailing.len(),
+            expected: published.len(),
+        })
+    );
+    // A reserved flag bit is a version mismatch, never something to ignore.
+    let mut flagged = published.clone();
+    flagged[incident_lighting::FLAGS_WORD] |= 2;
+    assert_eq!(
+        incident_lighting::read_shadow_block(&flagged),
+        Err(ShadowSuffixError::ReservedFlags { flags: 3 })
+    );
+    // The block lengths the writer stamps must match the reader's arithmetic,
+    // otherwise the two halves of the ABI have drifted apart.
+    let mut mis_sized = published.clone();
+    let block = incident_lighting::suffix_words(2, 2, 0);
+    mis_sized[block] = (incident_lighting::SHADOW_BLOCK_WORDS - 1) as u32;
+    assert_eq!(
+        incident_lighting::read_shadow_block(&mis_sized),
+        Err(ShadowSuffixError::BlockWords {
+            published: incident_lighting::SHADOW_BLOCK_WORDS - 1,
+            expected: incident_lighting::SHADOW_BLOCK_WORDS,
+        })
+    );
+}
+
+/// The block describes its own size, so a sampler never has to measure it.
+#[test]
+fn incident_shadow_block_sizes_itself_from_its_header() {
+    use incident_lighting::{
+        SHADOW_BLOCK_HEADER_WORDS, SHADOW_BLOCK_WORDS, SHADOW_MATRIX_WORDS, SHADOW_UNIFORM_WORDS,
+    };
+    assert_eq!(
+        SHADOW_BLOCK_WORDS,
+        SHADOW_BLOCK_HEADER_WORDS + SHADOW_UNIFORM_WORDS + SHADOW_MATRIX_WORDS
+    );
+    assert_eq!(
+        SHADOW_UNIFORM_WORDS * 4,
+        crate::shadow::SHADOW_UNIFORM_BYTES
+    );
+    assert_eq!(SHADOW_MATRIX_WORDS, crate::shadow::SHADOW_MATRIX_COUNT * 16);
+    for (directionals, punctuals, areas) in [(0, 0, 0), (2, 2, 0), (2, 2, 1), (4, 8, 8)] {
+        assert_eq!(
+            incident_lighting::suffix_words_with_shadow(directionals, punctuals, areas),
+            incident_lighting::suffix_words(directionals, punctuals, areas) + SHADOW_BLOCK_WORDS
+        );
+    }
+
+    let frame_uniforms = crate::shadow::ShadowUniforms::disabled();
+    let uniforms = bytemuck::bytes_of(&frame_uniforms);
+    let matrices = shadow_layer_matrices();
+    let matrix_bytes: &[u8] = bytemuck::cast_slice(&matrices);
+    let mut packed = Vec::new();
+    NativeGiIncidentLighting::Analytic(&scene())
+        .append_with_shadow(
+            &mut packed,
+            Some(&shadow_publication(uniforms, matrix_bytes)),
+        )
+        .unwrap();
+    let block = incident_lighting::suffix_words(2, 2, 0);
+    // `[block_words, layer_count, uniform_words, matrix_count, matrix_words, ...]`
+    assert_eq!(
+        &packed[block..block + 5],
+        &[
+            SHADOW_BLOCK_WORDS as u32,
+            38,
+            SHADOW_UNIFORM_WORDS as u32,
+            crate::shadow::SHADOW_MATRIX_COUNT as u32,
+            SHADOW_MATRIX_WORDS as u32,
+        ]
+    );
+    // The five reserved words after the group table stay zero.
+    assert_eq!(
+        &packed[block + 11..block + SHADOW_BLOCK_HEADER_WORDS],
+        &[0; 5]
+    );
+    // Stamped size, declared size and actual size all agree.
+    assert_eq!(packed[block] as usize, packed.len() - block);
+}
