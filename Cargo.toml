@@ -175,6 +175,8 @@ members = [
   "pkg/prism_ui_layout",
   "pkg/prism_ui_style",
   "pkg/prism_ui_anim",
+  # Animation engine: data kernel every runtime/decompression/IK crate speaks.
+  "pkg/prism_anim_core",
   "pkg/prism_ui_tree",
   "pkg/prism_ui",
   "pkg/prism_ui_macro",
