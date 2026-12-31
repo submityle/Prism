@@ -4625,3 +4625,17 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
    的 4 个数，实测四者完全相同（该通道不累加接口反射瓣，glint 同样零差），会伪装成通过。现改为在瓣
    级别断言互易、归零与 glint 相加无交叉项。
 3. 绒面是接口属性，没有布料经/纬向纤维方向、没有多次散射补偿；真实布料仍需表面级 `sheen`。
+
+## 8.86 2026-12-31 L27（二）邻层插入与资产提交报告
+
+| 维度 | 证据 |
+| --- | --- |
+| `insert-below` | 两层栈点 `coat:insert-below` → 顺序 `["coat","layer","base"]`，新层 `interface=(1.0,1.5)`、`medium=([0.1,0.2,0.3],0.25)`、`surface=(4,11)` 与邻居一致，选中 `layer`，`revision=1`、`dirty=true`，状态 `inserted layer layer below coat (revision 1)` |
+| `insert-above` | 再点 `coat:insert-above` → `["layer-2","coat","layer","base"]`，id 不复用，`revision=2`，状态 `inserted layer layer-2 above coat (revision 2)` |
+| 可撤销 | `Ctrl+Z` 回到 `["coat","layer","base"]`，`revision=3` |
+| `material:report` | 状态为 `report: stack rev=0 layers=2 film=three-channel validation=not run decision=Admitted admitted=true hash=25cd28b9ad1cdea9 xml=2423B`；`revision` 仍为 0、`is_dirty()==false`、`validation().is_none()` |
+| 报告随编辑变化 | 改一次 roughness 后再报告 → 含 `rev=1`；报告本身不产生 undo 条目（随后 undo 只回退那次编辑） |
+| 测试 | `prism_editor_app --lib` **148 passed / 0 failed**（基线 146 + 2） |
+
+说明：报告是只读投影，重求一次 preview 与 XML 导出，因此它测的是“当前修订的可提交状态”，不是发布
+门禁；真正的写盘仍由 `material:publish` 及其 `ValidationMissing/Stale/Failed/Incomplete` 拒绝路径负责。

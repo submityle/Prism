@@ -5007,6 +5007,30 @@ fibre      = weight * (1 - n·h)^5 * ndf * visibility * cos_l
    互易/归零/能量界”），也没有 GPU 侧的绒面对拍用例。
 4. 预设库（L23）尚未使用绒面；`graph` 视图不显示绒面的存在与条数。
 
+#### 17.7.69 L27（二）：邻层插入与资产提交报告（2026-12-31）
+
+L27 的编辑器部分补两个作者动作，都只走既有 workbench 编辑流，没有新增文档字段：
+
+| 动作键 | 行为 |
+| --- | --- |
+| `material:layer:{id}:insert-above` | 在 `id` 之上插入同参数层：复制邻居的 `surface`、`interface`（`eta_a`/`eta_b`）、`medium`（吸收/厚度）与 `interface_roughness`，名字由 `unique_layer_id(stack, "layer")` 生成（`layer`、`layer-2`…） |
+| `material:layer:{id}:insert-below` | 同上，插在 `id` 之下（`index + 1`） |
+| `material:report` | 把当前修订压成**一行**报告写进面板状态，不编辑文档 |
+
+- 插入走 `LayerStack::insert_layer` → `LayerStackWorkbench::insert_layer` 同一条路径，因此 revision+1、
+  dirty 置位、进入 undo 历史、失败时文档不变；插入后自动选中新层，状态为
+  `inserted layer {new} {above|below} {id} (revision {n})`。
+- 资产报告是**只读**投影：`report: {name} rev={n} layers={n} film={mode} validation={status}{stale}
+  decision={Decision} admitted={bool} hash={016x} xml={bytes}B`。它重新求一次 preview、读已记录的验证摘要
+  与 XML 导出大小，不改 revision、不清 dirty、不写验证报告，也不产生 undo 条目；没有可用 program 时
+  `hash=0000000000000000`。
+- 两个动作都在 Layers 视图的层行按钮组里（`Add ^` / `Add v`，各 60 px，置于 `Rough -` 之前），
+  `Report` 按钮置于工具栏 `Publish` 之后；1400×900 下所有命中框仍可点击，工具栏行位置不变。
+
+仍未完成：图/介质视图里还不能插入或删除层（只有 Layers 视图有入口）；没有“复制层”（需要给
+`LayerSpec` 增加重命名入口或 `LayerStack::duplicate_layer`）；报告只有一行摘要，没有逐资源明细与
+资产提交单导出。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
@@ -5697,6 +5721,7 @@ L27 关闭了“纤维/绒面”这一物理能力档的第一条：
 | §18.29 条目 | L27 后的状态 |
 | --- | --- |
 | 纤维/绒面（分层传输内） | **接口级绒面已交付**：`InterfaceSheen` 进 IR（单点准入、非恒等才进 hash）、CPU 复用引擎 Charlie 瓣、WGSL 四个纯函数 + 每接口一次 `layer_fibre` 加法、作者两个静态参数与编辑器行、40 组 naga 校验、绒面-free 逐位不变（§17.7.68）；仍无经/纬向纤维方向、无多次散射补偿、无 GPU 对拍、预设未使用 |
+| 编辑器层编辑 | **邻层插入与资产报告已交付**：`insert-above`/`insert-below` 复制邻居光学参数并走编辑流，`material:report` 输出一行可复制的提交摘要且只读（§17.7.69）；仍无图视图增删、无复制层 |
 | 反复出现的其余条目（主帧全链 readback golden、完整 registered/MaskBlend/VT + GI 硬件 parity、realtime↔PT 图像 parity、跨 backend/多适配器、P50/P95/P99 预算 gate、完整 MaterialX、状态损伤联动、时空重建、多次散射体积、折射阴影） | 不变，仍开放 |
 
 **结论**：材质侧的“单点能力”已基本铺满（几何/薄膜/光谱/介质/状态/glint/各向异性/绒面/预设/调度/
