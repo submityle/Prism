@@ -14,19 +14,20 @@
 
 use glam::{Quat, Vec3};
 use prism_ecs::entity::Entity;
+use prism_ecs::query::QueryState;
 use prism_ecs::resource::Resource;
-use prism_ecs::world::World;
+use prism_ecs::world::{World, WorldId};
 use prism_physics_core::{BodyDesc, BodyHandle, MassProperties, PhysicsWorld, WorldConfig};
 
 use crate::sdf::{
     worst_case_support_evaluations, SdfContactCache, SdfContactCacheError, SdfContactCacheLimits,
-    SdfContactMaterial, SdfContactSolverConfig, SdfPairBatchLimits, SdfPairCacheError,
-    SdfPairContactBatch, SdfPairContactError, SdfPairDescriptor, SdfPairShape, SdfSleepConfig,
-    SdfTerrainBatchLimits, SdfTerrainBody, SdfTerrainCacheError, SdfTerrainContactBatch,
-    SdfTerrainContactError, SdfTerrainTriangles,
+    SdfContactMaterial, SdfContactSolverConfig, SdfJoint as SdfJointSpec, SdfJointError,
+    SdfJointKey, SdfPairBatchLimits, SdfPairCacheError, SdfPairContactBatch, SdfPairContactError,
+    SdfPairDescriptor, SdfPairShape, SdfSleepConfig, SdfTerrainBatchLimits, SdfTerrainBody,
+    SdfTerrainCacheError, SdfTerrainContactBatch, SdfTerrainContactError, SdfTerrainTriangles,
 };
 
-use super::component::{SdfBodyState, SdfColliderShape};
+use super::component::{SdfBodyState, SdfColliderShape, SdfJoint};
 use super::extract::{
     signature_of, SdfBodySignature, SdfExtractError, SdfExtractPass, SdfExtractedBody,
 };
@@ -250,6 +251,16 @@ pub enum SdfPhysicsFailure {
         /// The missing entity.
         entity: Entity,
     },
+    /// A joint names an entity that was not extracted this tick.
+    ///
+    /// Rejected rather than skipped: dropping a constraint silently would let the
+    /// two bodies separate with no diagnostic.
+    JointBodyMissing {
+        /// The missing entity.
+        entity: Entity,
+    },
+    /// The joint channel rejected a joint or its budget.
+    Joint(SdfJointError),
     /// The sub-step ledger refused a commit or a step.
     ///
     /// This is the failure a frame reports when its own step accounting is
@@ -285,6 +296,10 @@ impl core::fmt::Display for SdfPhysicsFailure {
             Self::TerrainBodyMissing { entity } => {
                 write!(formatter, "terrain body {entity:?} is not a physics body")
             }
+            Self::JointBodyMissing { entity } => {
+                write!(formatter, "joint body {entity:?} is not a physics body")
+            }
+            Self::Joint(error) => write!(formatter, "joint channel error: {error}"),
             Self::Barrier(error) => write!(formatter, "sub-step ledger error: {error}"),
         }
     }
@@ -323,6 +338,8 @@ pub struct SdfPhysicsTickReport {
     pub pairs: usize,
     /// Resident contacts after generation.
     pub contacts: usize,
+    /// Joints registered with the joint channel on the last sub-step.
+    pub joints: usize,
     /// Narrow-phase queries spent in this frame, summed over its sub-steps.
     pub queries: u64,
     /// Support-function evaluations the pair probe spent.
@@ -447,6 +464,8 @@ pub struct SdfPhysicsCapacities {
     pub writeback: usize,
     /// Capacity of the body-signature buffer.
     pub signature: usize,
+    /// Capacity of the joint-descriptor buffer.
+    pub joints: usize,
 }
 
 /// The ECS-side physics runtime.
@@ -462,6 +481,14 @@ pub struct SdfPhysicsRuntime {
     handles: Vec<BodyHandle>,
     pairs: Vec<SdfPairDescriptor>,
     terrain_bodies: Vec<SdfTerrainBody>,
+    /// Joint descriptors handed to the joint channel, in canonical key order.
+    joints: Vec<SdfJointSpec>,
+    /// Authoring joints collected from the world, before handle mapping.
+    joint_rows: Vec<(Entity, SdfJoint)>,
+    /// `(entity, rank handle)` pairs of the current extraction, sorted by entity.
+    joint_lookup: Vec<(Entity, BodyHandle)>,
+    joint_query: Option<QueryState<(Entity, &'static SdfJoint)>>,
+    joint_world: Option<WorldId>,
     writeback: Vec<SdfBodyWriteback>,
     extract: SdfExtractPass,
     report: SdfPhysicsTickReport,
@@ -510,6 +537,11 @@ impl SdfPhysicsRuntime {
             handles: Vec::new(),
             pairs: Vec::new(),
             terrain_bodies: Vec::new(),
+            joints: Vec::new(),
+            joint_rows: Vec::new(),
+            joint_lookup: Vec::new(),
+            joint_query: None,
+            joint_world: None,
             writeback: Vec::new(),
             extract: SdfExtractPass::new(),
             report: SdfPhysicsTickReport::default(),
@@ -571,6 +603,7 @@ impl SdfPhysicsRuntime {
             terrain_bodies: self.terrain_bodies.capacity(),
             writeback: self.writeback.capacity(),
             signature: self.signature.capacity(),
+            joints: self.joints.capacity(),
         }
     }
 
@@ -639,6 +672,14 @@ impl SdfPhysicsRuntime {
             return false;
         }
         self.sync_mirror();
+
+        match self.collect_joints(world) {
+            Ok(joints) => self.report.joints = joints,
+            Err(failure) => {
+                self.fail(failure);
+                return false;
+            }
+        }
 
         if let Err(failure) = self.generate(terrain) {
             self.fail(failure);
@@ -971,6 +1012,73 @@ impl SdfPhysicsRuntime {
     }
 
     /// Closes a tick that failed part-way so the cache stays usable.
+    /// Maps the authored joint components onto mirror body handles and hands them
+    /// to the joint channel.
+    ///
+    /// The authoring order is canonicalised on `(first entity, second entity,
+    /// slot)` so a scene that spawns the same entities in a different order
+    /// registers the same sequence. The pair is then normalized by
+    /// [`BodyHandle`] rank inside [`SdfJointKey`], and that pair — never an
+    /// [`Entity`] — is the cache key, so the solve's arithmetic cannot depend on
+    /// entity ids.
+    ///
+    /// An endpoint that was not extracted this tick is an error: silently
+    /// dropping a constraint would let the two bodies separate with no
+    /// diagnostic.
+    fn collect_joints(&mut self, world: &mut World) -> Result<usize, SdfPhysicsFailure> {
+        self.joint_rows.clear();
+        if self.joint_world != Some(world.id()) {
+            self.joint_query = None;
+            self.joint_world = Some(world.id());
+        }
+        let query = self
+            .joint_query
+            .get_or_insert_with(|| world.query_filtered::<(Entity, &'static SdfJoint), ()>());
+        for (entity, joint) in query.iter(world) {
+            self.joint_rows.push((entity, *joint));
+        }
+        if self.joint_rows.is_empty() {
+            self.joints.clear();
+            self.cache.set_joints(&[]).map_err(map_joint_error)?;
+            return Ok(0);
+        }
+        self.joint_rows.sort_unstable_by(|left, right| {
+            (left.1.first, left.1.second, left.1.slot).cmp(&(
+                right.1.first,
+                right.1.second,
+                right.1.slot,
+            ))
+        });
+        self.joint_lookup.clear();
+        for index in 0..self.bodies.len() {
+            self.joint_lookup
+                .push((self.bodies[index].entity, self.handles[index]));
+        }
+        self.joint_lookup.sort_unstable_by_key(|entry| entry.0);
+        self.joints.clear();
+        for index in 0..self.joint_rows.len() {
+            let record = self.joint_rows[index].1;
+            let first = self.handle_of(record.first)?;
+            let second = self.handle_of(record.second)?;
+            let key = SdfJointKey::new(first, second, record.slot);
+            let joint = SdfJointSpec::new(key, record.kind, record.anchor_a, record.anchor_b)
+                .map_err(SdfPhysicsFailure::Joint)?;
+            self.joints.push(joint);
+        }
+        self.cache
+            .set_joints(&self.joints)
+            .map_err(map_joint_error)?;
+        Ok(self.joints.len())
+    }
+
+    /// Resolves one authored entity to the mirror handle of this tick's rank.
+    fn handle_of(&self, entity: Entity) -> Result<BodyHandle, SdfPhysicsFailure> {
+        self.joint_lookup
+            .binary_search_by_key(&entity, |entry| entry.0)
+            .map(|index| self.joint_lookup[index].1)
+            .map_err(|_| SdfPhysicsFailure::JointBodyMissing { entity })
+    }
+
     fn abort_tick(&mut self) {
         if self.cache.is_tick_open() {
             let _ = self.cache.end_tick();
@@ -1034,5 +1142,14 @@ fn pair_shape(shape: SdfColliderShape) -> SdfPairShape {
             half_segment_mm,
             radius_mm,
         },
+    }
+}
+
+/// Unwraps the joint error the contact cache wraps, so a joint failure names the
+/// joint channel instead of the cache.
+fn map_joint_error(error: SdfContactCacheError) -> SdfPhysicsFailure {
+    match error {
+        SdfContactCacheError::Joint(joint) => SdfPhysicsFailure::Joint(joint),
+        other => SdfPhysicsFailure::Cache(other),
     }
 }

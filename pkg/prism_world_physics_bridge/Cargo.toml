@@ -80,5 +80,13 @@ name = "sdf_ecs_systems"
 path = "text/unit/sdf_ecs_systems.rs"
 
 [[test]]
+name = "sdf_ecs_joints"
+path = "text/unit/sdf_ecs_joints.rs"
+
+[[test]]
+name = "sdf_joints"
+path = "text/unit/sdf_joints.rs"
+
+[[test]]
 name = "sdf_ecs_schedule"
 path = "text/integration/sdf_ecs_schedule.rs"

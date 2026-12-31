@@ -94,6 +94,17 @@ pub use hydrodynamics::{
     SDF_HYDRO_MAX_MASS_G, SDF_HYDRO_MM_PER_M, SDF_HYDRO_Q16_ONE, SDF_HYDRO_US_PER_S,
     SDF_HYDRO_WATER_DENSITY_KG_M3, SDF_HYDRO_WORK_PER_BODY, SDF_HYDRO_WORK_PER_SAMPLE,
 };
+mod joint;
+pub use joint::{
+    sin_cos_milli_degrees, SdfAngularLimit, SdfJoint, SdfJointAnchor, SdfJointChannel,
+    SdfJointError, SdfJointImpulse, SdfJointKey, SdfJointKind, SdfJointLimits, SdfJointSolveReport,
+    SdfJointSolverConfig, SdfLinearLimit, SDF_JOINT_DEFAULT_MAX_JOINTS,
+    SDF_JOINT_IMPULSE_TOLERANCE, SDF_JOINT_MAX_ABS_ANCHOR_UM, SDF_JOINT_MAX_ABS_ANGULAR_LIMIT_MD,
+    SDF_JOINT_MAX_ABS_COORD_NM, SDF_JOINT_MAX_ABS_LINEAR_LIMIT_UM, SDF_JOINT_MAX_DT_NS,
+    SDF_JOINT_MAX_TTL_TICKS, SDF_JOINT_MILLI_DEGREES_PER_TURN, SDF_JOINT_NM_PER_M,
+    SDF_JOINT_NM_PER_MM, SDF_JOINT_NM_PER_UM, SDF_JOINT_NS_PER_S, SDF_JOINT_Q16_ONE,
+    SDF_JOINT_WORK_PER_JOINT, SDF_JOINT_WORK_PER_POSITION_ROW, SDF_JOINT_WORK_PER_ROW,
+};
 mod rebake;
 pub use rebake::{
     SdfRebakeError, SdfRebakeLimits, SdfRebakePoint, SdfRebakeRegion, SdfRebakeReport,

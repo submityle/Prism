@@ -151,8 +151,9 @@ use super::orientation::{
     SdfOrientationConfig,
 };
 use super::{
-    SdfBoxContactBatch, SdfBridgeError, SdfBroadPhase, SdfDistanceGradient, SdfPairCacheError,
-    SdfPairContactBatch, SdfPhysicsSnapshot, SdfSphereBatchError, SdfSphereBody,
+    SdfBoxContactBatch, SdfBridgeError, SdfBroadPhase, SdfDistanceGradient, SdfJoint,
+    SdfJointChannel, SdfJointError, SdfJointLimits, SdfJointSolveReport, SdfJointSolverConfig,
+    SdfPairCacheError, SdfPairContactBatch, SdfPhysicsSnapshot, SdfSphereBatchError, SdfSphereBody,
     SdfSphereContactBatch, SdfTerrainContact, SdfTerrainContactBatch, SdfTerrainContactError,
     WorldSdfTransform,
 };
@@ -476,6 +477,11 @@ pub enum SdfContactCacheError {
     },
     /// The snapshot rejected a read-only transform or grid operation.
     Bridge(SdfBridgeError),
+    /// The parallel joint channel rejected a registration or a solve.
+    ///
+    /// Joints keep their own keys, impulses, and work budget, so a joint failure
+    /// is reported here instead of being folded into a contact counter.
+    Joint(SdfJointError),
 }
 
 impl fmt::Display for SdfContactCacheError {
@@ -609,6 +615,7 @@ impl fmt::Display for SdfContactCacheError {
                 brick.x, brick.y, brick.z
             ),
             Self::Bridge(error) => write!(formatter, "SDF snapshot query failed: {error}"),
+            Self::Joint(error) => write!(formatter, "joint channel rejected the solve: {error}"),
         }
     }
 }
@@ -618,6 +625,7 @@ impl std::error::Error for SdfContactCacheError {
         match self {
             Self::Batch(error) => Some(error),
             Self::Bridge(error) => Some(error),
+            Self::Joint(error) => Some(error),
             _ => None,
         }
     }
@@ -626,6 +634,12 @@ impl std::error::Error for SdfContactCacheError {
 impl From<SdfSphereBatchError> for SdfContactCacheError {
     fn from(error: SdfSphereBatchError) -> Self {
         Self::Batch(error)
+    }
+}
+
+impl From<SdfJointError> for SdfContactCacheError {
+    fn from(error: SdfJointError) -> Self {
+        Self::Joint(error)
     }
 }
 
@@ -1853,6 +1867,14 @@ pub struct SdfContactSolveReport {
     pub work: u64,
     /// Deactivation outcome of this tick.
     pub sleep: SdfSleepReport,
+    /// Parallel joint channel counters.
+    ///
+    /// Joints are a separate channel: they have their own keys, their own
+    /// impulse cache, their own iteration and work accounting, and their own
+    /// budget. Nothing here is charged against the contact counters above, so a
+    /// report can always tell how much of the tick was contact work and how much
+    /// was joint work.
+    pub joints: SdfJointSolveReport,
 }
 
 /// Result of one [`SdfContactCache::end_tick`] call.
@@ -2155,6 +2177,14 @@ pub struct SdfContactCache {
     /// previous tick's report in place, exactly like every other counter a
     /// rejected tick leaves untouched.
     last_solve_report: SdfContactSolveReport,
+    /// Parallel rigid-body joint channel.
+    ///
+    /// Joints are not contacts: they carry their own keys, their own impulse
+    /// cache, their own iteration and work accounting, and their own budget. The
+    /// channel is driven from [`Self::solve`] so joint rows alternate with
+    /// contact rows inside the same velocity loop and the same position rounds,
+    /// which is what keeps a jointed stack from fighting the contact solver.
+    joints: SdfJointChannel,
 }
 
 impl SdfContactCache {
@@ -2269,6 +2299,11 @@ impl SdfContactCache {
         manifold_means
             .try_reserve_exact(limits.max_contacts)
             .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        // The joint channel prices its own buffers against its own capacity and
+        // keeps them out of `footprint_bytes`, so enabling joints cannot change
+        // the contact memory price an existing caller already fits inside.
+        let joints =
+            SdfJointChannel::new(SdfJointLimits::default(), SdfJointSolverConfig::default())?;
         Ok(Self {
             limits,
             solver,
@@ -2304,6 +2339,7 @@ impl SdfContactCache {
             generated: 0,
             solved: false,
             last_solve_report: SdfContactSolveReport::default(),
+            joints,
         })
     }
 
@@ -2478,6 +2514,64 @@ impl SdfContactCache {
     ) -> Result<(), SdfContactCacheError> {
         config.validate()?;
         self.solver = config;
+        Ok(())
+    }
+
+    /// Publishes the rigid-body joint set for the coming tick.
+    ///
+    /// Joints are a parallel channel: they keep their own keys (a canonical body
+    /// pair plus a slot, never an entity id), their own cached impulses, and
+    /// their own work budget. The set is validated and merged before anything is
+    /// stored, so a rejected registration leaves the previous set and every
+    /// cached joint impulse untouched.
+    ///
+    /// Registration is setup-time state like the material table: a caller that
+    /// needs reproducibility must publish the set in a fixed order before the
+    /// first tick of a frame.
+    pub fn set_joints(&mut self, joints: &[SdfJoint]) -> Result<(), SdfContactCacheError> {
+        self.joints.set_joints(joints)?;
+        Ok(())
+    }
+
+    /// Replaces the joint solver configuration for subsequent ticks.
+    pub fn set_joint_config(
+        &mut self,
+        config: SdfJointSolverConfig,
+    ) -> Result<(), SdfContactCacheError> {
+        self.joints.set_config(config)?;
+        Ok(())
+    }
+
+    /// Returns the joint registration limits.
+    #[must_use]
+    pub const fn joint_limits(&self) -> SdfJointLimits {
+        self.joints.limits()
+    }
+
+    /// Returns the joint solver configuration.
+    #[must_use]
+    pub const fn joint_config(&self) -> SdfJointSolverConfig {
+        self.joints.config()
+    }
+
+    /// Returns the read-only joint channel.
+    ///
+    /// A reader can inspect the registered set, the cached impulse of a joint,
+    /// and the joint report of the last solve without being able to mutate them,
+    /// which keeps the tick lifecycle owned by the cache.
+    #[must_use]
+    pub const fn joint_channel(&self) -> &SdfJointChannel {
+        &self.joints
+    }
+
+    /// Replaces the joint registration limits, dropping every resident joint.
+    ///
+    /// The channel reserves its buffers at the new capacity, so this is a
+    /// setup-time call: it discards the warm-start cache on purpose instead of
+    /// silently resizing underneath a running tick.
+    pub fn set_joint_limits(&mut self, limits: SdfJointLimits) -> Result<(), SdfContactCacheError> {
+        let config = self.joints.config();
+        self.joints = SdfJointChannel::new(limits, config)?;
         Ok(())
     }
 
@@ -3251,6 +3345,22 @@ impl SdfContactCache {
             });
         }
 
+        // The joint channel is planned here for the same reason the contact
+        // budgets are: after the participants are known and before the wake pass
+        // touches a pose. It validates its bodies, rebuilds the integer geometry,
+        // counts its rows, and charges the planned joint work against its own
+        // budget, so an over-budget or inconsistent joint tick leaves every pose
+        // and every velocity bit-identical. Joint work is never added to
+        // `report.work`; it is reported under `report.joints`.
+        self.joints.begin_solve(
+            world,
+            dt,
+            self.solver
+                .velocity_iterations
+                .saturating_mul(self.solver.position_rounds.max(1)),
+            self.solver.position_rounds,
+        )?;
+
         self.wake_pass(world)?;
         // The orientation ceiling is checked here, after the wake pass has decided
         // which bodies take part and before the first impulse is applied, so an
@@ -3307,6 +3417,13 @@ impl SdfContactCache {
         self.assign_correction_shares();
 
         self.build_order();
+        // Joint impulses are warm started after the contact impulses of the tick
+        // and before the first velocity sweep, so both channels start from the
+        // same cached state they ended the previous tick with. The warm start also
+        // wakes the two ends of every active joint: a joint is a kinematic link,
+        // so its bodies cannot sleep independently.
+        self.joints.warm_start(world)?;
+        let dt_ns = self.joints.time_step_ns();
         let early_exit = self.solver.convergence_impulse_tolerance > 0.0;
         let evaluations = u64::try_from(self.solve_points.len())
             .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
@@ -3316,7 +3433,13 @@ impl SdfContactCache {
                 if report.iterations_run >= self.solver.max_iterations {
                     break;
                 }
+                // Contact rows, then joint rows, in the same sweep. A joint row owns
+                // the degrees of freedom the contact rows cannot see, so running it
+                // second gives the joint the last word inside one iteration instead
+                // of leaving the two channels to fight across ticks.
                 let delta = self.velocity_sweep(world)?;
+                let joint_delta = self.joints.step_velocity(world, dt_ns)?;
+                let delta = delta.max(joint_delta);
                 report.iterations_run = report.iterations_run.saturating_add(1);
                 report.work = report.work.saturating_add(evaluations);
                 report.max_impulse_delta = report.max_impulse_delta.max(delta);
@@ -3329,15 +3452,17 @@ impl SdfContactCache {
             }
             report.converged = converged;
             let corrected = self.position_pass(world, dt, &mut report)?;
+            let joint_corrected = self.joints.step_position(world)?;
             report.position_rounds_run = round.saturating_add(1);
             report.work = report.work.saturating_add(evaluations);
-            if early_exit && converged && !corrected {
+            if early_exit && converged && !corrected && !joint_corrected {
                 break;
             }
         }
         report.iteration_budget_exhausted =
             !report.converged && report.iterations_run >= self.solver.max_iterations;
         self.integrate_orientations(world, dt, &mut report)?;
+        report.joints = self.joints.last_report();
 
         for point in &self.solve_points {
             let velocity = relative_velocity(world, point);
@@ -3446,6 +3571,12 @@ impl SdfContactCache {
             record.matched = false;
         }
         let expired = before - self.records.len();
+        // The joint cache ages on the same boundary: a joint that was not
+        // registered this tick keeps its impulse for `ttl_ticks` ticks so it can
+        // warm start when it comes back, and is then evicted. `end_tick` is the
+        // only place that ages it, so a joint set published between ticks cannot
+        // lose its warm start to a second aging pass.
+        self.joints.end_tick();
         self.manifolds.clear();
         self.manifolds_dirty = true;
         self.staged.clear();

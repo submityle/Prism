@@ -16,6 +16,9 @@
 //! way to tag simulation-excluded entities.
 
 use prism_ecs::component::Component;
+use prism_ecs::entity::Entity;
+
+use crate::sdf::{SdfJointAnchor, SdfJointKind};
 
 /// Inverse mass and inverse principal inertia of one simulated body.
 ///
@@ -244,3 +247,54 @@ pub struct SdfSleepFlag {
 }
 
 impl Component for SdfSleepFlag {}
+
+/// Authoring record for one joint between two simulated bodies.
+///
+/// This is the entity-space half of [`SdfJoint`](crate::SdfJoint): the author
+/// names the two entities, and the tick maps them to a canonical
+/// [`BodyHandle`](prism_physics_core::BodyHandle) rank before the joint ever
+/// reaches the solver. Entity ids are therefore a *lookup* here and never a
+/// cache key — the solver keys joints by handle pair and slot, which keeps the
+/// solve independent of the order entities were spawned in.
+///
+/// A joint whose endpoints are not both extracted this tick is rejected, not
+/// skipped: silently dropping a constraint would let the bodies separate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SdfJoint {
+    /// One endpoint.
+    pub first: Entity,
+    /// The other endpoint.
+    pub second: Entity,
+    /// Disambiguates several joints over the same pair of bodies.
+    pub slot: u32,
+    /// The degrees of freedom this joint keeps.
+    pub kind: SdfJointKind,
+    /// Anchor on `first`, in its body-local frame.
+    pub anchor_a: SdfJointAnchor,
+    /// Anchor on `second`, in its body-local frame.
+    pub anchor_b: SdfJointAnchor,
+}
+
+impl SdfJoint {
+    /// Builds a joint record.
+    #[must_use]
+    pub const fn new(
+        first: Entity,
+        second: Entity,
+        slot: u32,
+        kind: SdfJointKind,
+        anchor_a: SdfJointAnchor,
+        anchor_b: SdfJointAnchor,
+    ) -> Self {
+        Self {
+            first,
+            second,
+            slot,
+            kind,
+            anchor_a,
+            anchor_b,
+        }
+    }
+}
+
+impl Component for SdfJoint {}

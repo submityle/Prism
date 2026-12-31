@@ -28,7 +28,7 @@ pub mod extract;
 pub mod runtime;
 pub mod systems;
 
-pub use component::{SdfBodyState, SdfColliderShape, SdfRigidBody, SdfSleepFlag};
+pub use component::{SdfBodyState, SdfColliderShape, SdfJoint, SdfRigidBody, SdfSleepFlag};
 pub use extract::{SdfBodySignature, SdfExtractError, SdfExtractPass, SdfExtractedBody};
 pub use runtime::{
     SdfBodyWriteback, SdfPhysicsBudget, SdfPhysicsBudgetKind, SdfPhysicsCapacities,
