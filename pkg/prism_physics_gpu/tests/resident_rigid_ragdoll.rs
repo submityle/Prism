@@ -30,7 +30,6 @@
     clippy::too_many_lines,
     reason = "the test's evidence is the printed per-body table"
 )]
-
 #![allow(
     clippy::needless_range_loop,
     reason = "the per-body loops index several parallel tables by body index"
@@ -39,7 +38,8 @@
 use glam::Vec3;
 use prism_physics_gpu::context::GpuContext;
 use prism_physics_gpu::rigid::resident::{
-    GpuResidentRigidWorld, ResidentBody, ResidentBodySnapshot, ResidentJoint, ResidentWorldConfig,
+    GpuResidentRigidWorld, ResidentBody, ResidentBodySnapshot, ResidentJoint, ResidentJointDamping,
+    ResidentWorldConfig,
 };
 
 /// Frames simulated per run: ten seconds at the default 60 Hz step.
@@ -110,9 +110,24 @@ fn ragdoll_bodies() -> Vec<ResidentBody> {
     // ask the contact solver and the joint solver to fight over the same gap.
     vec![
         // Pelvis, spine, chest: boxes, stacked with a one-centimetre gap.
-        ResidentBody::solid_box(Vec3::new(0.0, 0.96, 0.0), torso, Vec3::new(0.13, 0.09, 0.08), skin),
-        ResidentBody::solid_box(Vec3::new(0.0, 1.17, 0.0), torso, Vec3::new(0.11, 0.11, 0.07), skin),
-        ResidentBody::solid_box(Vec3::new(0.0, 1.41, 0.0), torso, Vec3::new(0.14, 0.12, 0.08), skin),
+        ResidentBody::solid_box(
+            Vec3::new(0.0, 0.96, 0.0),
+            torso,
+            Vec3::new(0.13, 0.09, 0.08),
+            skin,
+        ),
+        ResidentBody::solid_box(
+            Vec3::new(0.0, 1.17, 0.0),
+            torso,
+            Vec3::new(0.11, 0.11, 0.07),
+            skin,
+        ),
+        ResidentBody::solid_box(
+            Vec3::new(0.0, 1.41, 0.0),
+            torso,
+            Vec3::new(0.14, 0.12, 0.08),
+            skin,
+        ),
         // Head: a sphere above the chest.
         ResidentBody::solid_sphere(Vec3::new(0.0, 1.64, 0.0), 0.10, skin),
         // Left arm: upper arm, forearm, hand, hanging with the elbow straight.
@@ -352,9 +367,7 @@ fn energy_proxy(bodies: &[ResidentBodySnapshot]) -> f32 {
     bodies
         .iter()
         .take(RAGDOLL_BODIES)
-        .map(|body| {
-            body.linear_velocity.length_squared() + body.angular_velocity.length_squared()
-        })
+        .map(|body| body.linear_velocity.length_squared() + body.angular_velocity.length_squared())
         .sum()
 }
 
@@ -416,7 +429,11 @@ struct Report {
 }
 
 /// Steps `world` for `FRAMES` frames, reading back every frame.
-fn run(world: &mut GpuResidentRigidWorld, bodies: &[ResidentBody], joints: &[ResidentJoint]) -> Report {
+fn run(
+    world: &mut GpuResidentRigidWorld,
+    bodies: &[ResidentBody],
+    joints: &[ResidentJoint],
+) -> Report {
     let mut report = Report {
         worst_separation: 0.0,
         worst_displacement: 0.0,
@@ -431,8 +448,9 @@ fn run(world: &mut GpuResidentRigidWorld, bodies: &[ResidentBody], joints: &[Res
         let snapshot = world.read_bodies().expect("readback never faults");
         report.energy.push(energy_proxy(&snapshot));
         if frame > 0 {
-            report.worst_separation =
-                report.worst_separation.max(worst_joint_separation(&snapshot, joints));
+            report.worst_separation = report
+                .worst_separation
+                .max(worst_joint_separation(&snapshot, joints));
         }
         for index in 0..RAGDOLL_BODIES {
             let body = snapshot[index];
@@ -480,14 +498,16 @@ fn a_dropped_humanoid_does_not_explode_and_comes_to_rest() {
     let mut mismatched = 0_usize;
     for index in 0..RAGDOLL_BODIES {
         let (a, b) = (report.final_bodies[index], quiet_final[index]);
-        let same = a.position.to_array().iter().map(|v| v.to_bits()).eq(
-            b.position.to_array().iter().map(|v| v.to_bits()),
-        ) && a
-            .orientation
+        let same = a.position.to_array().iter().map(|v| v.to_bits()).eq(b
+            .position
             .to_array()
             .iter()
-            .map(|v| v.to_bits())
-            .eq(b.orientation.to_array().iter().map(|v| v.to_bits()))
+            .map(|v| v.to_bits()))
+            && a.orientation.to_array().iter().map(|v| v.to_bits()).eq(b
+                .orientation
+                .to_array()
+                .iter()
+                .map(|v| v.to_bits()))
             && a.linear_velocity
                 .to_array()
                 .iter()
@@ -504,7 +524,11 @@ fn a_dropped_humanoid_does_not_explode_and_comes_to_rest() {
     }
 
     // Report first, assert second: the numbers are the point of this test.
-    println!("ragdoll: {} bodies, {} joints, {FRAMES} frames", RAGDOLL_BODIES, joints.len());
+    println!(
+        "ragdoll: {} bodies, {} joints, {FRAMES} frames",
+        RAGDOLL_BODIES,
+        joints.len()
+    );
     let early_peak = report.energy[..FRAMES / 2]
         .iter()
         .copied()
@@ -693,7 +717,6 @@ fn evaluate(ctx: &GpuContext, variant: &Variant, frames: usize) -> String {
             ];
             joints = ragdoll_joints()[..3].to_vec();
         }
-
     }
     if !variant.limits {
         for joint in &mut joints {
@@ -729,7 +752,10 @@ fn evaluate(ctx: &GpuContext, variant: &Variant, frames: usize) -> String {
         if frame > 0 {
             let separation = worst_joint_separation(&snapshot, &joints);
             worst_separation = worst_separation.max(separation);
-            for (index, separation) in joint_separations(&snapshot, &joints).into_iter().enumerate() {
+            for (index, separation) in joint_separations(&snapshot, &joints)
+                .into_iter()
+                .enumerate()
+            {
                 per_joint[index] = per_joint[index].max(separation);
             }
         }
@@ -768,10 +794,34 @@ fn diagnose_ragdoll_configurations() {
         return;
     };
     let variants = [
-        Variant { label: "full, 4 substeps", substeps: 4, velocity_iterations: 4, limits: true, subset: Subset::Full },
-        Variant { label: "full, 1 substep", substeps: 1, velocity_iterations: 4, limits: true, subset: Subset::Full },
-        Variant { label: "full, 8 substeps", substeps: 8, velocity_iterations: 4, limits: true, subset: Subset::Full },
-        Variant { label: "spine chain only", substeps: 4, velocity_iterations: 4, limits: true, subset: Subset::SpineChain },
+        Variant {
+            label: "full, 4 substeps",
+            substeps: 4,
+            velocity_iterations: 4,
+            limits: true,
+            subset: Subset::Full,
+        },
+        Variant {
+            label: "full, 1 substep",
+            substeps: 1,
+            velocity_iterations: 4,
+            limits: true,
+            subset: Subset::Full,
+        },
+        Variant {
+            label: "full, 8 substeps",
+            substeps: 8,
+            velocity_iterations: 4,
+            limits: true,
+            subset: Subset::Full,
+        },
+        Variant {
+            label: "spine chain only",
+            substeps: 4,
+            velocity_iterations: 4,
+            limits: true,
+            subset: Subset::SpineChain,
+        },
     ];
     for variant in &variants {
         println!("{}", evaluate(&ctx, variant, 240));
@@ -793,6 +843,144 @@ fn diagnose_ragdoll_configurations() {
 /// after half a minute of simulated time: the assertion is that the fall ends in a
 /// sleeping island, not that it ends within the ten-second window the sibling tests
 /// use. Run it with `--ignored` to see the measured frame.
+/// The same humanoid, packed with passive joint damping at `coefficient`.
+fn damped_ragdoll_world(ctx: &GpuContext, coefficient: f32) -> GpuResidentRigidWorld {
+    let bodies = ragdoll_bodies();
+    let joints = ragdoll_joints();
+    let config = ResidentWorldConfig {
+        joint_capacity: joints.len() as u32,
+        joint_damping: ResidentJointDamping::new(coefficient).expect("a valid coefficient"),
+        ..ResidentWorldConfig::default()
+    };
+    GpuResidentRigidWorld::new_with_joints(ctx, &bodies, &joints, config)
+        .expect("the ragdoll is a supported scene")
+}
+
+/// What one damped run cost and produced.
+struct DampedRun {
+    /// The frame the whole humanoid first slept, or `None` if it never did.
+    frames: Option<u32>,
+    /// The largest linear speed any body had on the frame the run ended, in m/s.
+    speed: f32,
+    /// The largest angular speed any body had on that frame, in rad/s.
+    spin: f32,
+    /// The worst anchor separation on that frame, in metres.
+    separation: f32,
+    /// Each body's position on that frame, in the order the scene builds them.
+    poses: Vec<Vec3>,
+}
+
+/// How far apart each joint's two body centres are: the articulation's internal
+/// shape, which is the pose question damping can actually influence. Positions
+/// alone are dominated by which way the humanoid happened to topple.
+fn internal_shape(poses: &[Vec3], joints: &[ResidentJoint]) -> Vec<f32> {
+    joints
+        .iter()
+        .map(|joint| {
+            let (a, b) = match *joint {
+                ResidentJoint::Ball { body_a, body_b, .. }
+                | ResidentJoint::Revolute { body_a, body_b, .. } => (body_a, body_b),
+            };
+            (poses[a as usize] - poses[b as usize]).length()
+        })
+        .collect()
+}
+
+fn shape_delta(left: &[f32], right: &[f32]) -> f32 {
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max)
+}
+
+/// Drops the humanoid with the given joint damping and reports how long it took to
+/// sleep, how quietly it got there, and what pose it held. Bodies are read every
+/// few frames because a readback is a device sync and this test is a measurement,
+/// so a sleep frame is only resolved to `SAMPLE` frames.
+fn damped_run(ctx: &GpuContext, coefficient: f32, limit: u32) -> DampedRun {
+    const SAMPLE: u32 = 8;
+    let joints = ragdoll_joints();
+    let mut world = damped_ragdoll_world(ctx, coefficient);
+    let mut report = DampedRun {
+        frames: None,
+        speed: f32::NAN,
+        spin: f32::NAN,
+        separation: f32::NAN,
+        poses: Vec::new(),
+    };
+    for frame in 0..limit {
+        world.step().expect("a supported scene never faults");
+        if frame % SAMPLE != 0 {
+            continue;
+        }
+        let snapshot = world.read_bodies().expect("readback never faults");
+        let asleep = snapshot[..RAGDOLL_BODIES]
+            .iter()
+            .filter(|body| body.asleep)
+            .count();
+        let done = asleep == RAGDOLL_BODIES || frame + SAMPLE >= limit;
+        if !done {
+            continue;
+        }
+        report.frames = (asleep == RAGDOLL_BODIES).then_some(frame);
+        report.speed = snapshot[..RAGDOLL_BODIES]
+            .iter()
+            .map(|body| body.linear_velocity.length())
+            .fold(0.0, f32::max);
+        report.spin = snapshot[..RAGDOLL_BODIES]
+            .iter()
+            .map(|body| body.angular_velocity.length())
+            .fold(0.0, f32::max);
+        report.separation = worst_joint_separation(&snapshot, &joints);
+        report.poses = snapshot[..RAGDOLL_BODIES]
+            .iter()
+            .map(|body| body.position)
+            .collect();
+        return report;
+    }
+    let _ = &joints;
+    report
+}
+
+/// Measures passive joint damping against sleep latency, residual motion and pose.
+///
+/// This is a measurement, not an assertion: the numbers are reported and the
+/// tradeoff between a faster sleep and a different resting pose is left to whoever
+/// reads the table. `coefficient` is in `N*m*s/rad`; `0` is off.
+#[test]
+#[ignore = "measurement: reports sleep latency against joint damping, asserts nothing"]
+fn measure_joint_damping_against_sleep_latency() {
+    const LIMIT: u32 = 4000;
+    let Some(ctx) = context() else {
+        return;
+    };
+    let joints = ragdoll_joints();
+    let baseline = damped_run(&ctx, 0.0, LIMIT);
+    let shape_zero = internal_shape(&baseline.poses, &joints);
+    println!(
+        "damping {:>5} | frames {:>4} | speed {:.3e} m/s | spin {:.3e} rad/s | anchor {:.4} m | shape vs zero {:.4} m",
+        0.0,
+        baseline.frames.map_or(LIMIT, |frame| frame),
+        baseline.speed,
+        baseline.spin,
+        baseline.separation,
+        0.0,
+    );
+    for coefficient in [0.25_f32, 0.5, 1.0, 2.0, 8.0] {
+        let run = damped_run(&ctx, coefficient, LIMIT);
+        let shape = internal_shape(&run.poses, &joints);
+        println!(
+            "damping {:>5} | frames {:>4} | speed {:.3e} m/s | spin {:.3e} rad/s | anchor {:.4} m | shape vs zero {:.4} m",
+            coefficient,
+            run.frames.map_or(LIMIT, |frame| frame),
+            run.speed,
+            run.spin,
+            run.separation,
+            shape_delta(&shape, &shape_zero),
+        );
+    }
+}
+
 #[test]
 #[ignore = "the humanoid needs about 1900 frames to be quiet enough to sleep"]
 fn a_dropped_humanoid_sleeps_once_it_is_really_at_rest() {
@@ -861,7 +1049,7 @@ fn a_dropped_humanoid_sleeps_once_it_is_really_at_rest() {
     );
     assert!(
         (1500..=2200).contains(&frame),
-        "the humanoid's residual is measured to decay at about frame 1894, got {frame}",
+        "the humanoid's residual is measured to decay at about frame 2168, got {frame}",
     );
     assert_eq!(
         worst_residual_at_sleep, 0.0,
@@ -879,7 +1067,8 @@ fn a_dropped_humanoid_sleeps_once_it_is_really_at_rest() {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if gated.is_some_and(|metrics| metrics.skipped == 1 && metrics.joint_workgroups == [0, 0, 0])
+        if gated
+            .is_some_and(|metrics| metrics.skipped == 1 && metrics.joint_workgroups == [0, 0, 0])
         {
             break;
         }

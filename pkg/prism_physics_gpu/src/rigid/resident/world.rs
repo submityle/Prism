@@ -48,16 +48,16 @@
 //! `CPU`-authoritative state on a fresh context.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Quat, Vec3};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingType, Buffer, BufferDescriptor, BufferBindingType, BufferUsages,
+    BindGroupLayoutEntry, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
     CommandEncoder, CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline,
-    ComputePipelineDescriptor, Device, MapMode, PipelineCompilationOptions, PipelineLayoutDescriptor,
-    PipelineLayout, Queue, ShaderModule, ShaderModuleDescriptor, ShaderSource,
+    ComputePipelineDescriptor, Device, MapMode, PipelineCompilationOptions, PipelineLayout,
+    PipelineLayoutDescriptor, Queue, ShaderModule, ShaderModuleDescriptor, ShaderSource,
     ShaderStages,
 };
 
@@ -67,13 +67,17 @@ use crate::context::{GpuContext, GpuFault};
 use crate::xpbd::SoftParams;
 
 use super::error::{LatchedFailure, ResidentRigidError};
-use super::joint::{ResidentJoint, ResidentJointSnapshot, articulation_lists, pack_joints};
+use super::joint::{
+    articulation_lists, check_body_range, pack_joint_from_poses, pack_joints,
+    validate_joint_geometry, ResidentJoint, ResidentJointDamping, ResidentJointHandle,
+    ResidentJointSnapshot,
+};
 use super::layout::{
-    COUNTER_ARRAY_LEN, GpuBody, GpuImpulse, GpuJoint, GpuJointImpulse, GpuManifold, GpuParams,
-    MAX_POINTS,
+    GpuBody, GpuImpulse, GpuJoint, GpuJointImpulse, GpuManifold, GpuParams, COUNTER_ARRAY_LEN,
+    JOINT_KIND_DEAD, MAX_POINTS,
 };
 use super::scene::{ResidentBody, ResidentShape, ResidentWorldConfig};
-use super::{FLAG_DYNAMIC, validate_scene_with_joints};
+use super::{validate_scene_with_joints, FLAG_DYNAMIC};
 
 /// Workgroup size of every resident kernel, matching `@workgroup_size(64)`.
 const WORKGROUP: u32 = 64;
@@ -122,8 +126,56 @@ const JOINT_ROWS: u32 = 8;
 /// Bytes per packed joint table slot.
 const JOINT_BYTES: u64 = size_of::<GpuJoint>() as u64;
 
+/// Byte offset of a joint slot's kind tag (`ab.z`) within [`GpuJoint`].
+///
+/// Retiring a slot is a four-byte write at this offset: it is the only field any
+/// kernel branches on before it touches a counter, so stamping it makes the slot
+/// invisible without disturbing the rest of the entry.
+const JOINT_KIND_OFFSET: u64 = 2 * 4;
+
+/// Byte offset of a joint's damping coefficient (`limit.w`) within [`GpuJoint`].
+const JOINT_DAMPING_OFFSET: u64 = 7 * 16 + 12;
+
+/// Byte offset of a body's quiet timer (`pos.w`) within [`GpuBody`].
+///
+/// Waking a body clears this alongside `FLAG_ASLEEP`: the timer is how long the
+/// body has been at rest, and a body woken with its timer still saturated would
+/// be promoted back to sleep on the very next frame, before it had a chance to
+/// move. The adoption is the same reason the articulation tick resets it.
+const BODY_QUIET_TIMER_OFFSET: u64 = 3 * 4;
+
 /// Bytes per joint impulse slot.
 const JOINT_IMPULSE_BYTES: u64 = size_of::<GpuJointImpulse>() as u64;
+
+/// Source of the ids stamped on joint handles.
+///
+/// The value is process-wide and never reaches the device, so it cannot change a
+/// simulation result. It only has to make "this handle belongs to another world"
+/// distinguishable from "this handle names a live slot here".
+static NEXT_WORLD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The next unused world id, for a world being constructed.
+fn next_world_id() -> u64 {
+    NEXT_WORLD_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A uniform buffer the host may rewrite with [`Queue::write_buffer`].
+///
+/// `buffer::uniform` is a write-once buffer: correct for the parameter blocks a
+/// frame never edits, wrong for the three a mutation republishes (the joint extent
+/// in the joint block and the joint-args block, the island and joint counts in the
+/// articulation block). Those need `COPY_DST` as well, and only the mutation writes
+/// them, so they stay out of the step path exactly like the rest.
+fn writable_uniform<T: Pod>(device: &Device, queue: &Queue, label: &str, value: &T) -> Buffer {
+    let buffer = device.create_buffer(&BufferDescriptor {
+        label: Some(label),
+        size: size_of::<T>() as u64,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, bytemuck::bytes_of(value));
+    buffer
+}
 
 /// Number of metrics staging slots in the readback ring.
 ///
@@ -681,10 +733,16 @@ pub struct GpuResidentRigidWorld {
     pair_capacity: u32,
     /// Capacity of the incidence slab.
     incidence_capacity: u32,
-    /// Number of authored joints (zero when the feature is off).
+    /// Number of authored joints, i.e. live slots, zero when the feature is off.
     joint_count: u32,
     /// The configured joint capacity.
     joint_capacity: u32,
+    /// Identity this world stamps on the handles it mints.
+    ///
+    /// Only handles carry it, so it never reaches the device and never enters a
+    /// simulation result: it exists so a handle from another world is rejected as
+    /// unknown instead of naming a stranger's joint.
+    world_id: u64,
     /// Number of joint table slots allocated: the configured capacity, or one
     /// placeholder slot when the feature is off, so the joint bind group is
     /// always total while every joint dispatch stays zero-sized.
@@ -694,8 +752,9 @@ pub struct GpuResidentRigidWorld {
     /// to each of its two bodies.
     joint_row_capacity: u32,
     /// Number of joint-connected islands the articulation stage tracks. One per
-    /// joint-connected component of the immutable joint table, so an unjointed
-    /// body is an island of one.
+    /// joint-connected component of the live joint table, so an unjointed body is
+    /// an island of one. Re-computed by [`Self::rebake_articulation`] whenever a
+    /// joint is added or removed.
     island_count: u32,
     /// Per-island body slab, ascending body index within each island and islands
     /// in ascending smallest-body order. Kept host-side so [`Self::island_bodies`]
@@ -703,6 +762,33 @@ pub struct GpuResidentRigidWorld {
     island_bodies: Vec<u32>,
     /// `island_count + 1` slab boundaries into [`Self::island_bodies`].
     island_offsets: Vec<u32>,
+    /// The island each body belongs to, indexed by body. The transpose of
+    /// [`Self::island_bodies`], maintained by [`Self::rebake_articulation`] so a
+    /// mutation can name "the island body `a` is in" without scanning the slabs.
+    body_island: Vec<u32>,
+    /// The host mirror of the device joint table: one entry per slot, `None` for a
+    /// retired slot. This is the authority the connectivity is re-derived from,
+    /// and the reason a removal costs no readback.
+    joint_table: Vec<Option<GpuJoint>>,
+    /// Retired slots, in removal order, popped last-in-first-out by
+    /// [`Self::add_joint`]. A stack rather than a heap because reuse order is then
+    /// a pure function of the mutation sequence, so two runs that add and remove
+    /// the same joints get the same slots.
+    joint_free: Vec<u32>,
+    /// The next slot that has never held a joint. Slots below it are either live
+    /// or on [`Self::joint_free`].
+    joint_next: u32,
+    /// The slot extent the device dispatches over: one past the highest live slot.
+    ///
+    /// The joint kernels are dispatched over slots, not over live joints, because
+    /// a slot's neighbours in the table are not its neighbours in the world. The
+    /// extent is therefore the dispatch size — not the live count, which would
+    /// skip live joints above a hole, and not the capacity, which would dispatch
+    /// over slots no joint has ever occupied.
+    joint_extent: u32,
+    /// The generation each slot is on. Bumped when a slot is retired, so a handle
+    /// from a previous occupant is rejected instead of removing its replacement.
+    joint_generations: Vec<u32>,
     /// Number of leaves in the hierarchy (equal to the body count).
     leaf_count: u32,
     /// Number of interior hierarchy nodes.
@@ -726,7 +812,9 @@ pub struct GpuResidentRigidWorld {
     manifold_b: Buffer,
     /// Per-contact applied impulses, indexed `pair * 4 + point`.
     impulses: Buffer,
-    /// The packed joint table, written once at construction.
+    /// The packed joint slot table. Written once at construction and then one slot
+    /// at a time by [`Self::add_joint`] and [`Self::remove_joint`]; the kernels
+    /// only ever read it.
     joints: Buffer,
     /// Per-joint accumulated impulses, warm started by stable joint slot.
     joint_impulses: Buffer,
@@ -744,6 +832,10 @@ pub struct GpuResidentRigidWorld {
     joint_fanout: Buffer,
     /// The articulation kernels' parameter block: counts and sleep thresholds.
     articulation_params: Buffer,
+    /// The joint gate's parameter block. Kept as a field (not a construction
+    /// local) because its joint-slot count is the slot extent, which a mutation
+    /// changes.
+    joint_args_params: Buffer,
     /// Per-body incident-joint slab, ascending joint index per body.
     body_joints: Buffer,
     /// `body_count + 1` slab boundaries into `body_joints`.
@@ -867,28 +959,35 @@ impl GpuResidentRigidWorld {
 
         let device = ctx.device().clone();
         let queue = ctx.queue().clone();
-        let body_count = u32::try_from(count).map_err(|_| ResidentRigidError::TooManyBodies {
-            bodies: count,
+        let body_count = u32::try_from(count)
+            .map_err(|_| ResidentRigidError::TooManyBodies { bodies: count })?;
+        let packed_joints = pack_joints(joints, bodies, config.joint_damping)?;
+        let joint_count = u32::try_from(packed_joints.len()).map_err(|_| {
+            ResidentRigidError::JointCapacityExceeded {
+                joints: packed_joints.len(),
+                capacity: config.joint_capacity,
+            }
         })?;
-        let packed_joints = pack_joints(joints, bodies)?;
-        let joint_count =
-            u32::try_from(packed_joints.len()).map_err(|_| {
-                ResidentRigidError::JointCapacityExceeded {
-                    joints: packed_joints.len(),
-                    capacity: config.joint_capacity,
-                }
-            })?;
         debug_assert!(joint_count <= config.joint_capacity);
         // One placeholder slot keeps both joint buffers non-empty and the joint
         // bind group total even when the feature is off; nothing dispatches over
         // it, so the cost is 176 bytes of unused device storage and no work.
         let joint_slots = config.joint_capacity.max(1);
 
+        // The host mirror of the slot table. The packed list is dense and in
+        // authoring order, so slot `i` holds authored joint `i` and every slot
+        // above it is free.
+        let mut joint_table: Vec<Option<GpuJoint>> = vec![None; joint_slots as usize];
+        for (slot, joint) in packed_joints.iter().enumerate() {
+            joint_table[slot] = Some(*joint);
+        }
+
         // The articulation stage's connectivity: the joint-connected islands the
         // sleep and wake decisions are taken over, and the per-body incident-joint
-        // slab the quiet test reads. Both are properties of the immutable joint
-        // table, baked once here so no device pass has to re-derive them.
-        let articulation = articulation_lists(&packed_joints, body_count);
+        // slab the quiet test reads. Both are properties of the live joint set,
+        // baked here — and re-baked by every mutation — so no device pass has to
+        // re-derive them.
+        let articulation = articulation_lists(&joint_table, body_count);
         let island_count = u32::try_from(articulation.component_offsets.len().saturating_sub(1))
             .map_err(|_| ResidentRigidError::TooManyBodies { bodies: count })?;
 
@@ -928,15 +1027,13 @@ impl GpuResidentRigidWorld {
         // per-body arrays stay in original (body) order.
         let builder = GpuLbvh::new(ctx);
         let tree = builder.build_resident(ctx, &view.boxes);
-        let inner = tree.buffers().ok_or(ResidentRigidError::TooFewBodies { bodies: count })?;
-        let leaf_count =
-            u32::try_from(tree.num_leaves()).map_err(|_| ResidentRigidError::TooManyBodies {
-                bodies: count,
-            })?;
-        let num_internal =
-            u32::try_from(tree.num_internal()).map_err(|_| ResidentRigidError::TooManyBodies {
-                bodies: count,
-            })?;
+        let inner = tree
+            .buffers()
+            .ok_or(ResidentRigidError::TooFewBodies { bodies: count })?;
+        let leaf_count = u32::try_from(tree.num_leaves())
+            .map_err(|_| ResidentRigidError::TooManyBodies { bodies: count })?;
+        let num_internal = u32::try_from(tree.num_internal())
+            .map_err(|_| ResidentRigidError::TooManyBodies { bodies: count })?;
         if leaf_count != body_count {
             return Err(ResidentRigidError::InvalidInput {
                 what: "hierarchy",
@@ -989,11 +1086,8 @@ impl GpuResidentRigidWorld {
         // ---- buffers -------------------------------------------------------
         let params = buffer::uniform(&device, "resident-rigid-params", &params_value);
         let bodies_buf = buffer::storage_rw_init(&device, "resident-rigid-bodies", &view.bodies);
-        let wake_flags = buffer::storage_rw_zeroed(
-            &device,
-            "resident-rigid-wake",
-            u64::from(body_capacity) * 4,
-        );
+        let wake_flags =
+            buffer::storage_rw_zeroed(&device, "resident-rigid-wake", u64::from(body_capacity) * 4);
         let counters = buffer::storage_rw_zeroed(&device, "resident-rigid-counters", COUNTER_BYTES);
         // Frame zero must build its pair set: the first frame has no previous
         // movement report, so the gate would skip it and start the world with no
@@ -1054,17 +1148,17 @@ impl GpuResidentRigidWorld {
         // ragdoll, where `joint_capacity == joint count`.
         let joint_row_capacity = joint_slots.saturating_mul(JOINT_ROWS).saturating_mul(2);
         let joint_params_value = JointParams {
-            counts: [
-                joint_count,
-                body_count,
-                joint_row_capacity,
-                JOINT_ROWS,
-            ],
+            counts: [joint_count, body_count, joint_row_capacity, JOINT_ROWS],
             // x the fraction of the pose error one projection removes, y the
             // substep duration the motor's effort cap is expressed against.
             info: [1.0, config.substep(), 0.0, 0.0],
         };
-        let joint_params = buffer::uniform(&device, "resident-rigid-joint-params", &joint_params_value);
+        let joint_params = writable_uniform(
+            &device,
+            &queue,
+            "resident-rigid-joint-params",
+            &joint_params_value,
+        );
         let joint_rows = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-joint-rows",
@@ -1090,11 +1184,15 @@ impl GpuResidentRigidWorld {
             "resident-rigid-joint-pairs",
             u64::from(joint_row_capacity) * IMPULSE_BYTES,
         );
-        // The articulation stage's own tables. They are immutable once written —
-        // the connectivity is a property of the joint table, which never changes —
-        // so they are sized from the baked lists and seeded with them, with a
-        // one-element floor to keep every binding non-empty when a scene has no
-        // joints at all.
+        // The articulation stage's own tables. They are sized by *capacity*, not by
+        // the baked lists, because a runtime add or remove re-bakes the lists and
+        // rewrites them in place: growing them is not an option (the bind groups
+        // hold the old buffers), so they must already be large enough for the
+        // largest joint set the world can ever hold. The bounds are exact:
+        // `body_joints` lists each live joint once per body, so at most twice the
+        // slot count; `body_joint_offsets` has one entry per body plus the sentinel;
+        // `component_bodies` holds every body exactly once; `component_offsets` has
+        // one island boundary per body plus the sentinel.
         let articulation_params_value = ArticulationParams {
             counts: [body_count, body_capacity, island_count, joint_count],
             info: [
@@ -1104,15 +1202,16 @@ impl GpuResidentRigidWorld {
                 config.sleep_time,
             ],
         };
-        let articulation_params = buffer::uniform(
+        let articulation_params = writable_uniform(
             &device,
+            &queue,
             "resident-rigid-articulation-params",
             &articulation_params_value,
         );
         let body_joints_buf = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-body-joints",
-            (articulation.body_joints.len().max(1) as u64) * 4,
+            u64::from(joint_slots) * 2 * 4,
         );
         if !articulation.body_joints.is_empty() {
             queue.write_buffer(
@@ -1124,7 +1223,7 @@ impl GpuResidentRigidWorld {
         let body_joint_offsets = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-body-joint-offsets",
-            (articulation.body_joint_offsets.len().max(1) as u64) * 4,
+            u64::from(body_count + 1) * 4,
         );
         if !articulation.body_joint_offsets.is_empty() {
             queue.write_buffer(
@@ -1136,7 +1235,7 @@ impl GpuResidentRigidWorld {
         let component_bodies = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-component-bodies",
-            (articulation.component_bodies.len().max(1) as u64) * 4,
+            u64::from(body_count) * 4,
         );
         if !articulation.component_bodies.is_empty() {
             queue.write_buffer(
@@ -1148,7 +1247,7 @@ impl GpuResidentRigidWorld {
         let component_offsets = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-component-offsets",
-            (articulation.component_offsets.len().max(1) as u64) * 4,
+            u64::from(body_count + 1) * 4,
         );
         if !articulation.component_offsets.is_empty() {
             queue.write_buffer(
@@ -1311,7 +1410,9 @@ impl GpuResidentRigidWorld {
         // ---- shader modules ------------------------------------------------
         let resident_module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("prism_resident_rigid"),
-            source: ShaderSource::Wgsl(include_str!("../../shaders/resident_rigid_step.wgsl").into()),
+            source: ShaderSource::Wgsl(
+                include_str!("../../shaders/resident_rigid_step.wgsl").into(),
+            ),
         });
         let clear_module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("prism_resident_rigid_clear"),
@@ -1785,10 +1886,15 @@ impl GpuResidentRigidWorld {
         let bg_motion = device.create_bind_group(&BindGroupDescriptor {
             label: Some("resident-rigid-motion-bind"),
             layout: &args_layout,
-            entries: &[entry(0, &motion_params), entry(1, &counters), entry(2, &args_motion)],
+            entries: &[
+                entry(0, &motion_params),
+                entry(1, &counters),
+                entry(2, &args_motion),
+            ],
         });
-        let joint_args_params = buffer::uniform(
+        let joint_args_params = writable_uniform(
             &device,
+            &queue,
             "resident-rigid-joint-args-params",
             &JointArgsParams {
                 counts: [
@@ -1903,11 +2009,18 @@ impl GpuResidentRigidWorld {
             incidence_capacity,
             joint_count,
             joint_capacity: config.joint_capacity,
+            world_id: next_world_id(),
             joint_slots,
             joint_row_capacity,
             island_count,
             island_bodies: articulation.component_bodies.clone(),
             island_offsets: articulation.component_offsets.clone(),
+            body_island: articulation.body_island.clone(),
+            joint_table,
+            joint_free: Vec::new(),
+            joint_next: joint_count,
+            joint_extent: joint_count,
+            joint_generations: vec![0; joint_slots as usize],
             leaf_count,
             num_internal,
             params,
@@ -1928,6 +2041,7 @@ impl GpuResidentRigidWorld {
             joint_row_tails,
             joint_fanout,
             articulation_params,
+            joint_args_params,
             body_joints: body_joints_buf,
             body_joint_offsets,
             component_bodies,
@@ -2158,9 +2272,7 @@ impl GpuResidentRigidWorld {
     /// [`LatchedFailure`] rather than returning an error here: that condition is
     /// a property of the scene, observed on the next [`Self::step`] as
     /// [`ResidentRigidError::WorldPoisoned`].
-    pub fn try_poll_metrics(
-        &mut self,
-    ) -> Result<Option<ResidentMetrics>, ResidentRigidError> {
+    pub fn try_poll_metrics(&mut self) -> Result<Option<ResidentMetrics>, ResidentRigidError> {
         // `Poll` checks for completed work without waiting for new work.
         self.ctx
             .try_poll("resident-rigid.poll_metrics")
@@ -2771,12 +2883,22 @@ impl GpuResidentRigidWorld {
         let lane = u64::from(index) * BODY_BYTES;
         let flags = core::mem::offset_of!(GpuBody, flags);
         let lin = core::mem::offset_of!(GpuBody, lin);
-        self.queue
-            .write_buffer(&self.bodies, lane + flags as u64, &FLAG_DYNAMIC.to_le_bytes());
+        self.queue.write_buffer(
+            &self.bodies,
+            lane + flags as u64,
+            &FLAG_DYNAMIC.to_le_bytes(),
+        );
         self.queue.write_buffer(
             &self.bodies,
             lane + lin as u64,
             bytemuck::bytes_of(&[linear.x, linear.y, linear.z, 0.0_f32]),
+        );
+        // The quiet timer restarts, so a body poked to a standstill is not
+        // re-promoted on the next frame because of time it spent asleep.
+        self.queue.write_buffer(
+            &self.bodies,
+            lane + BODY_QUIET_TIMER_OFFSET,
+            &0.0_f32.to_le_bytes(),
         );
         self.queue.write_buffer(
             &self.counters,
@@ -2784,6 +2906,422 @@ impl GpuResidentRigidWorld {
             &1_u32.to_le_bytes(),
         );
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime joint mutation
+    // -----------------------------------------------------------------------
+
+    /// Adds a joint to a running world and returns the handle that names it.
+    ///
+    /// This is the runtime counterpart of the joint list
+    /// [`new_with_joints`](Self::new_with_joints) takes: spawning a ragdoll, or
+    /// dismembering one, no longer means rebuilding the world. The joint is the
+    /// same typed description the constructor accepts and it is validated by the
+    /// same rules, in the same order, so a joint is rejected for the same reason
+    /// whether it was authored or added.
+    ///
+    /// # Contract
+    ///
+    /// * **Call it between frames.** A mutation rewrites one joint table slot, the
+    ///   articulation tables and the joint stage's dispatch counts. It has no
+    ///   re-entrancy and must not be called from inside a frame: the frame recorded
+    ///   after it is the first that sees the change.
+    /// * **The reference pose is the current pose.** A joint's anchors, hinge axes
+    ///   and limits are measured against the pose the two bodies are in when the
+    ///   joint is created, so a runtime joint is authored against where the world
+    ///   *is*, not against where the scene was authored. That needs the live
+    ///   orientation, which only the device knows: this call performs **one** body
+    ///   readback and counts it in [`host_sync_count`](Self::host_sync_count). It is
+    ///   a mutation cost, not a step cost, and it is the only host sync a mutation
+    ///   performs — [`remove_joint`](Self::remove_joint) performs none.
+    /// * **The merged island wakes.** The two bodies may have belonged to islands
+    ///   that disagreed about being at rest, so the whole merged island is woken
+    ///   rather than the two endpoints: waking only the endpoints could leave a
+    ///   joint row connecting an awake dynamic body to an asleep one, which is the
+    ///   invariant the sleep stage rests on. The cost is one frame of solver work
+    ///   for an island that was already settling, not a rebuild.
+    /// * **Nothing partial on rejection.** The slot is chosen before anything is
+    ///   written and every rejection returns before the free list, the generation
+    ///   table, the device table and the articulation tables are touched.
+    ///
+    /// # Errors
+    ///
+    /// The constructor's joint rejections —
+    /// [`JointBodyOutOfRange`](ResidentRigidError::JointBodyOutOfRange),
+    /// [`JointBetweenStaticBodies`](ResidentRigidError::JointBetweenStaticBodies),
+    /// [`DegenerateJointAxis`](ResidentRigidError::DegenerateJointAxis),
+    /// [`JointInvalid`](ResidentRigidError::JointInvalid) — plus
+    /// [`JointCapacityExceeded`](ResidentRigidError::JointCapacityExceeded) once
+    /// every slot is in use,
+    /// [`WorldPoisoned`](ResidentRigidError::WorldPoisoned) for a latched world, and
+    /// [`DeviceFault`](ResidentRigidError::DeviceFault) when the reference-pose
+    /// readback fails.
+    pub fn add_joint(
+        &mut self,
+        joint: ResidentJoint,
+    ) -> Result<ResidentJointHandle, ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+
+        // Choose the slot without committing to it, so a rejection below leaves the
+        // free list, the generation table and the device table exactly as they were.
+        let slot = self
+            .joint_free
+            .last()
+            .copied()
+            .or_else(|| (self.joint_next < self.joint_capacity).then_some(self.joint_next))
+            .ok_or(ResidentRigidError::JointCapacityExceeded {
+                joints: self.joint_count as usize + 1,
+                capacity: self.joint_capacity,
+            })?;
+        let index = slot as usize;
+
+        check_body_range(index, &joint, self.body_count as usize)?;
+        let (body_a, body_b) = (joint.body_a() as usize, joint.body_b() as usize);
+        // The reference pose, and the only reason this call reads the device. The
+        // body indices are known to be in range, so the table indexes directly.
+        let table = self.read_body_table()?;
+        let static_a = table[body_a].material[0] <= 0.0;
+        let static_b = table[body_b].material[0] <= 0.0;
+        if static_a && static_b {
+            return Err(ResidentRigidError::JointBetweenStaticBodies {
+                joint: index,
+                body_a,
+                body_b,
+            });
+        }
+        validate_joint_geometry(index, &joint)?;
+
+        let packed = pack_joint_from_poses(
+            &joint,
+            table[body_a].orientation().normalize(),
+            table[body_b].orientation().normalize(),
+            self.config.joint_damping,
+        );
+
+        // Commit. The slot came from the top of the free list or off the never-used
+        // cursor, so exactly one of the two moves.
+        if self.joint_free.last() == Some(&slot) {
+            self.joint_free.pop();
+        } else {
+            self.joint_next = slot + 1;
+        }
+        self.joint_table[index] = Some(packed);
+        self.queue.write_buffer(
+            &self.joints,
+            u64::from(slot) * JOINT_BYTES,
+            bytemuck::bytes_of(&packed),
+        );
+        // A joint starts with no accumulated impulse. The slot may be a reused one,
+        // so this clears rather than assumes: the previous occupant's impulse would
+        // otherwise be warm started into a constraint that never solved it.
+        self.clear_slot_impulses(slot);
+        self.joint_count += 1;
+        self.joint_extent = self.joint_extent.max(slot + 1);
+
+        self.rebake_articulation();
+        self.wake_island_of(body_a as u32, &table);
+        Ok(ResidentJointHandle::new(
+            slot,
+            self.joint_generations[index],
+            self.world_id,
+        ))
+    }
+
+    /// Removes the joint `handle` names and returns the description it had.
+    ///
+    /// The slot is retired rather than compacted: the joint table is a slot table,
+    /// so closing the hole by moving joints down would invalidate every handle above
+    /// it and rewrite the warm starts of joints that had nothing to do with the
+    /// removal. A retired slot is skipped by every joint kernel, so a hole costs a
+    /// dispatch lane and nothing else.
+    ///
+    /// # Contract
+    ///
+    /// * **Call it between frames**, as for [`add_joint`](Self::add_joint).
+    /// * **No host sync.** The connectivity is re-derived from the host mirror of
+    ///   the table, which the world already holds, so this call reads nothing back.
+    /// * **Nothing is woken.** Splitting an island produces subsets of a homogeneous
+    ///   set: an island of bodies all at rest becomes islands of bodies all at rest,
+    ///   and an island that was solving keeps solving. The removed joint's
+    ///   association stops mattering because the connectivity is re-baked, so no
+    ///   body is left asleep *by association* with a joint that no longer exists —
+    ///   it stays asleep exactly as long as its own island does.
+    /// * **Other joints keep their warm starts.** Only the retired slot's impulse
+    ///   and row impulses are zeroed; every live joint's accumulated impulse is
+    ///   untouched, so the next frame resumes from exactly where it left off.
+    ///
+    /// # Errors
+    ///
+    /// [`JointHandleUnknown`](ResidentRigidError::JointHandleUnknown) for a slot at
+    /// or past the joint capacity, and
+    /// [`JointHandleReleased`](ResidentRigidError::JointHandleReleased) for a slot
+    /// that is not live at the handle's generation — which is what a second removal
+    /// of the same handle, or a handle whose slot has since been reused, looks like.
+    pub fn remove_joint(
+        &mut self,
+        handle: ResidentJointHandle,
+    ) -> Result<ResidentJointSnapshot, ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+        let slot = handle.slot();
+        // A handle from another world names nothing here, whatever its slot holds.
+        if handle.world() != self.world_id || slot >= self.joint_capacity {
+            return Err(ResidentRigidError::JointHandleUnknown { slot });
+        }
+        let index = slot as usize;
+        // `slot < joint_capacity <= joint_slots`, so the mirror always has the lane.
+        let Some(packed) = self.joint_table[index] else {
+            return Err(ResidentRigidError::JointHandleReleased {
+                slot,
+                generation: handle.generation(),
+            });
+        };
+        if self.joint_generations[index] != handle.generation() {
+            return Err(ResidentRigidError::JointHandleReleased {
+                slot,
+                generation: handle.generation(),
+            });
+        }
+        // Decode before mutating: a joint the table cannot describe is left in place
+        // rather than retired into a snapshot the caller never receives.
+        let snapshot = ResidentJointSnapshot::from_gpu(&packed, index)?;
+
+        self.joint_table[index] = None;
+        self.queue.write_buffer(
+            &self.joints,
+            u64::from(slot) * JOINT_BYTES + JOINT_KIND_OFFSET,
+            &JOINT_KIND_DEAD.to_le_bytes(),
+        );
+        self.clear_slot_impulses(slot);
+        self.joint_count -= 1;
+        self.joint_generations[index] = self.joint_generations[index].wrapping_add(1);
+        self.joint_free.push(slot);
+        // The dispatch extent is one past the highest live slot, so it shrinks only
+        // when the slot just retired was the top of the table.
+        while self.joint_extent > 0 && self.joint_table[self.joint_extent as usize - 1].is_none() {
+            self.joint_extent -= 1;
+        }
+
+        self.rebake_articulation();
+        Ok(snapshot)
+    }
+
+    /// The handle naming the live joint in `slot`, if there is one.
+    ///
+    /// A joint authored at construction has no handle until somebody asks: the
+    /// constructor cannot return handles for a list whose layout the caller chose,
+    /// and a caller that wants to dismember an authored ragdoll should not have to
+    /// remember which slot each joint landed in. This mints the handle a
+    /// [`remove_joint`](Self::remove_joint) accepts for that slot, at the slot's
+    /// current generation, so a handle obtained here ages exactly like one from
+    /// [`add_joint`](Self::add_joint).
+    ///
+    /// Reads nothing from the device; costs nothing.
+    #[must_use]
+    pub fn joint_handle(&self, slot: u32) -> Option<ResidentJointHandle> {
+        if slot >= self.joint_capacity {
+            return None;
+        }
+        let index = slot as usize;
+        self.joint_table.get(index)?.as_ref()?;
+        Some(ResidentJointHandle::new(
+            slot,
+            *self.joint_generations.get(index)?,
+            self.world_id,
+        ))
+    }
+
+    /// Sets one live joint's passive damping coefficient.
+    ///
+    /// The coefficient is device state on that joint's slot, so this costs one
+    /// four-byte upload and no host sync: it is a mutation, and like
+    /// [`add_joint`](Self::add_joint) it belongs between frames. A joint's
+    /// accumulated impulses are left untouched, so changing the coefficient does
+    /// not disturb the solve it is already part of.
+    ///
+    /// The coefficient is applied from the next substep. See
+    /// [`ResidentJointDamping`] for the formula and for why damping a joint cannot
+    /// pull its anchors apart.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentRigidError::JointHandleUnknown`] for a handle this world
+    /// did not mint, [`ResidentRigidError::JointHandleReleased`] for one whose
+    /// joint is gone, and [`ResidentRigidError::WorldPoisoned`] for a latched
+    /// failure.
+    pub fn set_joint_damping(
+        &mut self,
+        handle: ResidentJointHandle,
+        damping: ResidentJointDamping,
+    ) -> Result<(), ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+        self.slot_of_live_joint(handle)?;
+        let slot = handle.slot();
+        self.queue.write_buffer(
+            &self.joints,
+            u64::from(slot) * JOINT_BYTES + JOINT_DAMPING_OFFSET,
+            &damping.coefficient().to_le_bytes(),
+        );
+        if let Some(joint) = self.joint_table[slot as usize].as_mut() {
+            joint.limit[3] = damping.coefficient();
+        }
+        Ok(())
+    }
+
+    /// One live joint's damping coefficient, read from the host mirror.
+    ///
+    /// Costs nothing and synchronises nothing: the mirror is what the host last
+    /// uploaded, so this is the same value the device holds.
+    #[must_use]
+    pub fn joint_damping(&self, handle: ResidentJointHandle) -> Option<ResidentJointDamping> {
+        if handle.world() != self.world_id || handle.slot() >= self.joint_capacity {
+            return None;
+        }
+        let joint = self.joint_table.get(handle.slot() as usize)?.as_ref()?;
+        if *self.joint_generations.get(handle.slot() as usize)? != handle.generation() {
+            return None;
+        }
+        Some(ResidentJointDamping::from_coefficient(joint.limit[3]))
+    }
+
+    /// The slot behind a handle that names a live joint of this world.
+    fn slot_of_live_joint(&self, handle: ResidentJointHandle) -> Result<u32, ResidentRigidError> {
+        let slot = handle.slot();
+        if handle.world() != self.world_id || slot >= self.joint_capacity {
+            return Err(ResidentRigidError::JointHandleUnknown { slot });
+        }
+        let index = slot as usize;
+        let live = self.joint_table.get(index).is_some_and(Option::is_some)
+            && self.joint_generations.get(index).copied() == Some(handle.generation());
+        if !live {
+            return Err(ResidentRigidError::JointHandleReleased {
+                slot,
+                generation: handle.generation(),
+            });
+        }
+        Ok(slot)
+    }
+
+    /// The number of joint table slots the joint kernels dispatch over.
+    ///
+    /// One past the highest live slot. Not the live count — a live joint above a
+    /// hole would then be skipped — and not the capacity, which would dispatch over
+    /// slots no joint has ever occupied.
+    #[must_use]
+    pub fn joint_extent(&self) -> u32 {
+        self.joint_extent
+    }
+
+    /// Zeroes one slot's accumulated impulse and its row impulses.
+    fn clear_slot_impulses(&mut self, slot: u32) {
+        self.queue.write_buffer(
+            &self.joint_impulses,
+            u64::from(slot) * JOINT_IMPULSE_BYTES,
+            &[0_u8; JOINT_IMPULSE_BYTES as usize],
+        );
+        self.queue.write_buffer(
+            &self.joint_pairs,
+            u64::from(slot) * u64::from(JOINT_ROWS) * IMPULSE_BYTES,
+            &[0_u8; (JOINT_ROWS as usize) * (IMPULSE_BYTES as usize)],
+        );
+    }
+
+    /// Re-derives the connectivity and the dispatch counts from the live joint set.
+    ///
+    /// This is the whole mutation-time cost besides the reference-pose readback: a
+    /// union-find over the live slots and five small buffer writes. It is not on the
+    /// step path and it is not per-frame — the device never re-derives the islands,
+    /// because a labelling pass would have to agree with itself across frames for
+    /// the sleep timers to mean anything.
+    fn rebake_articulation(&mut self) {
+        let lists = articulation_lists(&self.joint_table, self.body_count);
+        self.island_count = lists.component_offsets.len().saturating_sub(1) as u32;
+        if !lists.body_joints.is_empty() {
+            self.queue.write_buffer(
+                &self.body_joints,
+                0,
+                bytemuck::cast_slice(&lists.body_joints),
+            );
+        }
+        self.queue.write_buffer(
+            &self.body_joint_offsets,
+            0,
+            bytemuck::cast_slice(&lists.body_joint_offsets),
+        );
+        self.queue.write_buffer(
+            &self.component_bodies,
+            0,
+            bytemuck::cast_slice(&lists.component_bodies),
+        );
+        self.queue.write_buffer(
+            &self.component_offsets,
+            0,
+            bytemuck::cast_slice(&lists.component_offsets),
+        );
+        self.island_bodies = lists.component_bodies;
+        self.island_offsets = lists.component_offsets;
+        self.body_island = lists.body_island;
+
+        // The two counts the joint stage dispatches over: the slot extent, published
+        // to both the joint parameter block and the gate's argument block, and the
+        // live joint count the articulation block reports.
+        let extent = self.joint_extent.to_le_bytes();
+        self.queue.write_buffer(&self.joint_params, 0, &extent);
+        self.queue.write_buffer(&self.joint_args_params, 0, &extent);
+        let counts = [
+            self.island_count.to_le_bytes(),
+            self.joint_count.to_le_bytes(),
+        ]
+        .concat();
+        self.queue
+            .write_buffer(&self.articulation_params, 8, &counts);
+        // The gate takes `open` from the moved lane: a mutation is exactly the case
+        // where the dispatch sizes must be rebuilt rather than reused.
+        self.queue.write_buffer(
+            &self.counters,
+            COUNTER_MOVED as u64 * 4,
+            &1_u32.to_le_bytes(),
+        );
+    }
+
+    /// Wakes every dynamic body of the island `body` now belongs to.
+    ///
+    /// `table` is the readback the caller already has in hand; it is what makes the
+    /// dynamic/static distinction available without a second sync.
+    fn wake_island_of(&mut self, body: u32, table: &[GpuBody]) {
+        let island = self.body_island[body as usize] as usize;
+        let (Some(start), Some(end)) = (
+            self.island_offsets.get(island),
+            self.island_offsets.get(island + 1),
+        ) else {
+            return;
+        };
+        let members = self.island_bodies[*start as usize..*end as usize].to_vec();
+        let flags = core::mem::offset_of!(GpuBody, flags) as u64;
+        for member in members {
+            // A static body is never "awake": it does not integrate, and stamping the
+            // dynamic flag on it would make the sleep stage treat it as promotable.
+            let dynamic = table
+                .get(member as usize)
+                .is_some_and(|state| state.material[0] > 0.0);
+            if dynamic {
+                let lane = u64::from(member) * BODY_BYTES;
+                self.queue
+                    .write_buffer(&self.bodies, lane + flags, &FLAG_DYNAMIC.to_le_bytes());
+                // Without this the island would fall straight back asleep: the
+                // timer it accumulated before the mutation is still there.
+                self.queue.write_buffer(
+                    &self.bodies,
+                    lane + BODY_QUIET_TIMER_OFFSET,
+                    &0.0_f32.to_le_bytes(),
+                );
+            }
+        }
+        self.queue.write_buffer(
+            &self.counters,
+            COUNTER_MOVED as u64 * 4,
+            &1_u32.to_le_bytes(),
+        );
     }
 
     /// Reads every body's current state back to the host.
@@ -2800,7 +3338,26 @@ impl GpuResidentRigidWorld {
     /// the copied bytes are unknown, so no snapshot is invented.
     pub fn read_bodies(&mut self) -> Result<Vec<ResidentBodySnapshot>, ResidentRigidError> {
         self.refuse_if_poisoned()?;
+        let packed = self.read_body_table()?;
+        Ok(packed
+            .iter()
+            .map(|body| ResidentBodySnapshot {
+                position: body.position(),
+                orientation: body.orientation(),
+                linear_velocity: body.linear_velocity(),
+                angular_velocity: body.angular_velocity(),
+                asleep: body.is_asleep(),
+            })
+            .collect())
+    }
 
+    /// The single body readback, in the packed device form.
+    ///
+    /// One host synchronisation, counted. `read_bodies` decodes it into snapshots
+    /// and `add_joint` needs the raw rows because it wants the reference pose and
+    /// the mass column, not a simulation snapshot. The caller has already refused a
+    /// poisoned world.
+    fn read_body_table(&mut self) -> Result<Vec<GpuBody>, ResidentRigidError> {
         let mut encoder = self
             .device
             .create_command_encoder(&CommandEncoderDescriptor {
@@ -2821,17 +3378,7 @@ impl GpuResidentRigidWorld {
             "resident-rigid.read_bodies",
         )
         .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
-        Ok(packed
-            .iter()
-            .take(self.body_count as usize)
-            .map(|body| ResidentBodySnapshot {
-                position: body.position(),
-                orientation: body.orientation(),
-                linear_velocity: body.linear_velocity(),
-                angular_velocity: body.angular_velocity(),
-                asleep: body.is_asleep(),
-            })
-            .collect())
+        Ok(packed.into_iter().take(self.body_count as usize).collect())
     }
 
     /// Copies the pair slots, the manifolds the last frame built and the impulses
@@ -2850,8 +3397,7 @@ impl GpuResidentRigidWorld {
             .map_or(self.pair_capacity, |metrics| metrics.pairs);
 
         let manifold_bytes = u64::from(self.pair_capacity) * MANIFOLD_BYTES;
-        let impulse_bytes =
-            u64::from(self.pair_capacity) * MAX_POINTS as u64 * IMPULSE_BYTES;
+        let impulse_bytes = u64::from(self.pair_capacity) * MAX_POINTS as u64 * IMPULSE_BYTES;
         let manifold_staging = buffer::staging(
             &self.device,
             "resident-rigid-contact-staging",
@@ -2875,7 +3421,12 @@ impl GpuResidentRigidWorld {
                 label: Some("resident-rigid-read-contacts"),
             });
         buffer::copy(&mut encoder, last, &manifold_staging, manifold_bytes);
-        buffer::copy(&mut encoder, &self.impulses, &impulse_staging, impulse_bytes);
+        buffer::copy(
+            &mut encoder,
+            &self.impulses,
+            &impulse_staging,
+            impulse_bytes,
+        );
         self.queue.submit([encoder.finish()]);
         self.host_syncs += 1;
 
@@ -2899,11 +3450,7 @@ impl GpuResidentRigidWorld {
                     body_a: manifold.ab[0],
                     body_b: manifold.ab[1],
                     count: manifold.ab[2],
-                    normal: Vec3::new(
-                        manifold.normal[0],
-                        manifold.normal[1],
-                        manifold.normal[2],
-                    ),
+                    normal: Vec3::new(manifold.normal[0], manifold.normal[1], manifold.normal[2]),
                     material: Vec3::new(
                         manifold.material[0],
                         manifold.material[1],
@@ -2931,11 +3478,7 @@ impl GpuResidentRigidWorld {
                                 point.impulse[1],
                                 point.impulse[2],
                             ),
-                            applied: Vec3::new(
-                                applied.p[0],
-                                applied.p[1],
-                                applied.p[2],
-                            ),
+                            applied: Vec3::new(applied.p[0], applied.p[1], applied.p[2]),
                         }
                     }),
                 }
@@ -2943,19 +3486,21 @@ impl GpuResidentRigidWorld {
             .collect())
     }
 
-    /// Reads the packed joint table back to the host.
+    /// Reads the packed joint table back to the host, live joints only.
     ///
-    /// Diagnosis and verification only: the table is written once at
-    /// construction and no kernel mutates it, so this exists to let a caller
-    /// prove the upload round-trips and to inspect the derived hinge axes. Like
-    /// every readback it counts as a host synchronisation point.
+    /// Diagnosis and verification only: no kernel mutates the table, so this exists
+    /// to let a caller prove the upload round-trips, to inspect the derived hinge
+    /// axes, and to check what a [`add_joint`](Self::add_joint) actually packed. The
+    /// result is in slot order with retired slots omitted, so it is the live joint
+    /// set in slot order rather than a compacted copy. Like every readback it counts
+    /// as a host synchronisation point.
     ///
     /// # Errors
     ///
     /// Returns [`ResidentRigidError::WorldPoisoned`] for a poisoned world and
     /// [`ResidentRigidError::DeviceFault`] if the device failed — the copied
-    /// bytes are unknown then, so no joint is invented. A slot whose packed kind
-    /// is neither ball nor revolute (impossible from this crate's own upload)
+    /// bytes are unknown then, so no joint is invented. A live slot whose packed
+    /// kind is neither ball nor revolute (impossible from this crate's own upload)
     /// returns [`ResidentRigidError::JointInvalid`] rather than guessing.
     pub fn read_joints(&mut self) -> Result<Vec<ResidentJointSnapshot>, ResidentRigidError> {
         self.refuse_if_poisoned()?;
@@ -2963,7 +3508,9 @@ impl GpuResidentRigidWorld {
             return Ok(Vec::new());
         }
 
-        let bytes = u64::from(self.joint_count) * JOINT_BYTES;
+        // The dispatch extent, not the live count: live slots may sit above a hole.
+        let slots = self.joint_extent as usize;
+        let bytes = self.joint_extent as u64 * JOINT_BYTES;
         let staging = buffer::staging(&self.device, "resident-rigid-joint-staging", bytes);
         let mut encoder = self
             .device
@@ -2974,16 +3521,14 @@ impl GpuResidentRigidWorld {
         self.queue.submit([encoder.finish()]);
 
         self.host_syncs += 1;
-        let packed = buffer::try_read_back::<GpuJoint>(
-            &self.ctx,
-            &staging,
-            "resident-rigid.read_joints",
-        )
-        .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
+        let packed =
+            buffer::try_read_back::<GpuJoint>(&self.ctx, &staging, "resident-rigid.read_joints")
+                .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
         packed
             .iter()
-            .take(self.joint_count as usize)
+            .take(slots)
             .enumerate()
+            .filter(|(index, _)| self.joint_table[*index].is_some())
             .map(|(index, joint)| ResidentJointSnapshot::from_gpu(joint, index))
             .collect()
     }
@@ -3301,9 +3846,10 @@ fn pack_body(body: &ResidentBody) -> GpuBody {
 fn body_aabb(body: &ResidentBody) -> Aabb {
     let position = body.position;
     match body.shape {
-        ResidentShape::Sphere { radius } => {
-            Aabb::new(position - Vec3::splat(radius), position + Vec3::splat(radius))
-        }
+        ResidentShape::Sphere { radius } => Aabb::new(
+            position - Vec3::splat(radius),
+            position + Vec3::splat(radius),
+        ),
         ResidentShape::Box { half_extents } => {
             let rotation = Mat3::from_quat(body.orientation);
             let extent = Vec3::new(
@@ -3386,8 +3932,14 @@ mod tests {
             1000.0,
         );
         let box3 = body_aabb(&upright);
-        assert!((box3.min - Vec3::new(0.75, 1.0, 2.75)).length() < 1e-6, "{box3:?}");
-        assert!((box3.max - Vec3::new(1.25, 3.0, 3.25)).length() < 1e-6, "{box3:?}");
+        assert!(
+            (box3.min - Vec3::new(0.75, 1.0, 2.75)).length() < 1e-6,
+            "{box3:?}"
+        );
+        assert!(
+            (box3.max - Vec3::new(1.25, 3.0, 3.25)).length() < 1e-6,
+            "{box3:?}"
+        );
 
         let sideways = ResidentBody::solid_capsule(
             Vec3::ZERO,
@@ -3397,8 +3949,14 @@ mod tests {
             1000.0,
         );
         let boxed = body_aabb(&sideways);
-        assert!((boxed.min - Vec3::new(-1.0, -0.25, -0.25)).length() < 1e-6, "{boxed:?}");
-        assert!((boxed.max - Vec3::new(1.0, 0.25, 0.25)).length() < 1e-6, "{boxed:?}");
+        assert!(
+            (boxed.min - Vec3::new(-1.0, -0.25, -0.25)).length() < 1e-6,
+            "{boxed:?}"
+        );
+        assert!(
+            (boxed.max - Vec3::new(1.0, 0.25, 0.25)).length() < 1e-6,
+            "{boxed:?}"
+        );
     }
 
     #[test]

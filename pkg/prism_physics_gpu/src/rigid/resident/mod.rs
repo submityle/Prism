@@ -90,8 +90,10 @@
 //!   Nothing is `unwrap`ped on a device-provided value.
 //! * **Resident state is owned by the device.** There is no per-frame upload of
 //!   poses. Callers must not mix resident stepping with per-frame host edits of
-//!   the same bodies; the only supported interactions are `step`, `read_bodies`,
-//!   and the metrics drain, each with explicit and documented cost.
+//!   the same bodies; the supported interactions are `step`, `read_bodies`,
+//!   `read_joints`, the metrics drain, `wake_body` and the joint mutations, each
+//!   with explicit and documented cost. Of those, only `step` must not synchronise,
+//!   and only the readbacks and `add_joint` do.
 //!
 //! # Measured cost
 //!
@@ -124,6 +126,32 @@
 //! by body and island count, not by pairs or joints, so they cost the same on a
 //! settled frame as on a busy one.
 //!
+//! Passive joint damping (`## Passive damping`) measured on the same sixteen-body
+//! humanoid dropped on a halfspace — the frame the whole humanoid first slept, the
+//! largest body speed and spin it still had when the run ended, the worst anchor
+//! separation, and how far the settled articulation differs from the undamped one
+//! (the largest change in body-centre distance across a jointed pair):
+//!
+//! | coefficient | frames to sleep | speed at end | spin at end | worst anchor | shape vs off |
+//! | ----------- | --------------- | ------------ | ----------- | ------------ | ------------ |
+//! | `0` (off)   | 2168            | 0            | 0           | 0.7 mm       | —            |
+//! | `0.25`      | 376             | 0            | 0           | 0.2 mm       | 7.5 cm       |
+//! | `0.5`       | 472             | 0            | 0           | 0.6 mm       | 7.1 cm       |
+//! | `1`         | > 4000          | 110 mm/s     | 0.46 rad/s  | 6.4 mm       | 7.8 cm       |
+//! | `2`         | > 4000          | 51 mm/s      | 0.32 rad/s  | 4.8 mm       | 7.3 cm       |
+//! | `8`         | > 4000          | 81 mm/s      | 0.43 rad/s  | 2.4 mm       | 6.8 cm       |
+//!
+//! A small coefficient is a large win — 4.6x fewer frames at `0.25` — and a larger
+//! one is a loss: at `c >= 1` the humanoid never becomes quiet inside 4000 frames,
+//! because damping keeps a slow writhing limit cycle alive at 0.3-0.5 rad/s, above
+//! the 0.05 rad/s sleep threshold. The benefit is a window, not a monotone
+//! improvement, and this module does not pick a coefficient for the caller: the
+//! default stays off. The settled pose moves by up to 7.8 cm per jointed pair, which
+//! is the fall landing differently rather than the articulation stretching, because
+//! the anchors stay within 6.4 mm in every run — damping cannot soften a point row.
+//! `measure_joint_damping_against_sleep_latency` in `tests/resident_rigid_ragdoll.rs`
+//! reproduces the table.
+//!
 //! # Parity with the CPU reference
 //!
 //! `tests/resident_rigid_parity.rs` steps the same scene through this world and
@@ -136,13 +164,70 @@
 //!
 //! # Joints
 //!
-//! Joints are authored at construction, through
-//! [`GpuResidentRigidWorld::new_with_joints`], and never added or removed while
-//! the world steps: the table is uploaded once, exactly like the body set, and
-//! the per-joint accumulated impulses are device state from then on.
-//! [`ResidentWorldConfig::joint_capacity`] is pure headroom — it defaults to 0,
-//! which builds a world with no joint stage at all and keeps an existing caller's
-//! bytes and frame cost unchanged.
+//! The joint table is a **slot table of
+//! [`ResidentWorldConfig::joint_capacity`] entries**, not a dense list. Joints are
+//! authored at construction through
+//! [`GpuResidentRigidWorld::new_with_joints`], and from then on added and removed
+//! between frames through [`GpuResidentRigidWorld::add_joint`] and
+//! [`GpuResidentRigidWorld::remove_joint`] — spawning or dismembering a ragdoll no
+//! longer means rebuilding the world. The capacity defaults to 0, which builds a
+//! world with no joint stage at all and keeps an existing caller's bytes and frame
+//! cost unchanged.
+//!
+//! ## Runtime add and remove
+//!
+//! * **A handle names a joint, not a slot.** `add_joint` mints a
+//!   [`ResidentJointHandle`]; `remove_joint` consumes one. A retired slot's
+//!   generation increments, so removing a handle twice, or removing a handle whose
+//!   slot was since reused, is rejected
+//!   ([`ResidentRigidError::JointHandleReleased`]) rather than deleting a stranger.
+//!   Each handle carries the id of the world that minted it, so handing one to a
+//!   different world is [`ResidentRigidError::JointHandleUnknown`]. A joint authored
+//!   at construction has no handle until [`GpuResidentRigidWorld::joint_handle`]
+//!   mints one for its slot.
+//! * **Slots come from a last-in-first-out free list.** Removing a joint returns
+//!   its slot to the list and the next add takes it, so the same add/remove script
+//!   produces the same slot assignment on every run.
+//! * **A retired slot is tagged, not erased.** `remove_joint` stamps
+//!   `JOINT_KIND_DEAD` over the slot's kind tag and zeroes that slot's accumulated
+//!   impulses and row impulses. Every joint kernel returns before touching a counter
+//!   or a row when it sees the tag, so a hole costs one dispatch lane and cannot
+//!   inflate a live joint's relaxation factor through `joint_fanout`. Every *live*
+//!   joint keeps its accumulated impulse across a mutation, so its warm start
+//!   resumes exactly where it was: a churn on one island is bit-identical to no
+//!   churn at all on another, which the runtime test asserts frame by frame.
+//! * **The dispatch extent follows the table, not the live count.** Both the joint
+//!   parameter block and the joint-args gate carry `joint_extent()`, one past the
+//!   highest live slot. The live count would skip a live joint sitting above a hole;
+//!   the capacity would dispatch over slots no joint ever occupied. The row table is
+//!   sized from the capacity (`2 * JOINT_ROWS * capacity`), so the number of rows
+//!   never depends on how many joints are live.
+//! * **Connectivity is re-derived on mutation.** The host union-find over the live
+//!   slots is the same one construction runs; a mutation re-bakes `body_joints`,
+//!   `body_joint_offsets`, `component_bodies` and `component_offsets`, republishes
+//!   the island and joint counts, and raises the moved flag. That is a mutation-time
+//!   cost of a few microseconds and five small uploads, paid once per mutation, never
+//!   per frame.
+//! * **Adding a joint wakes the merged island.** The two bodies may have belonged to
+//!   islands that disagreed about being at rest. The whole merged island is woken —
+//!   flags and quiet timer — before the next frame, because waking only the two
+//!   endpoints could leave a joint row connecting an awake dynamic body to an asleep
+//!   one, which is exactly the state the sleep stage cannot recover from. Removing a
+//!   joint wakes nothing: splitting an island produces subsets of a homogeneous set,
+//!   and the re-baked connectivity drops the association, so no body is left asleep
+//!   *because of* a joint that no longer exists.
+//! * **A mutation may cost a host sync; a frame may not.** `add_joint` performs one
+//!   body readback, because a joint's reference pose (its anchors' relative
+//!   placement, a revolute's `axis_b`, a cone limit's rest orientation) and its
+//!   static-pair check are facts about where the world *is*, which only the device
+//!   knows. It counts in `host_sync_count()`. `remove_joint` reads nothing. Both are
+//!   documented in the method that spends it.
+//! * **Forbidden mid-step.** Mutations must be called between frames: while no
+//!   `step` is outstanding, before the next one, in the same thread that owns the
+//!   world. They rewrite one joint slot, the articulation tables and the joint
+//!   stage's dispatch counts, and a frame already submitted would see a table
+//!   halfway through that rewrite. There is no re-entrancy guard because there is no
+//!   legitimate re-entrant caller: the world is `&mut self` for both.
 //!
 //! The contract a joint keeps:
 //!
@@ -208,27 +293,75 @@
 //!   `max_effort * substep` before applying it, and never accumulates: an
 //!   under-powered motor saturates and holds a sub-target speed rather than winding
 //!   up, and a motor driving into a stop settles instead of oscillating.
-//! * **Construction-time rejection, never a half-solved frame.** A joint naming a
+//! * **Rejection before device state, never a half-solved frame.** A joint naming a
 //!   body that does not exist, connecting two immovable bodies, carrying a
 //!   zero-length or non-finite revolute axis, a non-finite anchor, a cone outside
 //!   `[0, π]`, a stop pair with `lower > upper`, a span beyond one turn, or a motor
 //!   whose target or effort is not finite is rejected by
-//!   [`validate_scene_with_joints`] before any device allocation.
-//!   [`GpuResidentRigidWorld::read_joints`] reads the table back as
-//!   [`ResidentJointSnapshot`] values for inspection, and costs one host sync like
-//!   any other readback.
+//!   [`validate_scene_with_joints`] before any device allocation, and by
+//!   [`GpuResidentRigidWorld::add_joint`] before it touches the free list, the
+//!   generation table or the device table — the same five rejections, so a joint is
+//!   refused for the same reason however it was authored. An add adds two more
+//!   (unknown handle, released handle) and one shared with construction (capacity
+//!   exhausted).
+//!   [`GpuResidentRigidWorld::read_joints`] reads the live slots back as
+//!   [`ResidentJointSnapshot`] values in slot order, for inspection, and costs one
+//!   host sync like any other readback.
 //!
-//! Deliberately not implemented on a joint: runtime add/remove, breaking, joint
-//! friction or damping, position-target/PD motor modes, distance, fixed, and
-//! prismatic joints (all of those exist on the CPU core and would each need their
-//! own row layout), and misaligned authored anchors are *not* rejected — a joint
-//! whose two anchors start apart snaps together on the first substep, which is a
-//! legitimate way to author a pose but shows up as a velocity spike.
+//! Deliberately not implemented on a joint: breaking, joint friction, position-
+//! target/PD motor modes, distance, fixed, and prismatic joints (all of those exist
+//! on the CPU core and would each need their own row layout), and misaligned
+//! authored anchors are *not* rejected — a joint whose two anchors start apart
+//! snaps together on the first substep, which is a legitimate way to author a pose
+//! but shows up as a velocity spike. A live joint is never retargeted either:
+//! changing an anchor, an axis or a limit means removing the joint and adding it
+//! again, which is cheap now that it is a slot operation.
 //!
 //! One measured caveat belongs in this contract: with the default 4 substeps at
 //! 60 Hz a 1:1000 mass-ratio chain does not hold — the Jacobi accumulation needs
 //! roughly 16 substeps for that. The parity tests state the configuration they use
 //! and their distributions.
+//!
+//! ## Passive damping
+//!
+//! A joint carries a passive damping coefficient in `N*m*s/rad`,
+//! [`ResidentJointDamping`], defaulting to [`ResidentJointDamping::ZERO`] so a scene
+//! that does not ask for it is bit-identical to the kernel that had no term at all —
+//! `tests/resident_rigid_joint_damping.rs` pins a trace captured from that kernel
+//! before the term existed. It travels in `GpuJoint::limit.w`, is set per scene by
+//! [`ResidentWorldConfig::joint_damping`] and per joint by
+//! [`GpuResidentRigidWorld::set_joint_damping`], which costs one four-byte upload and
+//! no sync.
+//!
+//! The term is the CPU core's passive damping applied to the joint's **free
+//! rotation**: one coordinate for a revolute's hinge, three for a ball. The physical
+//! force is `-c * qd`, integrated with backward Euler inside the substep, exactly as
+//! `prism_physics_core::solver::xpbd::joint_damping` does it for scalar coordinates:
+//!
+//! ```text
+//! qd_new = qd - h * c * qd_new   =>   qd_new = qd * W / (W + h * c)
+//! lambda = -(qd * W) * h * c / (W + h * c)
+//! ```
+//!
+//! where `h` is the substep and `W = J M^-1 J^T` the effective inverse inertia about
+//! the damped axis (`angular_inverse_mass` in the kernel). The decay factor
+//! `W / (W + h*c)` lies in `(0, 1]` for every `c >= 0`, so the term is a contraction:
+//! it cannot overshoot the equilibrium, inject energy, or diverge at a large
+//! coefficient. The torque is written into a joint row the solver already gathers and
+//! is zeroed again by the first solve of the substep, so it is applied exactly once
+//! per substep and adds no pass, buffer or binding.
+//!
+//! The CPU core refuses to damp a `Spherical` joint (`JointDampingFailure::
+//! UnsupportedFamily`). This one does not: a ball damps its three world-axis
+//! components, which is the diagonal of the coupled backward-Euler system — exact for
+//! a sphere, mildly over-damped for an asymmetric body. Without that the ragdoll,
+//! which is built entirely from ball joints, could not be damped at all.
+//!
+//! Damping touches only the free rotation. The point rows that hold the anchors
+//! together are not softened, so damping cannot pull a joint apart or sag it through
+//! its anchors; the measured settled poses below are the chaotic topple landing
+//! somewhere else, not the articulation stretching. What damping buys and costs is
+//! in `# Measured cost`.
 //!
 //! # Sleeping
 //!
@@ -275,7 +408,7 @@
 //! `joint_workgroups == [0, 0, 0]`. Measured on the sixteen-body humanoid: the drop
 //! test's 600-frame window ends with the island still moving (mean |v| 0.04 m/s,
 //! worst body 0.15 m/s), and with the criterion above it first sleeps at **frame
-//! 1894** of the same scene (31.6 s of simulated time, residual 0 m/s, all sixteen
+//! 2168** of the same scene (36.1 s of simulated time, residual 0 m/s, all sixteen
 //! bodies asleep in one frame, no frame in between with a partially asleep island).
 //! That is the honest reading of "the ragdoll never sleeps": the residual the
 //! per-body criterion was chasing does decay, but three times slower than the test
@@ -325,10 +458,13 @@ mod layout;
 mod scene;
 mod world;
 
-pub use capsule_twin::{ResidentManifold, capsule_axis_of, resident_manifold};
+pub use capsule_twin::{capsule_axis_of, resident_manifold, ResidentManifold};
 pub use error::{LatchedFailure, ResidentRigidError};
-pub use joint::{ResidentJoint, ResidentJointKind, ResidentJointMotor, ResidentJointSnapshot};
-pub use scene::{DEFAULT_FRICTION, ResidentBody, ResidentShape, ResidentWorldConfig};
+pub use joint::{
+    ResidentJoint, ResidentJointDamping, ResidentJointHandle, ResidentJointKind,
+    ResidentJointMotor, ResidentJointSnapshot,
+};
+pub use scene::{ResidentBody, ResidentShape, ResidentWorldConfig, DEFAULT_FRICTION};
 pub use world::{
     GpuResidentRigidWorld, ResidentBodySnapshot, ResidentContactManifoldSnapshot,
     ResidentContactPointSnapshot, ResidentMetrics,
@@ -341,7 +477,10 @@ pub(crate) const FLAG_ASLEEP: u32 = 2;
 /// Body flag: a wake request raised by this frame's narrow phase.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "mirrors the device-side wake flag; only the shaders consume it")
+    expect(
+        dead_code,
+        reason = "mirrors the device-side wake flag; only the shaders consume it"
+    )
 )]
 pub(crate) const FLAG_WAKE: u32 = 4;
 
@@ -532,7 +671,11 @@ mod tests {
     fn two_boxes_are_accepted() {
         let bodies = [
             ResidentBody::halfspace(Vec3::Y, 0.0),
-            ResidentBody::static_box(Vec3::new(0.0, 1.0, 0.0), glam::Quat::IDENTITY, Vec3::splat(0.5)),
+            ResidentBody::static_box(
+                Vec3::new(0.0, 1.0, 0.0),
+                glam::Quat::IDENTITY,
+                Vec3::splat(0.5),
+            ),
             ResidentBody::solid_box(
                 Vec3::new(2.0, 1.0, 0.0),
                 glam::Quat::IDENTITY,
@@ -545,7 +688,10 @@ mod tests {
 
     #[test]
     fn two_halfspaces_are_rejected() {
-        let bodies = [ResidentBody::halfspace(Vec3::Y, 0.0), ResidentBody::halfspace(Vec3::NEG_Y, 0.0)];
+        let bodies = [
+            ResidentBody::halfspace(Vec3::Y, 0.0),
+            ResidentBody::halfspace(Vec3::NEG_Y, 0.0),
+        ];
         match validate_scene(&bodies, ResidentWorldConfig::default()) {
             Err(ResidentRigidError::UnsupportedPair { a, b }) => {
                 assert_eq!((a, b), ("halfspace", "halfspace"));
@@ -575,7 +721,10 @@ mod tests {
             for b in kinds {
                 let unsupported = matches!(
                     (a, b),
-                    (ResidentShape::Halfspace { .. }, ResidentShape::Halfspace { .. })
+                    (
+                        ResidentShape::Halfspace { .. },
+                        ResidentShape::Halfspace { .. }
+                    )
                 );
                 assert_eq!(
                     pair_is_supported(a, b),

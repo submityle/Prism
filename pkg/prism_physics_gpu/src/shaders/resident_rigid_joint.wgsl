@@ -49,6 +49,8 @@ const POINT_ROWS: u32 = 3u;
 
 const JOINT_KIND_BALL: u32 = 0u;
 const JOINT_KIND_REVOLUTE: u32 = 1u;
+// A retired slot: runtime removal stamps this tag and the kernels skip it.
+const JOINT_KIND_DEAD: u32 = 2u;
 const JOINT_FLAG_LIMIT: u32 = 1u;
 const JOINT_FLAG_MOTOR: u32 = 2u;
 
@@ -252,7 +254,25 @@ fn body_fanout(index: u32) -> u32 {
 // hundred kilobytes, and a uniform table keeps the fill and gather passes free
 // of kind-dependent control flow.
 fn row_count(joint: Joint) -> u32 {
+    // A retired slot owns no rows. Every caller below also returns early on
+    // `retired`, so this is belt and braces: it keeps a hole in the table from
+    // contributing rows even if a future pass forgets the guard.
+    if (retired(joint)) {
+        return 0u;
+    }
     return MAX_ROWS;
+}
+
+// True when this slot holds no joint.
+//
+// A runtime removal stamps `JOINT_KIND_DEAD` into the slot and leaves the rest of
+// the entry alone; the kernels below skip such a slot before they touch any
+// counter, so a hole costs one dispatch lane and nothing else. That matters for
+// more than tidiness: `joint_fanout` divides into every live joint's relaxation
+// factor, so a dead slot that incremented it would change how the joint that
+// shares a body with the hole is solved.
+fn retired(joint: Joint) -> bool {
+    return joint.ab.z == JOINT_KIND_DEAD;
 }
 
 // Clears the per-body row histogram, its fill cursors and the fanout, for
@@ -281,6 +301,9 @@ fn joint_row_count(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let joint = joints[j];
+    if (retired(joint)) {
+        return;
+    }
     let rows = row_count(joint);
     let a = joint.ab.x;
     let b = joint.ab.y;
@@ -304,6 +327,9 @@ fn joint_row_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let joint = joints[j];
+    if (retired(joint)) {
+        return;
+    }
     let rows = row_count(joint);
     let a = joint.ab.x;
     let b = joint.ab.y;
@@ -365,6 +391,9 @@ fn joint_warm_start(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let joint = joints[j];
+    if (retired(joint)) {
+        return;
+    }
     let a = bodies[joint.ab.x];
     let b = bodies[joint.ab.y];
     var accumulated = joint_impulses[j];
@@ -387,6 +416,15 @@ fn joint_warm_start(@builtin(global_invocation_id) gid: vec3<u32>) {
     // constraint that must not push when it is not violated, and a drive that
     // replayed last substep's effort would inject momentum it did not earn.
     clear_rows(j, 5u);
+    // Row 7 carries this substep's passive damping. It is applied exactly once —
+    // here, before the iterations — and zeroed by every solve below, so the later
+    // gathers in the same substep see nothing. A coefficient of zero leaves the
+    // row as `clear_rows` left it, which is what keeps an undamped scene
+    // bit-identical.
+    let damping = damping_torque(joint, a, b);
+    if (any(damping != vec3<f32>(0.0))) {
+        write_torque_row(j, 7u, damping);
+    }
 }
 
 // A row that carries a pure torque: no linear impulse, and the same torque on
@@ -483,6 +521,62 @@ fn angular_inverse_mass(a: Body, b: Body, t: vec3<f32>) -> f32 {
 // hinge rows and the stop cancel drive to zero.
 fn relative_spin(a: Body, b: Body, t: vec3<f32>) -> f32 {
     return dot(a.ang.xyz - b.ang.xyz, t);
+}
+
+// ---------------------------------------------------------------------------
+// Passive damping
+// ---------------------------------------------------------------------------
+
+// A joint's passive damping torque, integrated with backward Euler over one
+// substep.
+//
+// Damping acts on the rotations the joint *leaves free* — the hinge for a
+// revolute joint, all three for a ball — because the point constraint it also
+// carries is not a free degree of freedom. That is also why a damped joint cannot
+// pull its anchors apart: the three point rows are untouched by this term.
+//
+// For one free axis, `W` is the effective inertia the joint sees about it
+// (`angular_inverse_mass`) and `m = 1/W` the mobility. Backward Euler on
+// `spin' = spin + m * lambda` with `lambda = -h * c * spin'` gives
+//
+//   lambda = -h*c*spin / (1 + h*c*m) = -(spin*W) * h*c / (W + h*c)
+//   spin'  = spin * W / (W + h*c)
+//
+// so the per-substep decay `W/(W+h*c)` is a contraction for every `c >= 0`, no
+// coefficient can turn the relative spin around, and `W = 0` (both bodies frozen)
+// gives exactly zero rather than a division. The impulse is the same torque on
+// both bodies, which the gather turns into `+inv_inertia_a*tau` on a and the
+// opposite on b.
+fn damping_about(a: Body, b: Body, axis: vec3<f32>, hc: f32) -> f32 {
+    let inertia = angular_inverse_mass(a, b, axis);
+    // A pair with no rotational response at all (both sides frozen, or a dynamic
+    // body whose body-frame inertia is zero) has nothing to damp, and the
+    // reciprocal would be an infinity that the impulse then multiplied into a NaN.
+    if (!(inertia > 0.0) || !(inertia < 1.0e30)) {
+        return 0.0;
+    }
+    let spin = relative_spin(a, b, axis);
+    return -(spin * inertia) * (hc / (inertia + hc));
+}
+
+fn damping_torque(joint: Joint, a: Body, b: Body) -> vec3<f32> {
+    let hc = params.info.y * joint.limit.w;
+    if (!(hc > 0.0)) {
+        return vec3<f32>(0.0);
+    }
+    if (joint.ab.z == JOINT_KIND_REVOLUTE) {
+        let axis = hinge_axis(joint, a);
+        return damping_about(a, b, axis, hc) * axis;
+    }
+    // A ball joint leaves all three rotations free. One world axis at a time is
+    // the diagonal of the coupled backward-Euler system; every component is still
+    // solved implicitly, so no component can overshoot.
+    let x = vec3<f32>(1.0, 0.0, 0.0);
+    let y = vec3<f32>(0.0, 1.0, 0.0);
+    let z = vec3<f32>(0.0, 0.0, 1.0);
+    return damping_about(a, b, x, hc) * x
+        + damping_about(a, b, y, hc) * y
+        + damping_about(a, b, z, hc) * z;
 }
 
 // ---------------------------------------------------------------------------
@@ -611,6 +705,9 @@ fn solve_joint_scaled(j: u32, relax: f32) {
     } else {
         write_torque_row(j, 6u, vec3<f32>(0.0));
     }
+    // The damping row was applied once at warm start; every later gather in the
+    // substep must see it empty.
+    write_torque_row(j, 7u, vec3<f32>(0.0));
     accumulated.angular = angular;
     joint_impulses[j] = accumulated;
 }
@@ -641,6 +738,9 @@ fn joint_project(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let joint = joints[j];
+    if (retired(joint)) {
+        return;
+    }
     let a = bodies[joint.ab.x];
     let b = bodies[joint.ab.y];
     if (frozen(a) && frozen(b)) {
@@ -736,6 +836,9 @@ fn joint_solve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (j >= params.counts.x) {
         return;
     }
+    if (retired(joints[j])) {
+        return;
+    }
     solve_joint(j);
 }
 
@@ -754,6 +857,9 @@ fn joint_solve(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn joint_relax(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = gid.x;
     if (j >= params.counts.x) {
+        return;
+    }
+    if (retired(joints[j])) {
         return;
     }
     solve_joint_scaled(j, 1.0);

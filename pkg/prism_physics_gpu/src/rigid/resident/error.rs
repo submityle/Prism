@@ -19,8 +19,8 @@
 //! this world: no partially-solved frame is continued, and recovery means
 //! rebuilding from `CPU`-authoritative state on a new context.
 
-use std::error::Error;
 use core::fmt;
+use std::error::Error;
 
 use crate::context::GpuFault;
 
@@ -117,6 +117,28 @@ pub enum ResidentRigidError {
         what: &'static str,
         /// Why it was rejected.
         reason: &'static str,
+    },
+    /// A joint handle addressed a slot this world never handed out.
+    ///
+    /// Handles are minted by
+    /// [`add_joint`](super::GpuResidentRigidWorld::add_joint); a slot index at or
+    /// past the configured joint capacity is not one of them. This is what a
+    /// handle from a *different* world, or a forged one, looks like.
+    JointHandleUnknown {
+        /// The slot the handle named.
+        slot: u32,
+    },
+    /// A joint handle named a slot that is not live at that generation.
+    ///
+    /// A handle is a `(slot, generation)` pair. Removing a joint bumps the slot's
+    /// generation, so the same handle used twice — the duplicate case — and a
+    /// handle whose slot has since been reused by a *different* joint are both
+    /// this error rather than a silent removal of the wrong joint.
+    JointHandleReleased {
+        /// The slot the handle named.
+        slot: u32,
+        /// The generation the handle was minted at.
+        generation: u32,
     },
     /// The per-frame pair capacity was exceeded.
     ///
@@ -235,12 +257,23 @@ impl fmt::Display for ResidentRigidError {
                 what,
                 reason,
             } => write!(f, "invalid {what} on joint {joint}: {reason}"),
+            ResidentRigidError::JointHandleUnknown { slot } => write!(
+                f,
+                "joint handle names slot {slot}, which this world never issued"
+            ),
+            ResidentRigidError::JointHandleReleased { slot, generation } => write!(
+                f,
+                "joint handle for slot {slot} at generation {generation} has already been removed"
+            ),
             ResidentRigidError::PairCapacityExceeded { capacity } => write!(
                 f,
                 "candidate pairs exceeded the resident capacity of {capacity}"
             ),
             ResidentRigidError::IncidenceCapacityExceeded { capacity } => {
-                write!(f, "contact incidence exceeded the resident capacity of {capacity}")
+                write!(
+                    f,
+                    "contact incidence exceeded the resident capacity of {capacity}"
+                )
             }
             ResidentRigidError::UnsupportedPairAtRuntime => {
                 f.write_str("narrow phase met an unsupported contact shape pair")

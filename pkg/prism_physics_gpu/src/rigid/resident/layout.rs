@@ -133,6 +133,15 @@ pub(crate) const COUNTER_ARRAY_LEN: usize = 8;
 pub(crate) const JOINT_KIND_BALL: u32 = 0;
 /// Joint kind tag: a revolute joint, one rotational degree of freedom free.
 pub(crate) const JOINT_KIND_REVOLUTE: u32 = 1;
+/// Joint kind tag: the slot holds no joint.
+///
+/// A runtime [removal](super::GpuResidentRigidWorld::remove_joint) retires a slot
+/// by stamping this tag into it. Every joint kernel skips a retired slot before
+/// it touches a counter, so a hole in the table costs a dispatch lane and nothing
+/// else: in particular it never contributes to `joint_fanout`, which would
+/// otherwise change the relaxation factor of the live joints that share a body
+/// with the hole.
+pub(crate) const JOINT_KIND_DEAD: u32 = 2;
 /// Joint flag: the joint carries an angular limit.
 pub(crate) const JOINT_FLAG_LIMIT: u32 = 1;
 /// Joint flag: the joint carries a motor drive.
@@ -140,8 +149,11 @@ pub(crate) const JOINT_FLAG_MOTOR: u32 = 2;
 
 /// One joint (144 bytes), mirroring `Joint` in `resident_rigid_joint.wgsl`.
 ///
-/// The table is written once at construction and read-only afterwards, so a
-/// joint cannot be retargeted without rebuilding the world.
+/// The table is a slot table of `joint_capacity` entries. A slot is either live
+/// (tagged [`JOINT_KIND_BALL`] or [`JOINT_KIND_REVOLUTE`], carrying a joint) or
+/// retired (tagged [`JOINT_KIND_DEAD`]). The device only ever *reads* it: the
+/// host writes one slot at a time between frames when a joint is added or
+/// removed, which is why the whole table can be uploaded once at construction.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub(crate) struct GpuJoint {
@@ -162,7 +174,8 @@ pub(crate) struct GpuJoint {
     /// Body b's construction orientation.
     pub rest_b: [f32; 4],
     /// `x` revolute lower stop in radians, `y` revolute upper stop, `z` ball
-    /// cone half-angle in radians, `w` reserved.
+    /// cone half-angle in radians, `w` the passive damping coefficient in
+    /// `N*m*s/rad` (`0` = undamped).
     pub limit: [f32; 4],
     /// `x` motor target relative angular velocity, `y` motor maximum effort,
     /// `zw` reserved.
@@ -204,24 +217,14 @@ impl GpuBody {
         GpuBody {
             pos: [position.x, position.y, position.z, 0.0],
             rot: [orientation.x, orientation.y, orientation.z, orientation.w],
-            lin: [
-                linear_velocity.x,
-                linear_velocity.y,
-                linear_velocity.z,
-                0.0,
-            ],
+            lin: [linear_velocity.x, linear_velocity.y, linear_velocity.z, 0.0],
             ang: [
                 angular_velocity.x,
                 angular_velocity.y,
                 angular_velocity.z,
                 0.0,
             ],
-            inv_inertia: [
-                inverse_inertia.x,
-                inverse_inertia.y,
-                inverse_inertia.z,
-                0.0,
-            ],
+            inv_inertia: [inverse_inertia.x, inverse_inertia.y, inverse_inertia.z, 0.0],
             shape,
             shape_ext,
             pos0: [position.x, position.y, position.z, 0.0],

@@ -1,10 +1,14 @@
-//! Construction-time joints between resident bodies.
+//! Joints between resident bodies, and the runtime slot table they live in.
 //!
-//! A joint is authored with the scene and is immutable afterwards: this module
-//! has no runtime add, remove, or retarget, because the per-body joint rows are
-//! built once and the solver dispatches over a fixed joint count. A caller that
-//! wants a different articulation rebuilds the world, exactly as it would for a
-//! different body count.
+//! A joint is either authored with the scene or added later by
+//! [`add_joint`](super::GpuResidentRigidWorld::add_joint), which mints a
+//! [`ResidentJointHandle`]; [`remove_joint`](super::GpuResidentRigidWorld::remove_joint)
+//! retires one. Both mutate the world *between* frames: the joint table is a slot
+//! table of `joint_capacity` entries, a retired slot is tagged
+//! [`JOINT_KIND_DEAD`] and skipped by every joint kernel, and the connectivity
+//! the sleep stage walks is re-baked from the live set. Nothing here retargets a
+//! live joint: a joint's reference pose is the pose it was authored in, so
+//! changing its anchors means removing it and adding it again.
 //!
 //! Two kinds exist, both of which remove three translational degrees of freedom
 //! by driving two local anchors to the same world point:
@@ -28,7 +32,7 @@
 //! Validation runs before any device allocation, so a rejected scene allocates
 //! nothing. See [`validate_joints`] for the exact list.
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
 use super::error::ResidentRigidError;
 use super::layout::{
@@ -50,6 +54,65 @@ pub struct ResidentJointMotor {
     /// The solver clamps the accumulated motor impulse to `max_effort * h` per
     /// substep, so the drive can be overpowered by a load heavier than it.
     pub max_effort: f32,
+}
+
+/// A validated passive damping coefficient for one joint.
+///
+/// The coefficient is a physical viscous-damping term, not a solver knob and not
+/// a decay factor: it maps the joint's *free* relative motion to a generalized
+/// force, so a ball joint feels `c` newton-metres per radian per second of
+/// relative swing and a revolute joint feels `c` about its free hinge axis. The
+/// solve below is backward Euler, so the discrete decay of a single substep is
+/// `1 / (1 + h * c / W)` — bounded by one for every non-negative `c`, which is
+/// why a large coefficient damps hard instead of flipping the velocity sign.
+///
+/// Zero is a valid, and the default, coefficient: it costs one row of zeros and
+/// leaves a scene bit-identical to a world built before this term existed.
+///
+/// Damping acts only on the degrees of freedom the joint *leaves free*. A ball
+/// joint's three rotations and a revolute joint's hinge are free; the point
+/// constraint they both carry is not, so damping cannot pull an anchor apart.
+/// See the [damping contract](super) for the exact formula.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct ResidentJointDamping {
+    coefficient: f32,
+}
+
+impl ResidentJointDamping {
+    /// No damping. Bit-identical to a world built without the term.
+    pub const ZERO: Self = Self { coefficient: 0.0 };
+
+    /// Constructs a damping coefficient.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentRigidError::InvalidInput`] unless the coefficient is
+    /// finite and non-negative: a negative coefficient would pump energy into the
+    /// joint, and a non-finite one would poison every body it touches.
+    pub fn new(coefficient: f32) -> Result<Self, ResidentRigidError> {
+        if !coefficient.is_finite() || coefficient < 0.0 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "joint damping",
+                reason: "coefficient must be finite and non-negative",
+            });
+        }
+        Ok(Self { coefficient })
+    }
+
+    /// The physical damping coefficient, in `N*m*s/rad`.
+    #[must_use]
+    pub const fn coefficient(self) -> f32 {
+        self.coefficient
+    }
+
+    /// Reconstructs a coefficient the world already validated.
+    ///
+    /// Only the host mirror of the device table uses this: every value it holds
+    /// arrived through [`new`](Self::new), so re-validating would turn an
+    /// infallible read into an impossible error.
+    pub(crate) const fn from_coefficient(coefficient: f32) -> Self {
+        Self { coefficient }
+    }
 }
 
 /// Which kind of joint a [`ResidentJoint`] is.
@@ -170,6 +233,65 @@ impl ResidentJoint {
     }
 }
 
+/// A minted reference to one live slot of the world's joint table.
+///
+/// A handle is the only way to name a joint that was added at runtime, and it is
+/// minted by [`add_joint`](super::GpuResidentRigidWorld::add_joint) — a caller
+/// cannot construct one from an index, so it cannot name a slot the world never
+/// issued.
+///
+/// # What it promises
+///
+/// * The handle names one joint, not one slot forever. Removing the joint bumps
+///   the slot's generation, so a stale handle is rejected by
+///   [`remove_joint`](super::GpuResidentRigidWorld::remove_joint) with
+///   [`ResidentRigidError::JointHandleReleased`] instead of removing the joint
+///   that later took the slot.
+/// * The handle names one joint in one world. It carries the id of the world that
+///   minted it, so handing it to a different world is rejected with
+///   [`ResidentRigidError::JointHandleUnknown`] rather than removing whatever
+///   joint happens to occupy the same slot there.
+/// * Slots are reused last-in-first-out, so an add/remove/add cycle reuses the
+///   same slot deterministically rather than depending on allocation order.
+/// * Generation numbers are `u32` and wrap after 2^32 removals of one slot. The
+///   world makes no attempt to detect that: a handle used 4 billion removals
+///   later is indistinguishable from a fresh one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResidentJointHandle {
+    slot: u32,
+    generation: u32,
+    world: u64,
+}
+
+impl ResidentJointHandle {
+    /// The slot this handle names, for diagnostics.
+    #[must_use]
+    pub const fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    /// The generation this handle was minted at, for diagnostics.
+    #[must_use]
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// The id of the world that minted this handle, for diagnostics.
+    #[must_use]
+    pub const fn world(&self) -> u64 {
+        self.world
+    }
+
+    /// Mints a handle for `slot` at `generation` in `world`.
+    pub(crate) const fn new(slot: u32, generation: u32, world: u64) -> Self {
+        Self {
+            slot,
+            generation,
+            world,
+        }
+    }
+}
+
 /// A joint as the device holds it, read back by
 /// [`GpuResidentRigidWorld::read_joints`](super::GpuResidentRigidWorld::read_joints).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -269,16 +391,8 @@ pub(crate) fn validate_joints(
         });
     }
     for (index, joint) in joints.iter().enumerate() {
+        check_body_range(index, joint, bodies.len())?;
         let (body_a, body_b) = (joint.body_a(), joint.body_b());
-        for body in [body_a, body_b] {
-            if body as usize >= bodies.len() {
-                return Err(ResidentRigidError::JointBodyOutOfRange {
-                    joint: index,
-                    body: body as usize,
-                    bodies: bodies.len(),
-                });
-            }
-        }
         let static_a = bodies[body_a as usize].is_static();
         let static_b = bodies[body_b as usize].is_static();
         if static_a && static_b {
@@ -288,83 +402,127 @@ pub(crate) fn validate_joints(
                 body_b: body_b as usize,
             });
         }
+        validate_joint_geometry(index, joint)?;
+    }
+    Ok(())
+}
 
-        let (anchor_a, anchor_b) = joint.anchors();
-        if !anchor_a.is_finite() {
-            return Err(ResidentRigidError::JointInvalid {
+/// Rejects a joint that names a body index the scene does not have.
+///
+/// Shared by the construction-time list validation and by
+/// [`GpuResidentRigidWorld::add_joint`](super::GpuResidentRigidWorld::add_joint),
+/// so a runtime joint is rejected by exactly the same rule as an authored one.
+///
+/// # Errors
+///
+/// [`ResidentRigidError::JointBodyOutOfRange`] when either endpoint is at or past
+/// `body_count`.
+pub(crate) fn check_body_range(
+    index: usize,
+    joint: &ResidentJoint,
+    body_count: usize,
+) -> Result<(), ResidentRigidError> {
+    for body in [joint.body_a(), joint.body_b()] {
+        if body as usize >= body_count {
+            return Err(ResidentRigidError::JointBodyOutOfRange {
                 joint: index,
-                what: "joint anchor on body a",
-                reason: "must be finite",
+                body: body as usize,
+                bodies: body_count,
             });
         }
-        if !anchor_b.is_finite() {
-            return Err(ResidentRigidError::JointInvalid {
-                joint: index,
-                what: "joint anchor on body b",
-                reason: "must be finite",
-            });
-        }
+    }
+    Ok(())
+}
 
-        match *joint {
-            ResidentJoint::Ball { cone_limit, .. } => {
-                if let Some(half_angle) = cone_limit
-                    && (!half_angle.is_finite()
-                        || !(0.0..=core::f32::consts::PI).contains(&half_angle))
-                {
+/// Rejects a joint whose own fields are outside their supported domain.
+///
+/// This half of the validation never looks at a body, so a runtime add can run it
+/// against the host-side body count before it pays for a device readback, and the
+/// static-pair rule — which needs the masses — is checked separately once the
+/// device table is in hand.
+///
+/// # Errors
+///
+/// [`ResidentRigidError::DegenerateJointAxis`] for a revolute axis with no
+/// direction, and [`ResidentRigidError::JointInvalid`] for a non-finite anchor, a
+/// cone half-angle outside `[0, PI]`, a limit pair with `lower > upper` or wider
+/// than one full turn, or a motor with a non-finite target or a negative or
+/// non-finite effort cap.
+pub(crate) fn validate_joint_geometry(
+    index: usize,
+    joint: &ResidentJoint,
+) -> Result<(), ResidentRigidError> {
+    let (anchor_a, anchor_b) = joint.anchors();
+    if !anchor_a.is_finite() {
+        return Err(ResidentRigidError::JointInvalid {
+            joint: index,
+            what: "joint anchor on body a",
+            reason: "must be finite",
+        });
+    }
+    if !anchor_b.is_finite() {
+        return Err(ResidentRigidError::JointInvalid {
+            joint: index,
+            what: "joint anchor on body b",
+            reason: "must be finite",
+        });
+    }
+
+    match *joint {
+        ResidentJoint::Ball { cone_limit, .. } => {
+            if let Some(half_angle) = cone_limit
+                && (!half_angle.is_finite() || !(0.0..=core::f32::consts::PI).contains(&half_angle))
+            {
+                return Err(ResidentRigidError::JointInvalid {
+                    joint: index,
+                    what: "ball cone limit",
+                    reason: "must be finite and within [0, PI] radians",
+                });
+            }
+        }
+        ResidentJoint::Revolute {
+            axis, limit, motor, ..
+        } => {
+            if !axis.is_finite() || axis.length_squared() <= 0.0 {
+                return Err(ResidentRigidError::DegenerateJointAxis { joint: index });
+            }
+            if let Some((lower, upper)) = limit {
+                if !lower.is_finite() || !upper.is_finite() {
                     return Err(ResidentRigidError::JointInvalid {
                         joint: index,
-                        what: "ball cone limit",
-                        reason: "must be finite and within [0, PI] radians",
+                        what: "revolute limit",
+                        reason: "both stops must be finite",
+                    });
+                }
+                if lower > upper {
+                    return Err(ResidentRigidError::JointInvalid {
+                        joint: index,
+                        what: "revolute limit",
+                        reason: "the lower stop is above the upper stop",
+                    });
+                }
+                if upper - lower > FULL_TURN {
+                    return Err(ResidentRigidError::JointInvalid {
+                        joint: index,
+                        what: "revolute limit",
+                        reason: "must span at most one full turn",
                     });
                 }
             }
-            ResidentJoint::Revolute {
-                axis,
-                limit,
-                motor,
-                ..
-            } => {
-                if !axis.is_finite() || axis.length_squared() <= 0.0 {
-                    return Err(ResidentRigidError::DegenerateJointAxis { joint: index });
+            if let Some(motor) = motor {
+                if !motor.target_velocity.is_finite() {
+                    return Err(ResidentRigidError::JointInvalid {
+                        joint: index,
+                        what: "motor target velocity",
+                        reason: "must be finite",
+                    });
                 }
-                if let Some((lower, upper)) = limit {
-                    if !lower.is_finite() || !upper.is_finite() {
-                        return Err(ResidentRigidError::JointInvalid {
-                            joint: index,
-                            what: "revolute limit",
-                            reason: "both stops must be finite",
-                        });
-                    }
-                    if lower > upper {
-                        return Err(ResidentRigidError::JointInvalid {
-                            joint: index,
-                            what: "revolute limit",
-                            reason: "the lower stop is above the upper stop",
-                        });
-                    }
-                    if upper - lower > FULL_TURN {
-                        return Err(ResidentRigidError::JointInvalid {
-                            joint: index,
-                            what: "revolute limit",
-                            reason: "must span at most one full turn",
-                        });
-                    }
-                }
-                if let Some(motor) = motor {
-                    if !motor.target_velocity.is_finite() {
-                        return Err(ResidentRigidError::JointInvalid {
-                            joint: index,
-                            what: "motor target velocity",
-                            reason: "must be finite",
-                        });
-                    }
-                    if !motor.max_effort.is_finite() || motor.max_effort < 0.0 {
-                        return Err(ResidentRigidError::JointInvalid {
-                            joint: index,
-                            what: "motor maximum effort",
-                            reason: "must be finite and non-negative",
-                        });
-                    }
+                if !motor.max_effort.is_finite() || motor.max_effort < 0.0 {
+                    return Err(ResidentRigidError::JointInvalid {
+                        joint: index,
+                        what: "motor maximum effort",
+                        reason: "must be finite and non-negative",
+                    });
                 }
             }
         }
@@ -380,11 +538,12 @@ pub(crate) fn validate_joints(
 pub(crate) fn pack_joints(
     joints: &[ResidentJoint],
     bodies: &[ResidentBody],
+    damping: ResidentJointDamping,
 ) -> Result<Vec<GpuJoint>, ResidentRigidError> {
     joints
         .iter()
         .enumerate()
-        .map(|(index, joint)| pack_joint(index, joint, bodies))
+        .map(|(index, joint)| pack_joint(index, joint, bodies, damping))
         .collect()
 }
 
@@ -414,19 +573,40 @@ pub(crate) struct ArticulationLists {
     pub component_bodies: Vec<u32>,
     /// `island count + 1` boundaries into [`Self::component_bodies`].
     pub component_offsets: Vec<u32>,
+    /// The island each body belongs to, indexed by body.
+    ///
+    /// The same partition as [`Self::component_bodies`], transposed: a mutation
+    /// that has to wake "the island body `a` is in" reads it directly instead of
+    /// searching the slabs.
+    pub body_island: Vec<u32>,
     /// Incident joint indices, ascending per body.
     pub body_joints: Vec<u32>,
     /// `body count + 1` boundaries into [`Self::body_joints`].
     pub body_joint_offsets: Vec<u32>,
 }
 
-/// Builds the connectivity lists for `joints` over `body_count` bodies.
+/// Builds the connectivity lists for the joint slot table over `body_count` bodies.
 ///
-/// `joints` is the packed table, so the body pair of each joint is already
-/// validated and in range. A body with no incident joint is an island of one: it
-/// keeps the unarticulated sleep rule and can be woken by contacts alone.
-pub(crate) fn articulation_lists(joints: &[GpuJoint], body_count: u32) -> ArticulationLists {
+/// `slots` is the packed slot table, so the body pair of each live joint is
+/// already validated and in range; a retired slot (`None`, or a slot the device
+/// has been told to tag [`JOINT_KIND_DEAD`]) contributes no edge. A body with no
+/// incident joint is an island of one: it keeps the unarticulated sleep rule and
+/// can be woken by contacts alone.
+///
+/// The lists are a pure function of the live *set* — not of the slot indices, and
+/// not of the order the joints were authored or re-added in — so a world that
+/// added a joint in a different order gets the same islands.
+pub(crate) fn articulation_lists(slots: &[Option<GpuJoint>], body_count: u32) -> ArticulationLists {
     let count = body_count as usize;
+    let live: Vec<(u32, &GpuJoint)> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, joint)| {
+            joint
+                .as_ref()
+                .map(|joint| (u32::try_from(slot).unwrap_or(u32::MAX), joint))
+        })
+        .collect();
     // Union-find over the joint edges. Path halving with the smaller root winning
     // keeps the representative of an island equal to its smallest body index, so
     // the island numbering below is a function of the body set alone.
@@ -439,7 +619,7 @@ pub(crate) fn articulation_lists(joints: &[GpuJoint], body_count: u32) -> Articu
         }
         index
     }
-    for joint in joints {
+    for (_, joint) in &live {
         let (a, b) = (joint.ab[0], joint.ab[1]);
         let (root_a, root_b) = (find(&mut parent, a), find(&mut parent, b));
         if root_a != root_b {
@@ -480,7 +660,7 @@ pub(crate) fn articulation_lists(joints: &[GpuJoint], body_count: u32) -> Articu
     }
 
     let mut body_joint_offsets = vec![0u32; count + 1];
-    for joint in joints {
+    for (_, joint) in &live {
         body_joint_offsets[joint.ab[0] as usize + 1] += 1;
         if joint.ab[1] != joint.ab[0] {
             body_joint_offsets[joint.ab[1] as usize + 1] += 1;
@@ -491,17 +671,17 @@ pub(crate) fn articulation_lists(joints: &[GpuJoint], body_count: u32) -> Articu
     }
     let mut tails = body_joint_offsets[..count].to_vec();
     let mut body_joints = vec![0u32; body_joint_offsets[count] as usize];
-    for (index, joint) in joints.iter().enumerate() {
+    for (index, joint) in &live {
         let (a, b) = (joint.ab[0], joint.ab[1]);
         // A body's slab lists each incident joint once; a self-joint would list
         // its body twice, and validation rejects one, but the slab stays
         // consistent either way.
         let slot = &mut tails[a as usize];
-        body_joints[*slot as usize] = index as u32;
+        body_joints[*slot as usize] = *index;
         *slot += 1;
         if b != a {
             let slot = &mut tails[b as usize];
-            body_joints[*slot as usize] = index as u32;
+            body_joints[*slot as usize] = *index;
             *slot += 1;
         }
     }
@@ -509,6 +689,7 @@ pub(crate) fn articulation_lists(joints: &[GpuJoint], body_count: u32) -> Articu
     ArticulationLists {
         component_bodies,
         component_offsets: island_offsets,
+        body_island: island_of,
         body_joints,
         body_joint_offsets,
     }
@@ -519,27 +700,53 @@ fn pack_joint(
     index: usize,
     joint: &ResidentJoint,
     bodies: &[ResidentBody],
+    damping: ResidentJointDamping,
 ) -> Result<GpuJoint, ResidentRigidError> {
     let (body_a, body_b) = (joint.body_a(), joint.body_b());
-    let rest_a = bodies.get(body_a as usize).ok_or(
-        ResidentRigidError::JointBodyOutOfRange {
+    let rest_a = bodies
+        .get(body_a as usize)
+        .ok_or(ResidentRigidError::JointBodyOutOfRange {
             joint: index,
             body: body_a as usize,
             bodies: bodies.len(),
-        },
-    )?;
-    let rest_b = bodies.get(body_b as usize).ok_or(
-        ResidentRigidError::JointBodyOutOfRange {
+        })?;
+    let rest_b = bodies
+        .get(body_b as usize)
+        .ok_or(ResidentRigidError::JointBodyOutOfRange {
             joint: index,
             body: body_b as usize,
             bodies: bodies.len(),
-        },
-    )?;
+        })?;
     // `validated` normalises every orientation, so these are unit quaternions
     // and their conjugates are their inverses.
-    let orientation_a = rest_a.orientation().normalize();
-    let orientation_b = rest_b.orientation().normalize();
+    Ok(pack_joint_from_poses(
+        joint,
+        rest_a.orientation().normalize(),
+        rest_b.orientation().normalize(),
+        damping,
+    ))
+}
 
+/// Packs one joint against the two body poses it is authored in.
+///
+/// The pose is the joint's *reference* frame, not merely the pose at authoring
+/// time: a revolute joint's local axes are stored in each body's frame and its
+/// limits are measured from here, and a ball joint's cone is measured from here
+/// too. Both callers therefore pass the pose the bodies were in when the joint
+/// was created — the construction list uses the validated scene's orientations,
+/// and [`add_joint`](super::GpuResidentRigidWorld::add_joint) uses the pose the
+/// device last reported, because that is the pose the new joint is authored
+/// against.
+///
+/// `orientation_a` and `orientation_b` must be unit quaternions; both callers
+/// produce them from a normalised orientation, so their conjugates are inverses.
+pub(crate) fn pack_joint_from_poses(
+    joint: &ResidentJoint,
+    orientation_a: Quat,
+    orientation_b: Quat,
+    damping: ResidentJointDamping,
+) -> GpuJoint {
+    let (body_a, body_b) = (joint.body_a(), joint.body_b());
     let (anchor_a, anchor_b) = joint.anchors();
     let mut packed = GpuJoint {
         ab: [body_a, body_b, joint.kind().tag(), 0],
@@ -559,7 +766,7 @@ fn pack_joint(
             orientation_b.z,
             orientation_b.w,
         ],
-        limit: [0.0; 4],
+        limit: [0.0, 0.0, 0.0, damping.coefficient()],
         motor: [0.0; 4],
     };
 
@@ -571,10 +778,7 @@ fn pack_joint(
             }
         }
         ResidentJoint::Revolute {
-            axis,
-            limit,
-            motor,
-            ..
+            axis, limit, motor, ..
         } => {
             // The world axis the caller asked for, expressed in each body's
             // frame. Both are needed because the solver measures the relative
@@ -596,7 +800,7 @@ fn pack_joint(
             }
         }
     }
-    Ok(packed)
+    packed
 }
 
 #[cfg(test)]
@@ -823,7 +1027,8 @@ mod tests {
         );
         let bodies = [a, b];
         let joint = revolute(0, 1);
-        let packed = pack_joints(&[joint], &bodies).expect("the axis has a direction");
+        let packed = pack_joints(&[joint], &bodies, ResidentJointDamping::ZERO)
+            .expect("the axis has a direction");
         assert_eq!(packed.len(), 1);
         let packed = packed[0];
         assert_eq!(packed.ab[0], 0);
@@ -840,7 +1045,10 @@ mod tests {
         let orientation_b = Quat::from_rotation_y(core::f32::consts::FRAC_PI_2);
         let world_a = orientation_a * axis_a;
         let world_b = orientation_b * axis_b;
-        assert!((world_a - world_b).length() < 1e-6, "{world_a:?} {world_b:?}");
+        assert!(
+            (world_a - world_b).length() < 1e-6,
+            "{world_a:?} {world_b:?}"
+        );
     }
 
     #[test]
@@ -858,14 +1066,16 @@ mod tests {
                 max_effort: 12.0,
             }),
         };
-        let packed = pack_joints(&[driven], &bodies).expect("valid joint");
+        let packed =
+            pack_joints(&[driven], &bodies, ResidentJointDamping::ZERO).expect("valid joint");
         assert_eq!(packed[0].ab[3], JOINT_FLAG_LIMIT | JOINT_FLAG_MOTOR);
         assert_eq!(packed[0].limit[0], -0.25);
         assert_eq!(packed[0].limit[1], 0.5);
         assert_eq!(packed[0].motor[0], 3.0);
         assert_eq!(packed[0].motor[1], 12.0);
 
-        let plain = pack_joints(&[ball(0, 1)], &bodies).expect("valid joint");
+        let plain =
+            pack_joints(&[ball(0, 1)], &bodies, ResidentJointDamping::ZERO).expect("valid joint");
         assert_eq!(plain[0].ab[3], 0);
         assert_eq!(plain[0].limit, [0.0; 4]);
         assert_eq!(plain[0].motor, [0.0; 4]);
@@ -881,7 +1091,8 @@ mod tests {
             anchor_b: Vec3::new(-0.1, -0.2, -0.3),
             cone_limit: Some(0.75),
         };
-        let packed = pack_joints(&[joint], &bodies).expect("valid joint");
+        let packed =
+            pack_joints(&[joint], &bodies, ResidentJointDamping::ZERO).expect("valid joint");
         let snapshot = ResidentJointSnapshot::from_gpu(&packed[0], 0).expect("decodable");
         assert_eq!(snapshot.kind, ResidentJointKind::Ball);
         assert_eq!(snapshot.body_a, 0);

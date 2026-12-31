@@ -34,6 +34,7 @@
 use glam::{Quat, Vec3};
 
 use super::error::ResidentRigidError;
+use super::joint::ResidentJointDamping;
 
 /// A collision shape the resident narrow phase models exactly.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,10 +123,9 @@ impl ResidentShape {
                 [half_extents.x, half_extents.y, half_extents.z, 0.0],
                 [0.0; 4],
             ),
-            ResidentShape::Capsule { a, b, radius } => (
-                [a.x, a.y, a.z, radius],
-                [b.x, b.y, b.z, 0.0],
-            ),
+            ResidentShape::Capsule { a, b, radius } => {
+                ([a.x, a.y, a.z, radius], [b.x, b.y, b.z, 0.0])
+            }
             ResidentShape::Halfspace { normal, offset } => {
                 ([normal.x, normal.y, normal.z, offset], [0.0; 4])
             }
@@ -330,13 +330,7 @@ impl ResidentBody {
     /// An immovable box (a static collider).
     #[must_use]
     pub fn static_box(position: Vec3, orientation: Quat, half_extents: Vec3) -> ResidentBody {
-        ResidentBody::boxed(
-            position,
-            orientation,
-            half_extents,
-            0.0,
-            Vec3::ZERO,
-        )
+        ResidentBody::boxed(position, orientation, half_extents, 0.0, Vec3::ZERO)
     }
 
     /// A capsule with the given inverse mass and body-frame inverse inertia.
@@ -526,8 +520,7 @@ impl ResidentBody {
                 reason: "must be finite and within [0, 1]",
             });
         }
-        if shape.is_immovable() && (self.inverse_mass > 0.0 || self.inverse_inertia != Vec3::ZERO)
-        {
+        if shape.is_immovable() && (self.inverse_mass > 0.0 || self.inverse_inertia != Vec3::ZERO) {
             return Err(ResidentRigidError::InvalidInput {
                 what: "halfspace body",
                 reason: "a halfspace is immovable, so its inverse mass and inertia must be zero",
@@ -596,11 +589,20 @@ pub struct ResidentWorldConfig {
     /// Joint slots the world reserves, with `0` — the default — meaning the
     /// world has no joint stage at all.
     ///
-    /// Joints are authored, not discovered, so this is pure headroom: a scene
-    /// must supply at least as many slots as it authors joints. Leaving it at
-    /// zero costs nothing beyond one placeholder slot in each joint buffer, and
-    /// records no joint dispatch.
+    /// Joints are authored, not discovered, so this is headroom: a scene must
+    /// supply at least as many slots as it authors joints, and a world that adds
+    /// joints at runtime needs at least as many slots as it will ever hold at
+    /// once. Leaving it at zero costs nothing beyond one placeholder slot in each
+    /// joint buffer, and records no joint dispatch.
     pub joint_capacity: u32,
+    /// Passive damping every authored joint starts with, in `N*m*s/rad`.
+    ///
+    /// This is the value a joint is packed with, not a global multiplier: a joint
+    /// can be given its own coefficient at runtime through
+    /// [`GpuResidentRigidWorld::set_joint_damping`], and the two do not compose.
+    /// The default is [`ResidentJointDamping::ZERO`], which makes the damping row
+    /// identically zero and therefore leaves every existing scene bit-identical.
+    pub joint_damping: ResidentJointDamping,
 }
 
 /// The default per-body Coulomb friction coefficient.
@@ -683,6 +685,7 @@ impl Default for ResidentWorldConfig {
             sleep_time: 0.5,
             pair_capacity: None,
             joint_capacity: 0,
+            joint_damping: ResidentJointDamping::ZERO,
         }
     }
 }
@@ -868,16 +871,16 @@ mod tests {
         let half_height = 0.75_f32;
         let radius = 0.25_f32;
         let density = 1000.0_f32;
-        let body = ResidentBody::solid_capsule(Vec3::ZERO, Quat::IDENTITY, half_height, radius, density);
+        let body =
+            ResidentBody::solid_capsule(Vec3::ZERO, Quat::IDENTITY, half_height, radius, density);
 
         let cylinder_height = 2.0 * half_height;
-        let cylinder_mass =
-            density * std::f32::consts::PI * radius * radius * cylinder_height;
+        let cylinder_mass = density * std::f32::consts::PI * radius * radius * cylinder_height;
         let sphere_mass = density * (4.0 / 3.0) * std::f32::consts::PI * radius * radius * radius;
         let mass = cylinder_mass + sphere_mass;
         let axial = 0.5 * cylinder_mass * radius * radius + 0.4 * sphere_mass * radius * radius;
-        let perpendicular = cylinder_mass * (cylinder_height * cylinder_height / 12.0
-            + radius * radius / 4.0)
+        let perpendicular = cylinder_mass
+            * (cylinder_height * cylinder_height / 12.0 + radius * radius / 4.0)
             + 0.4 * sphere_mass * radius * radius
             + sphere_mass * half_height * half_height;
 
