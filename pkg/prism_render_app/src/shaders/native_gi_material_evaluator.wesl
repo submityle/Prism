@@ -360,9 +360,26 @@ fn prism_native_registered_evaluate(
     return invalid;
 }
 
+// The primary frame's camera, the same 16-byte block the composite binds
+// (`lighting_gpu` `GpuCameraView`: `position` at offset 0, one pad word). A
+// cascade is a shell measured from the camera, so a hit point can only pick the
+// cascade the composite picked if it measures from the same position:
+// `shadow_visibility` in `shadow/composite.rs` selects with
+// `length(world_position - camera_position)`.
+//
+// The parent frame always binds this slot, but only fills it when it publishes
+// the camera: a frame that publishes no camera gets the zero block *and* leaves
+// the suffix flag `NATIVE_INCIDENT_FLAG_CAMERA_VIEW` clear, so the directional
+// band refuses before reading either the position or the atlas.
+struct NativeIncidentCameraView {
+    position: vec3<f32>,
+    _padding: f32,
+};
+
 @group(0) @binding(0) var<storage, read> trace_hits: array<u32>;
 @group(0) @binding(1) var<uniform> evaluator_config: NativeGiMaterialEvaluatorConfig;
 @group(0) @binding(2) var<storage, read_write> evaluations: array<NativeGiMaterialEvaluationRecord>;
+@group(0) @binding(3) var<uniform> native_camera_view: NativeIncidentCameraView;
 
 @group(1) @binding(0) var<storage, read> material_headers: array<PrismMaterialHeader>;
 @group(1) @binding(1) var<storage, read> material_parameters: array<u32>;
@@ -711,13 +728,36 @@ const NATIVE_SHADOW_MATRIX_WORDS_PER_LAYER: u32 = 16u;
 const NATIVE_SHADOW_BLOCK_WORDS: u32 = 16u + 308u + 608u;
 const NATIVE_SHADOW_MATRIX_COUNT: u32 = 38u;
 // Word offsets inside the `308`-word uniform block (`shadow/composite.rs`
-// `ShadowUniforms`): a `16`-byte header, then `16` cascade, `8` spot, `8` area
-// and `6` point slots of eight words each. Only the spot and point bands are
-// consumed here; the directional band is the composite's.
+// `ShadowUniforms`): a `4`-word header, then `16` cascade, `8` spot, `8` area
+// and `6` point slots of eight words each. All three consumed bands — cascade,
+// spot, point — read the same words the composite reads, so an occluder cannot
+// shadow the primary frame and spare the indirect term at the same point.
+const NATIVE_SHADOW_WORD_DIRECTIONAL_COUNT: u32 = 0u;
+const NATIVE_SHADOW_WORD_CASCADE_COUNT: u32 = 1u;
 const NATIVE_SHADOW_WORD_RESOLUTION: u32 = 2u;
 const NATIVE_SHADOW_WORD_FLAGS: u32 = 3u;
+// First cascade slot. The directional count and the cascade count are the two
+// words in front of the sixteen slots (`SHADOW_CASCADE_SLOTS`).
+const NATIVE_SHADOW_WORD_CASCADES: u32 = 4u;
 const NATIVE_SHADOW_WORD_SPOTS: u32 = 132u;
 const NATIVE_SHADOW_WORD_POINTS: u32 = 260u;
+// One cascade set is one directional light's chain: `CASCADE_COUNT` slots, so a
+// light's first slot is `light_index * 4`. The composite's `shadow_visibility`
+// spells that as the literal `light_index * 4u` rather than as `CASCADE_COUNT`,
+// and the two sides are pinned against `SHADOW_CASCADE_SLOTS` in
+// `text/unit/gi_hit_shadow_mirror.rs`.
+const NATIVE_SHADOW_CASCADES_PER_SET: u32 = 4u;
+const NATIVE_SHADOW_CASCADE_CAPACITY: u32 = 16u;
+// `ShadowCascadeSlot` word offsets: near split, far split, texel size, depth
+// bias, normal bias, enabled, first layer, pad. The selection reads `split_far`
+// and `enabled`, the sample reads the biases and `layer_base`; `split_near` and
+// `texel_world_size` are the producer's business in both lanes.
+const NATIVE_SHADOW_CASCADE_SPLIT_FAR: u32 = 1u;
+const NATIVE_SHADOW_CASCADE_DEPTH_BIAS: u32 = 3u;
+const NATIVE_SHADOW_CASCADE_NORMAL_BIAS: u32 = 4u;
+const NATIVE_SHADOW_CASCADE_ENABLED: u32 = 5u;
+const NATIVE_SHADOW_CASCADE_LAYER_BASE: u32 = 6u;
+const NATIVE_SHADOW_CASCADE_SLOT_WORDS: u32 = 8u;
 const NATIVE_SHADOW_SPOT_CAPACITY: u32 = 8u;
 // One cube per frame: the composite publishes at most `SHADOW_POINT_CUBES`
 // point slot, and its band's six rows are future headroom, not scanned here.
@@ -725,7 +765,13 @@ const NATIVE_SHADOW_POINT_CAPACITY: u32 = 1u;
 const NATIVE_SHADOW_SLOT_WORDS: u32 = 8u;
 // The uniform block's own flag bits, spelled like the composite's so a frame
 // that sets `normal offset` moves the receiver the same way in both lanes.
+const NATIVE_SHADOW_FLAG_PCF: u32 = 1u;
 const NATIVE_SHADOW_FLAG_NORMAL_OFFSET: u32 = 2u;
+// Suffix header flag (word 5, `lighting_trace_gpu/incident_lighting.rs`): the
+// frame also published the camera the composite selected its cascades from. The
+// bit is clear whenever the publication carries no camera, which keeps such a
+// frame's suffix word for word what it was before the directional band existed.
+const NATIVE_INCIDENT_FLAG_CAMERA_VIEW: u32 = 2u;
 const NATIVE_SHADOW_SPOT_COUNT_SHIFT: u32 = 12u;
 const NATIVE_SHADOW_SPOT_COUNT_MASK: u32 = 0xfu << 12u;
 const NATIVE_SHADOW_POINT_COUNT_SHIFT: u32 = 16u;
@@ -819,16 +865,20 @@ fn native_incident_lighting_is_valid() -> bool {
     // class which cannot express them is malformed instead of degraded.
     let abi_mode=evaluator_config.lighting_mode;
     // Word 5 is a flags word: bit 0 announces a self-describing shadow block
-    // after the area rows, every other bit is still reserved and must be zero.
-    // The block itself is skipped here; parsing it is the shadow sampler's job,
-    // so a publication that carries one is not rejected for having it.
+    // after the area rows and bit 1 announces that the frame bound the camera
+    // block the cascade band measures from; every other bit is still reserved
+    // and must be zero. Both bits are skipped here — parsing the block and
+    // reading the camera are the shadow sampler's job — so a publication that
+    // carries either is not rejected for having it. Rejecting bit 1 here used to
+    // read as "the whole lighting publication is malformed", which is why the
+    // mask names both bits instead of clearing only bit 0.
     let flags=execution_table[base+5u];
     let block_words=select(0u,932u,(flags&1u)==1u);
     if execution_table[base]!=0x50474931u || dc>1024u || pc>1024u || ac>1024u
         || (mode!=1u && mode!=2u && mode!=3u) || ((mode==3u)!=(ac!=0u))
         || abi_mode!=mode
         || (mode==2u && (dc!=0u || pc!=0u || ac!=0u))
-        || (flags&0xfffffffeu)!=0u || execution_table[base+6u]!=0u || execution_table[base+7u]!=0u
+        || (flags&0xfffffffcu)!=0u || execution_table[base+6u]!=0u || execution_table[base+7u]!=0u
         || words-base<24u+dc*8u+pc*20u+ac*28u+block_words {return false;}
     if execution_table[base+8u]==0u {return false;}
     for(var i=5u;i<24u+dc*8u+pc*20u+ac*28u;i++) {if !finite(native_incident_f32(base+i)) {return false;}}
@@ -1027,7 +1077,17 @@ fn registered_light(lighting: RegisteredLightingContext, index: u32) -> Register
     let base=native_incident_directional_base();
     if index<lighting.directional_count {
         let b=base+index*8u;
-        return RegisteredLight(normalize(native_incident_vec3(b)),native_incident_vec3(b+4u),native_incident_f32(b+3u),1.0);
+        let direction=normalize(native_incident_vec3(b));
+        // The primary frame attenuates this same light with the frame's cascade
+        // band, so a hit point has to see the same occlusion — a receiver the
+        // composite shadows must not keep a bright indirect bounce through it.
+        // The multiplier is scalar and applied to the published illuminance,
+        // like the punctual branch's; `index` is the composite's directional
+        // table index, which is what a cascade set names.
+        let shadow=native_incident_shadow_directional_visibility(
+            index,lighting.world_position,lighting.frame.normal,direction);
+        return RegisteredLight(
+            direction,native_incident_vec3(b+4u)*shadow,native_incident_f32(b+3u),1.0);
     }
     let local=native_incident_selection_punctual(lighting,index-lighting.directional_count);
     if local==NATIVE_INCIDENT_NO_PUNCTUAL {return invalid;}
@@ -1067,6 +1127,11 @@ fn registered_light(lighting: RegisteredLightingContext, index: u32) -> Register
 // same slope-scaled depth bias and the same 3x3 comparison kernel. Any
 // divergence would make a shadow edge visible exactly where the indirect term
 // disagrees with the direct one.
+//
+// The directional band is the composite's `shadow_visibility`: same cascade
+// selection over `split_far`, same `layer_base + cascade` layer, same matrix
+// table index (`light_index * 4 + cascade`, which the producer makes equal to
+// the layer), same y flip, same slope-scaled bias and the same PCF gate.
 //
 // Every rejection returns 1.0 *before* the comparison sampler is touched, so a
 // hit point outside the emitter's cone, range or fit keeps the light it had
@@ -1255,6 +1320,79 @@ fn native_incident_shadow_punctual_visibility(
     return native_incident_shadow_point_visibility(
         light_index,lighting.world_position,lighting.frame.normal,
         light_position,light_range);
+}
+
+// The composite's directional visibility, evaluated at a hit point.
+//
+// `shadow_visibility` in `shadow/composite.rs` picks the *last* enabled cascade
+// whose `split_far` still covers the receiver's distance from the camera (the
+// loop does not break, so the tightest covering cascade wins), projects with the
+// matrix its binding names, biases by the slot's own depth bias and samples the
+// slot's layer. Every branch below is that function's branch, in its order.
+fn native_incident_shadow_directional_visibility(
+    light_index:u32,
+    world_position:vec3<f32>,
+    normal:vec3<f32>,
+    to_light:vec3<f32>,
+) -> f32 {
+    // The block, the camera flag and the light's own band are all refusals that
+    // predate any sampling: a frame without a plan, a frame that could not name
+    // its camera, and an index outside the published directional count all keep
+    // the light at the value it had. The camera bit lives in the publication's
+    // own header (word 5 of the suffix), not in the shadow block's header, so it
+    // is read through `native_incident_base()` and not through the block offset.
+    let block=native_incident_shadow_block_base();
+    if block==INVALID {return 1.0;}
+    if (execution_table[native_incident_base()+5u]&NATIVE_INCIDENT_FLAG_CAMERA_VIEW)==0u {
+        return 1.0;
+    }
+    let cascade_count=native_incident_shadow_uniform_word(NATIVE_SHADOW_WORD_CASCADE_COUNT);
+    if cascade_count==0u {return 1.0;}
+    if light_index>=native_incident_shadow_uniform_word(NATIVE_SHADOW_WORD_DIRECTIONAL_COUNT) {
+        return 1.0;
+    }
+    // The one quantity the composite measures that a hit point cannot infer: the
+    // receiver's distance from the primary frame's camera.
+    let distance=length(world_position-native_camera_view.position);
+    let first=NATIVE_SHADOW_WORD_CASCADES
+        +light_index*NATIVE_SHADOW_CASCADES_PER_SET*NATIVE_SHADOW_CASCADE_SLOT_WORDS;
+    // A set holds `NATIVE_SHADOW_CASCADES_PER_SET` slots, so a publication that
+    // claims more than that is malformed and the surplus slots belong to another
+    // light: reading them would shadow this light with a stranger's cascade.
+    let published=min(cascade_count,NATIVE_SHADOW_CASCADES_PER_SET);
+    var chosen=-1;
+    for (var index=0u;index<published;index+=1u) {
+        let row=first+index*NATIVE_SHADOW_CASCADE_SLOT_WORDS;
+        let enabled=native_incident_shadow_uniform_f32(row+NATIVE_SHADOW_CASCADE_ENABLED);
+        let split_far=native_incident_shadow_uniform_f32(row+NATIVE_SHADOW_CASCADE_SPLIT_FAR);
+        if enabled>0.5&&distance<=split_far {chosen=i32(index);}
+    }
+    if chosen<0 {return 1.0;}
+    let row=first+u32(chosen)*NATIVE_SHADOW_CASCADE_SLOT_WORDS;
+    let offset_position=native_incident_shadow_normal_offset(
+        world_position,normal,
+        native_incident_shadow_uniform_f32(row+NATIVE_SHADOW_CASCADE_NORMAL_BIAS));
+    // The composite indexes the matrix table by `light_index * 4 + cascade` and
+    // the atlas layer by `slot.layer_base + cascade`; the producer writes both
+    // from `index * CASCADE_COUNT + cascade`, so they agree, and both are read
+    // here from the words the composite itself reads.
+    let matrix_index=light_index*NATIVE_SHADOW_CASCADES_PER_SET+u32(chosen);
+    let layer_base=native_incident_shadow_uniform_f32(row+NATIVE_SHADOW_CASCADE_LAYER_BASE);
+    let layer=i32(layer_base)+chosen;
+    if layer<0||layer>=i32(NATIVE_SHADOW_MATRIX_COUNT) {return 1.0;}
+    let uv_depth=native_incident_shadow_project(
+        offset_position,native_incident_shadow_matrix(matrix_index));
+    if any(uv_depth<vec3<f32>(0.0))||any(uv_depth>vec3<f32>(1.0)) {return 1.0;}
+    let depth=uv_depth.z-native_incident_shadow_uniform_f32(row+NATIVE_SHADOW_CASCADE_DEPTH_BIAS)
+        *(1.0+native_incident_shadow_slope(dot(normal,to_light)));
+    // The composite gates every band on the uniform block's PCF flag; the
+    // punctual helpers above predate that gate and always run the 3x3 kernel, so
+    // this branch spells the flag out rather than reusing them blindly.
+    if (native_incident_shadow_uniform_word(NATIVE_SHADOW_WORD_FLAGS)
+        &NATIVE_SHADOW_FLAG_PCF)==0u {
+        return native_incident_shadow_compare(uv_depth.xy,u32(layer),depth);
+    }
+    return native_incident_shadow_pcf(uv_depth.xy,u32(layer),depth);
 }
 
 fn registered_area(lighting: RegisteredLightingContext, index: u32) -> RegisteredArea {

@@ -13,7 +13,7 @@
 //! | 2 | 1 | directional count |
 //! | 3 | 1 | punctual count |
 //! | 4 | 1 | area count |
-//! | 5 | 1 | flags: bit 0 = shadow block present, other bits reserved (zero) |
+//! | 5 | 1 | flags: bit 0 = shadow block present, bit 1 = camera view present, all other bits reserved (must be zero) |
 //! | 6 | 2 | reserved, always zero |
 //! | 8 | 16 | `NativeStylizedParams` |
 //! | 24 | 8 each | `LightingDirectionalInput` |
@@ -75,8 +75,28 @@ const _: () = assert!(PUNCTUAL_WORDS == 20);
 pub(super) const FLAGS_WORD: usize = 5;
 /// Header `flags` bit: the shadow block follows the area rows.
 pub(super) const FLAGS_SHADOW_BLOCK: u32 = 1;
-/// Every `flags` bit except [`FLAGS_SHADOW_BLOCK`] is reserved and must be 0.
-pub(super) const FLAGS_RESERVED_MASK: u32 = !FLAGS_SHADOW_BLOCK;
+/// Header `flags` bit: this publication also names the primary frame's camera.
+///
+/// The cascade band's selection measures the receiver's distance from that
+/// camera, so a publication that cannot prove it keeps the bit clear and the
+/// evaluator refuses the directional band instead of guessing a position. A
+/// frame that publishes no camera therefore writes the same words it wrote
+/// before the directional band existed.
+///
+/// The flag bits are the whole contract: `bit 0` = the shadow block follows,
+/// `bit 1` = a camera view is bound (`group 0`, `binding 3`), every other bit is
+/// reserved and a publication that sets one is rejected as a version mismatch
+/// by [`read_shadow_block`]. The pairing is honest by construction — the only
+/// writer is [`IncidentLighting::append_with_shadow`], whose `camera` argument
+/// is what sets this bit, and the caller passes the same
+/// `NativeGiMaterialEvaluatorInput::camera_view` that chooses the bound buffer
+/// (see `prepare`: the buffer and this flag come from one `Option`), so "bit set
+/// but no camera buffer" cannot be published. The reader still refuses the band
+/// before touching the camera when the bit is clear, which is the case that
+/// matters for an older or foreign suffix.
+pub(super) const FLAGS_CAMERA_VIEW: u32 = 2;
+/// Every `flags` bit outside these two is reserved and must be 0.
+pub(super) const FLAGS_RESERVED_MASK: u32 = !(FLAGS_SHADOW_BLOCK | FLAGS_CAMERA_VIEW);
 
 /// `ShadowUniforms` as `u32` words (`SHADOW_UNIFORM_BYTES / 4`).
 pub(super) const SHADOW_UNIFORM_WORDS: usize = SHADOW_UNIFORM_BYTES / 4;
@@ -171,7 +191,8 @@ pub(super) enum ShadowSuffixError {
     },
     /// A matrix element is not finite.
     NonFiniteMatrix { layer: u32 },
-    /// A header `flags` bit outside [`FLAGS_SHADOW_BLOCK`] is set.
+    /// A header `flags` bit outside [`FLAGS_SHADOW_BLOCK`] and
+    /// [`FLAGS_CAMERA_VIEW`] is set.
     ReservedFlags { flags: u32 },
     /// The word at offset 0 is not [`MAGIC`].
     Magic { found: u32 },
@@ -667,7 +688,7 @@ impl<'a> NativeGiIncidentLighting<'a> {
     }
 
     pub(super) fn append(self, packed: &mut Vec<u32>) -> Result<(), TraceGpuError> {
-        self.append_with_shadow(packed, None)
+        self.append_with_shadow(packed, None, false)
     }
 
     /// Appends the suffix, optionally followed by this frame's shadow block.
@@ -677,10 +698,15 @@ impl<'a> NativeGiIncidentLighting<'a> {
     /// bit and appends the self-describing block, whose tables are validated
     /// before a single word reaches `packed` — a refused shadow publication
     /// leaves the execution table exactly as it was.
+    ///
+    /// `camera` sets flag bit 1 and only has meaning with a block: the block's
+    /// cascade band selects by distance from the camera the composite used, and
+    /// the evaluator refuses the band when this bit is clear.
     pub(super) fn append_with_shadow(
         self,
         packed: &mut Vec<u32>,
         shadow: Option<&ShadowPublication<'_>>,
+        camera: bool,
     ) -> Result<(), TraceGpuError> {
         if let Some(shadow) = shadow {
             shadow.validate()?;
@@ -705,11 +731,12 @@ impl<'a> NativeGiIncidentLighting<'a> {
             directionals.len() as u32,
             punctuals.len() as u32,
             areas.len() as u32,
-            if shadow.is_some() {
-                FLAGS_SHADOW_BLOCK
-            } else {
-                0
-            },
+            (if shadow.is_some() { FLAGS_SHADOW_BLOCK } else { 0 })
+                | (if shadow.is_some() && camera {
+                    FLAGS_CAMERA_VIEW
+                } else {
+                    0
+                }),
             0,
             0,
         ]);

@@ -757,7 +757,8 @@ pub(crate) fn execute_frame<I>(
         lighting_plan_pass.filter(|pass| pass.run_gi).map(|pass| {
             let evaluator = evaluator
                 .with_scene_lighting(&inputs)
-                .with_lobe_sample_budget(pass.lobe_sample_budget);
+                .with_lobe_sample_budget(pass.lobe_sample_budget)
+                .with_camera_view(pass.camera_view);
             // The atlas is published in the same frame graph before the trace
             // (see `frame.rs`), so a hit point can be tested against the map the
             // composite is about to sample. A frame with no live map keeps the

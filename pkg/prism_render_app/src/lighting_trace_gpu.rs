@@ -985,12 +985,24 @@ pub struct NativeGiMaterialEvaluatorInput<'a> {
     /// Native shading-quality budget consumed by the linked BRDF evaluator.
     /// The evaluator uses the same uniform block as the composite pass.
     pub lobe_sample_budget: Option<TraceGraphBuffer>,
+    /// The primary frame's camera block (`GpuCameraView`, `16` bytes), the only
+    /// input the cascade band cannot read out of the suffix.
+    ///
+    /// A cascade is a shell around the camera, and the composite selects one by
+    /// `length(world_position - camera_position)`, so a hit point reproduces the
+    /// choice only with the composite's own block — the same `BufferId` the
+    /// composite pass binds, never a re-derived position. `None` (the default)
+    /// leaves the suffix camera flag clear, and the directional band refuses
+    /// before reading anything, which is what keeps such a frame bit-identical.
+    pub camera_view: Option<rhi::BufferId>,
     /// This frame's shadow tables, published in the execution suffix so a hit
     /// point can be tested against the same atlas the composite samples.
     ///
-    /// `None` keeps the historical suffix word for word; nothing reads the
-    /// block yet, so the flag it sets is an ABI promise rather than a shading
-    /// change.
+    /// `None` keeps the historical suffix word for word. When a plan is
+    /// published, the shadow bands in the block are read by
+    /// `native_incident_shadow_punctual_visibility` (spot/cube) and by
+    /// `native_incident_shadow_directional_visibility` (cascades, which also
+    /// need [`Self::camera_view`]).
     pub frame_shadow: Option<crate::shadow::ShadowFramePlan>,
     /// This frame's shadow atlas, viewed as one layer per caster face/slot.
     ///
@@ -1068,6 +1080,7 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
             vt,
             direct_textures: None,
             lobe_sample_budget: None,
+            camera_view: None,
             frame_shadow: None,
             shadow_atlas: None,
             shadow_sampler: None,
@@ -1113,6 +1126,22 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
             id: buffer,
             size_bytes: 8 * core::mem::size_of::<u32>() as u64,
         });
+        self
+    }
+
+    /// Binds the primary frame's camera for the directional cascade band.
+    ///
+    /// Pass `LightingGpuPass::camera_view`: the cascade band has to measure from
+    /// the exact block the composite pass samples, and a position re-derived
+    /// anywhere else would be a second implementation of the frame's camera.
+    /// The buffer is `GpuCameraView` (`position` at offset 0, `16` bytes).
+    ///
+    /// Omitting this keeps the directional band refusing, so a caller that
+    /// cannot prove the camera (or a capture replayed without one) keeps the
+    /// light it had rather than sampling a cascade around the world origin.
+    #[must_use]
+    pub fn with_camera_view(mut self, buffer: rhi::BufferId) -> Self {
+        self.camera_view = Some(buffer);
         self
     }
 
@@ -2556,6 +2585,8 @@ pub struct LightingTraceGpu {
     evaluator_dummy_vt_page_table: rhi::BufferId,
     evaluator_dummy_vt_config: rhi::BufferId,
     evaluator_dummy_light_tree: rhi::BufferId,
+    /// Zeroed 16-byte `GpuCameraView` bound when the frame names no camera.
+    evaluator_dummy_camera_view: rhi::BufferId,
     /// Whether the evaluator's pipeline layout carries the light-tree binding.
     ///
     /// The tree costs a ninth storage buffer against a portable floor of eight,
@@ -2753,6 +2784,23 @@ impl LightingTraceGpu {
                         ty: rhi::BufferBindingType::Storage { read_only: false },
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // The primary frame's camera (`GpuCameraView`, 16 bytes), the
+                // one input the cascade band cannot derive from the suffix: the
+                // composite selects a cascade by the receiver's distance from
+                // this exact position. It is not an optional binding because
+                // the pipeline layout is fixed at device creation; a frame with
+                // no camera binds the zero block and leaves the suffix flag
+                // clear, which is what makes the band refuse.
+                rhi::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: rhi::ShaderStages::COMPUTE,
+                    ty: rhi::BindingType::Buffer {
+                        ty: rhi::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: Some(crate::lighting_gpu::CAMERA_VIEW_BYTES),
                     },
                     count: None,
                 },
@@ -2997,6 +3045,12 @@ impl LightingTraceGpu {
         // select_capacity 0, which is exactly the documented inert header.
         let evaluator_dummy_light_tree =
             device.create_buffer(&rhi::BufferDescriptor::new(16, rhi::BufferUsages::STORAGE));
+        // The camera slot is unconditional because the evaluator's group-0
+        // layout is fixed at device creation, but a frame that publishes no
+        // camera leaves the suffix flag clear and the cascade band refuses
+        // before these zeros are measured.
+        let evaluator_dummy_camera_view =
+            device.create_buffer(&rhi::BufferDescriptor::new(16, rhi::BufferUsages::UNIFORM));
         let evaluator_dummy_vt_atlas = device.create_texture(&rhi::TextureDescriptor {
             label: Some("native-gi-evaluator-disabled-vt-atlas".into()),
             size: rhi::Extent3d {
@@ -3167,6 +3221,7 @@ impl LightingTraceGpu {
             evaluator_dummy_vt_page_table,
             evaluator_dummy_vt_config,
             evaluator_dummy_light_tree,
+            evaluator_dummy_camera_view,
             evaluator_light_tree_admitted: light_tree_admitted,
             evaluator_dummy_vt_atlas,
             evaluator_dummy_vt_atlas_view,
@@ -3534,6 +3589,7 @@ impl LightingTraceGpu {
                         evaluator.incident_lighting.append_with_shadow(
                             &mut self.packed_execution_table,
                             Some(&publication),
+                            evaluator.camera_view.is_some(),
                         )?;
                     }
                     None => evaluator
@@ -3760,7 +3816,19 @@ impl LightingTraceGpu {
             let lobe_sample_budget = evaluator
                 .lobe_sample_budget
                 .expect("native evaluator requires the lighting lobe budget");
-            let buffers = [output, config, evaluations, lobe_sample_budget.id];
+            // Slot 3 is the composite's own camera block: the cascade band
+            // measures from it, and a frame without one binds the zeroed dummy
+            // with the suffix camera flag clear (so the band refuses).
+            let camera_view = evaluator
+                .camera_view
+                .unwrap_or(self.evaluator_dummy_camera_view);
+            let buffers = [
+                output,
+                config,
+                evaluations,
+                camera_view,
+                lobe_sample_budget.id,
+            ];
             let sizes = [
                 output_size_bytes,
                 (NATIVE_GI_MATERIAL_EVALUATOR_CONFIG_WORDS * 4) as u64,
@@ -3768,6 +3836,7 @@ impl LightingTraceGpu {
                     .evaluations
                     .expect("evaluation buffer was ensured")
                     .capacity_bytes,
+                crate::lighting_gpu::CAMERA_VIEW_BYTES,
                 lobe_sample_budget.size_bytes,
             ];
             let group =
@@ -4272,17 +4341,22 @@ impl LightingTraceGpu {
 
     fn create_evaluator_bind_group(
         &self,
-        buffers: [rhi::BufferId; 4],
-        sizes: [u64; 4],
+        buffers: [rhi::BufferId; 5],
+        sizes: [u64; 5],
     ) -> rhi::BindGroupId {
-        let mut entries = buffers
+        // Slots 0..=2 keep the trace hits, the config and the evaluation records
+        // at their historical bindings; slot 3 is the frame's camera block and
+        // slot 4 the lobe budget, which the layout places at binding 6.
+        let entries = buffers
             .iter()
             .copied()
             .zip(sizes)
-            .take(3)
             .enumerate()
-            .map(|(binding, (buffer, size))| rhi::BindGroupEntry {
-                binding: binding as u32,
+            .map(|(index, (buffer, size))| rhi::BindGroupEntry {
+                binding: match index {
+                    0..=3 => index as u32,
+                    _ => 6,
+                },
                 resource: rhi::BindingResource::Buffer {
                     buffer,
                     offset: 0,
@@ -4290,14 +4364,6 @@ impl LightingTraceGpu {
                 },
             })
             .collect::<Vec<_>>();
-        entries.push(rhi::BindGroupEntry {
-            binding: 6,
-            resource: rhi::BindingResource::Buffer {
-                buffer: buffers[3],
-                offset: 0,
-                size: Some(sizes[3]),
-            },
-        });
         self.device.create_bind_group(&rhi::BindGroupDescriptor {
             label: Some("native-gi-material-evaluator-bind-group".into()),
             layout: Some(self.evaluator_layout),
@@ -4531,6 +4597,7 @@ impl Drop for LightingTraceGpu {
             self.evaluator_dummy_vt_page_table,
             self.evaluator_dummy_vt_config,
             self.evaluator_dummy_light_tree,
+            self.evaluator_dummy_camera_view,
         ];
         let (texture, view, sampler) = (
             self.evaluator_dummy_vt_atlas,
@@ -5760,6 +5827,7 @@ mod tests {
                 id: lobe_sample_budget,
                 size_bytes: 32,
             }),
+            camera_view: None,
         frame_shadow: None,
         shadow_atlas: None,
         shadow_sampler: None,
@@ -5884,6 +5952,7 @@ mod tests {
                 id: rhi::BufferId::from_parts(0, 0),
                 size_bytes: 32,
             }),
+            camera_view: None,
         frame_shadow: None,
         shadow_atlas: None,
         shadow_sampler: None,
@@ -6827,6 +6896,7 @@ mod tests {
             vt: Some(NativeGiMaterialEvaluatorVtInput::from_lease(&lease)),
             direct_textures: None,
             lobe_sample_budget: None,
+            camera_view: None,
         frame_shadow: None,
         shadow_atlas: None,
         shadow_sampler: None,
@@ -7727,6 +7797,7 @@ mod tests {
                 id: lobe_sample_budget,
                 size_bytes: 32,
             }),
+            camera_view: None,
         frame_shadow: None,
         shadow_atlas: None,
         shadow_sampler: None,
@@ -9477,7 +9548,7 @@ mod shadow_suffix_tests {
             .expect("the empty analytic publication is valid");
         let mut shadowed = Vec::new();
         NativeGiIncidentLighting::Analytic(&inputs)
-            .append_with_shadow(&mut shadowed, Some(&publication))
+            .append_with_shadow(&mut shadowed, Some(&publication), false)
             .expect("an active plan publishes a valid block");
 
         let rows = super::incident_lighting::suffix_words(0, 0, 0);

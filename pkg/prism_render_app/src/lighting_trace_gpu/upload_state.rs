@@ -34,7 +34,10 @@ pub(super) struct TraceUploadState {
     pub(super) retired_material_candidate_bind_groups: Vec<rhi::BindGroupId>,
     pub(super) evaluator_config: Option<ResidentBuffer>,
     pub(super) evaluations: Option<ResidentBuffer>,
-    pub(super) evaluator_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 4], [u64; 4])>,
+    // Slot 3 is the frame's camera block (binding 3) and slot 4 the lobe
+    // budget (binding 6): the camera is part of the cache key because a frame
+    // that publishes a different camera must not reuse the group.
+    pub(super) evaluator_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 5], [u64; 5])>,
     pub(super) retired_evaluator_bind_groups: Vec<rhi::BindGroupId>,
     pub(super) evaluator_vt_bind_group: Option<(
         rhi::BindGroupId,
