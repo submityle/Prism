@@ -123,6 +123,8 @@ const PUBLISH_MANIFEST_VERSION: u32 = 1;
 /// artefacts, and the directory is swapped in with a single `rename`. Two files
 /// in a shared directory can never be made atomic, so the package carries its
 /// own consistency instead of asking readers to poll two names.
+/// Manifest member that carries the per-resource cost table.
+const LAYERED_COSTS_FIELD: &str = "layered_costs";
 /// Action key that opens the package in the configured publish directory.
 pub(crate) const OPEN_PACKAGE_KEY: &str = "material:package:open";
 /// Prefix for [`OPEN_PACKAGE_KEY`] with an explicit directory.
@@ -161,7 +163,7 @@ const EXTERIOR_IOR_MIN: f32 = 1.0;
 const EXTERIOR_STEP_SCALE: f32 = 10_000.0;
 const ABSORPTION_CHANNELS: [(&str, usize); 3] = [("r", 0), ("g", 1), ("b", 2)];
 /// Layered transport resources rendered as per-resource cost rows.
-const LAYERED_COST_RESOURCES: [(&str, CompileResource); 5] = [
+pub(crate) const LAYERED_COST_RESOURCES: [(&str, CompileResource); 5] = [
     ("operations", CompileResource::LayeredTransportOperations),
     ("nodes", CompileResource::LayeredTransportNodes),
     ("scopes", CompileResource::LayeredTransportScopes),
@@ -728,8 +730,19 @@ impl MaterialLayerStackPanel {
             (None, _) => "hash not recorded".to_owned(),
         };
         self.status = format!(
-            "opened package {} rev {} ({verdict})",
-            package.material, package.revision
+            "opened package {} rev {} ({verdict}; recorded costs: {})",
+            package.material,
+            package.revision,
+            if package.recorded_costs.is_empty() {
+                "none".to_owned()
+            } else {
+                package
+                    .recorded_costs
+                    .iter()
+                    .map(|(label, _)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
         );
         Ok(package)
     }
@@ -3425,6 +3438,14 @@ pub struct MaterialPublishedPackage {
     pub program_hash: Option<u64>,
     /// Byte length the manifest claims for `stack.xml`.
     pub xml_bytes: usize,
+    /// `layered_costs` members, in manifest order, as `(label, raw JSON)`.
+    ///
+    /// Each value is the manifest's own text for that resource: the writer emits
+    /// an object per cost (`observation`, `value`, `budget`, `limit`), so this
+    /// keeps the raw fragment instead of flattening it. The point is to tell a
+    /// reader *which* resources the package charged without re-deriving them;
+    /// the numbers themselves are still the manifest's claim, not a measurement.
+    pub recorded_costs: Vec<(String, String)>,
 }
 
 /// Reads `<dir>/publish.json` and cross-checks it against `<dir>/stack.xml`.
@@ -3505,6 +3526,14 @@ pub fn read_published_package(dir: &Path) -> Result<MaterialPublishedPackage, St
         decision: field("decision")?.to_owned(),
         program_hash,
         xml_bytes: declared_bytes,
+        recorded_costs: fields
+            .iter()
+            .filter_map(|(name, value)| {
+                name.strip_prefix(LAYERED_COSTS_FIELD)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .map(|label| (label.to_owned(), value.clone()))
+            })
+            .collect(),
     })
 }
 
@@ -3550,6 +3579,71 @@ fn parse_manifest_fields(text: &str) -> Result<Vec<(String, String)>, String> {
         expect_json_byte(bytes, &mut index, b':', "a field separator")?;
         skip_json_space(bytes, &mut index);
         match bytes.get(index) {
+            Some(b'{') if key == LAYERED_COSTS_FIELD => {
+                skip_json_space(bytes, &mut index);
+                expect_json_byte(bytes, &mut index, b'{', "the cost object")?;
+                loop {
+                    skip_json_space(bytes, &mut index);
+                    match bytes.get(index) {
+                        Some(b'}') => {
+                            index += 1;
+                            break;
+                        }
+                        Some(b',') => {
+                            index += 1;
+                            continue;
+                        }
+                        Some(b'"') => {
+                            let label = read_json_string(bytes, &mut index)?;
+                            skip_json_space(bytes, &mut index);
+                            expect_json_byte(bytes, &mut index, b':', "a field separator")?;
+                            skip_json_space(bytes, &mut index);
+                            match bytes.get(index) {
+                                Some(b'{') => {
+                                    let start = index;
+                                    skip_json_nested(bytes, &mut index, b'{', b'}')?;
+                                    fields.push((
+                                        format!("{LAYERED_COSTS_FIELD}.{label}"),
+                                        text[start..index].to_owned(),
+                                    ));
+                                }
+                                Some(b'[') => {
+                                    let start = index;
+                                    skip_json_nested(bytes, &mut index, b'[', b']')?;
+                                    fields.push((
+                                        format!("{LAYERED_COSTS_FIELD}.{label}"),
+                                        text[start..index].to_owned(),
+                                    ));
+                                }
+                                Some(b'"') => {
+                                    let value = read_json_string(bytes, &mut index)?;
+                                    fields.push((format!("{LAYERED_COSTS_FIELD}.{label}"), value));
+                                }
+                                Some(_) => {
+                                    let start = index;
+                                    while let Some(byte) = bytes.get(index) {
+                                        if matches!(byte, b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r')
+                                        {
+                                            break;
+                                        }
+                                        index += 1;
+                                    }
+                                    fields
+                                        .push((format!("{LAYERED_COSTS_FIELD}.{label}"), text[start..index].to_owned()));
+                                }
+                                None => return Err("a cost value is missing".to_owned()),
+                            }
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "expected a cost label at byte {index}, found '{}'",
+                                *other as char
+                            ));
+                        }
+                        None => return Err("the cost object is not closed".to_owned()),
+                    }
+                }
+            }
             Some(b'{') => skip_json_nested(bytes, &mut index, b'{', b'}')?,
             Some(b'[') => skip_json_nested(bytes, &mut index, b'[', b']')?,
             Some(b'"') => {

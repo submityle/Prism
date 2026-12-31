@@ -3355,6 +3355,22 @@ fn material_panel_opens_the_package_it_published() {
     assert_eq!(summary.medium_model, "absorption_only");
     assert_eq!(summary.program_hash, Some(expected_hash));
     assert_eq!(summary.xml_bytes, expected_bytes);
+    // The recorded cost table is the manifest's own five resources, in order.
+    assert_eq!(
+        summary
+            .recorded_costs
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>(),
+        super::material_panel::LAYERED_COST_RESOURCES
+            .iter()
+            .map(|(label, _)| *label)
+            .collect::<Vec<_>>()
+    );
+    assert!(summary
+        .recorded_costs
+        .iter()
+        .all(|(_, raw)| raw.starts_with('{')));
 
     // A fresh panel opens the package and re-derives the recorded hash.
     let mut fresh = smooth_panel_with_white_provider();
@@ -3364,7 +3380,15 @@ fn material_panel_opens_the_package_it_published() {
         .unwrap();
     assert_eq!(
         fresh.status(),
-        "opened package smooth rev 0 (hash ok)"
+        format!(
+            "opened package smooth rev 0 (hash ok; recorded costs: {})",
+            summary
+                .recorded_costs
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     );
     assert_eq!(fresh.workbench().revision(), 0);
     assert!(!fresh.fenced());
@@ -3453,10 +3477,19 @@ fn material_panel_reads_a_reformatted_manifest_without_trusting_layout() {
         "\"layered_costs\": { \"revision\": 7, \"material\": \"shadow\",",
     );
     fs::write(&manifest_path, &shadowed).expect("nest a shadowing field");
-    let summary = read_published_package(&package).expect("nested members are skipped");
-    assert_eq!(summary, baseline);
+    let summary = read_published_package(&package).expect("nested members are recorded, not flattened");
     assert_eq!(summary.revision, 0);
     assert_eq!(summary.material, "smooth");
+    // The injected members are namespaced under the cost table, so they appear
+    // as recorded costs and never as top-level fields.
+    assert!(summary
+        .recorded_costs
+        .iter()
+        .any(|(label, value)| label == "revision" && value == "7"));
+    assert!(summary
+        .recorded_costs
+        .iter()
+        .any(|(label, value)| label == "material" && value == "shadow"));
 
     // A truncated manifest is an error, not a partial package.
     let truncated = compact.trim_end_matches('}').trim_end_matches(' ').to_owned();
