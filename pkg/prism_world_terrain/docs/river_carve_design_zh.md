@@ -497,3 +497,145 @@ $ cargo clippy -p prism_world_terrain --features mesh --offline
 4. 级别只缩放深度，不改宽度、流量、弯曲度；汇流点判定与 Strahler 编号仍由调用方给，本层只吃整数。
 5. `RIVER_CARVE_VERSION` 1 → 2 仅因为 `CarveLedger` 多了两个字段（指纹覆盖它们）；`face_seam.rs`
    **零改动**（只读复用），它既有的 20 项测试逐项未变。
+
+## 10. 跨 LOD 跨面重投影（v3）
+
+§9.7 的第 1 条边界是「只支持同 level、同间距」。本切片把这条边界收掉：一条 reach 可以**在 LOD A 的
+面上授权、投影到 LOD B 的邻面**（A ≠ B、间距不同，`|Δlevel| ≤ CARVE_CROSS_LOD_MAX_DELTA`）。
+
+### 10.1 一条规则、一个实现：先搬到共同细格，再量化
+
+记源点数自己的格架 `Ss`（由 `CarveFacePoint::level` 决定，`None` 表示「就是 store 的格架」），
+目标格架 `St`（store 的 `face_side`），共同细格 `F = max(Ss, St)`。两个比例
+`source_per_fine = F / Ss`、`fine_per_target = F / St` **都是 2 的幂**，故乘除全是精确整数。
+
+- 沿棱方向：`along_fine = along * source_per_fine` → `SeamParam::from_lattice(along_fine, F)`
+  （30 位定点，`from_lattice` 本身就要求精确落格）→ 既有 `FaceSeamNeighbor::map_param`（棱对合与
+  `reversed`）→ **`quantize_param(param, St)` = round-half-up**：`bits = 30 − log2(St)`、
+  `half = (1 << bits) >> 1`、`(raw + half) >> bits`。
+- 跨棱方向：`across` 以**源格**计（`|index − source_edge.constant_index(Ss)|`），先
+  `across_fine = across * source_per_fine`，再 `(across_fine + fine_per_target / 2) / fine_per_target`，
+  最后按 `edge.constant_index(St)` 镜像（`St − across`）。
+- 两个方向用**同一个** half-up 方向，所以「沿棱进位、跨棱也进位」，不会出现一侧进位一侧截断的偏置。
+
+为什么不用 `SeamParam::to_lattice`：它**不取整**（`raw % step != 0` 即 `ParamNotRepresentable`），
+那是「精确映射」的正确语义，但跨 LOD 时源格点天然落不进目标格点，必须显式取整。取整规则写死为
+half-up，误差才是 §10.3 那个上界（截断会系统偏一侧，且让上界变成一格而不是半格）。
+
+同 LOD（`Ss == St == F`）时两个比例都是 1，`quantize_param` 退化为恒等，与
+`from_lattice → map_param → to_lattice` 逐位同值——**旧路径是新实现的特例**，不是第二条代码路径。
+`the_equal_level_path_is_the_seam_weld_at_every_level` 在 L2/L3 两个 level、4 条棱、
+1156 + 16900 = 18056 个点上逐位比对 `project_seam_index`（v2 入口）与 `project_seam_index_at_lod`
+（v3 入口）。侧位翻转也复用同一处（`edge.constant_index` 的镜像分支），跨 LOD 分支没有复制第二份。
+
+### 10.2 细分与聚合是同一条规则：整数 Bresenham 走格
+
+`lattice_walk(from, to, visit)`：整数 Bresenham（`dx = |Δx|`、`dy = −|Δy|`、`err = dx + dy`、
+`e2 = 2·err`，`u32` 差分），**排除起点、包含终点**，步数恰为 `max(|Δx|, |Δy|)`。
+
+- 目标更**细**（`St > Ss`）：一条源段落到多个目标格，逐个补全（细分）。
+- 目标更**粗**（`St < Ss`）：先按 10.1 聚合两个端点，再从聚合后的端点走格——因此「短于一个目标格的
+  段」仍然**推进一格**，不会因为两端取整到同一格而丢段。
+- 走格只在 `source_segments != target_segments` 时插入（`refined` 标志），同 LOD 批次与 v2 逐位相同。
+
+确定性来源：纯整数差分、无浮点、无 tick、无哈希迭代序；比例是 2 的幂；half-up 的进位方向固定；
+折线有向（方向敏感，反序得反序折线）。两遍同批 `fingerprint()`/ledger/写盘逐位相同
+（`two_passes_of_a_cross_lod_batch_are_bit_identical`）。
+
+### 10.3 往返误差：更细方向恒等，更粗方向 ≤ 半个目标格
+
+**定理**：A→B→A 往返，若 B 不粗于 A（`St ≥ Ss`）⇒ **逐位恒等**（误差 0）；若 B 更粗
+⇒ 每轴误差 ≤ `F / (2·St)` 个源格 = **半个目标格**。
+
+证明要点：信息只在 10.1 的两处 half-up 除法上丢失，每次丢 ≤ 半个目标格；更细方向上比例是 1（`St ≥ Ss`
+时 `fine_per_target == 1`，源点本就是目标格点或直接落格），不经过量化。
+
+**为什么不是恒等**：目标格架是源格架的子集（更粗时），两个不同的源格点会落到同一个目标格，
+回程无法区分——这是格架分辨率导致的信息丢失，不是实现缺陷。half-up 的作用是让丢失量有界、
+偏置为零、可逐点断言。
+
+逐点实测（`a_cross_lod_round_trip_stays_within_half_a_target_cell`，4 条棱、**断言上界可达**）：
+
+| 往返 | 声明上界 | 实测最大偏离 | 点数 |
+| --- | --- | --- | --- |
+| L2 → L3 → L2 | 0（源格 1000 mm） | 0 | 4 × 289 = 1156 |
+| L3 → L2 → L3 | 2 个 L3 格 = 500 mm | 2 | 4 × 4225 = 16900 |
+| L2 → L2、L3 → L3 | 0 | 0 | 各 1156 / 16900 |
+
+### 10.4 LOD 差进预算与错误（仍 fail-closed）
+
+- 常量 `CARVE_CROSS_LOD_MAX_DELTA = 4`：一个 LOD 沿面边 ×4，4 级即 256×；更大的差视为调用方错误。
+- `CarveError::CrossLodOutOfRange { source_level, target_level }`：`|Δlevel| > 4`，以及 level > 15
+  （`face_segments(level) = 4^level` 超出 30 位参数，无法表示）。两者共用同一变体，`Display` 按
+  `source_level == target_level` 分臂给出「无法用 30 位索引该 LOD」与「LOD 差超出 4 级」两条消息。
+- `CarveError::CrossLodLimit { points, limit }`：`CarveLimits::max_cross_lod_points`，
+  `CarveLimits::new` 置 **0**（默认拒绝跨 LOD，opt-in），`with_cross_lod_points(n)` 放开。
+- 顺序（全部在**任何重投影之前**）：逐点 `face_segments(level)` 与 LOD 差校验 → `max_cross_face_points`
+  → `segments > FACE_SEAM_PARAM_ONE` → `refined_bound` 求和 → `max_cross_lod_points` → 逐 reach 计
+  work/bytes（只有含跨 LOD 点的 reach 才按放大后的点数加计，同 LOD 批次的账目一字未动）。
+- `refined_bound(reach, target_segments) = 1 + Σ段 (2·ceil((|Δx|+|Δy|) · St / F) + 3)` 是走格点数的
+  **上界**（`max(|Δx|,|Δy|) ≤ |Δx|+|Δy|`），不是估计。实测 L2 三点 reach `[4,8],[5,8],[8,8]` 到 L3：
+  3 点放大到上界 **39**；limit 38 拒（`CrossLodLimit{points: 39, limit: 38}`，`dump_samples` 逐位不变），
+  limit 39 准入。拒绝优先于缺陷：同一批既有「超预算」又有「越界索引」时报预算（先算账、后投影）。
+
+### 10.5 一条 reach 仍是一条河
+
+投影后仍只产出一个 `CarveReach`；相邻重复目标格去重（`previous == Some(index) => continue`）；
+投影后不足 2 点即跳过（不写样本、`cross_face_reaches` 不加）。实测：L3 授权 `[4,4],[5,4]` 两点都落到
+粗格 1 ⇒ `cross_face_reaches == 0`、`plan.is_empty()`、store 逐位不变；跨面往返 5 点 reach
+⇒ `cross_face_reaches == 1`，且它与「同 level + 同样走格点」的对照写出**逐位相同**的 `i16` 样本。
+
+### 10.6 相邻 LOD 的河床连续性（精确，不是有界）
+
+同一重力段的三种授权写法：细授权 `[8,32] → [40,32]`（可表示，投影 = 粗 `[2,8] → [10,8]`）与
+`[10,32] → [42,32]`（半格进位，投影 = 粗 `[3,8] → [11,8]`，整体右移一格）。
+
+- 可表示时：`applied_mm` 逐位相等，提交后全部样本 `i16` 逐位相等。
+- 半格进位时：整条切割线**恰好**平移一格，于是
+  `height(x+1, z) == height(x, z) + 400`（基态在 x 方向每格升 400 mm）对**全部** 17 × 17 个样本成立；
+  `stations` / `corridor_points` / `applied_mm` 与粗授权逐字段相等。
+- 结论：LOD 切换在河床上引入的是**一个目标格的位移**（其高度差恰为基态坡度一格），不是采样误差累积。
+
+### 10.7 v3 的验证证据
+
+- 新增 `text/unit/river_carve_cross_lod_tests.rs`（934 行 / 14 项，`#[path]` 挂载）；
+  `src/river_carve.rs` 1929 → 2424 行（+535 / −40）；`src/lib.rs` +5 / −1。
+- `cargo test -p prism_world_terrain --features mesh --offline`：lib **504** + 2/6/3/6 = **521 passed**
+  （v2 为 507，+14）；`--offline`（默认 features）：lib **500** + 17 = **517 passed**（v2 为 503，+14）。
+- `cargo fmt -p prism_world_terrain -- --check` 通过。
+- 既有 19 + 12 项测试**一字未改**（`river_carve_tests.rs` 763 行、`river_carve_face_tests.rs` 626 行
+  行数不变），全部通过。
+- `face_seam.rs` **零改动**（只读复用 `SeamParam` / `FaceEdge` / `FaceSeamNeighbor`）。
+
+### 10.8 多维质量评估（§12）
+
+| 维度 | 结论 |
+| --- | --- |
+| 性能 | 每点 O(1) 定点运算 + 每段 O(max(Δx,Δy)) 走格；无分配（走格用闭包回调，点数上界在预算期已知）。细分会线性放大点数与站点数（`stations` 随折线点数上升），故 10.4 的预算维度必须覆盖它。 |
+| 效果 | 同 LOD 与 v2 逐位相同；跨 LOD 可表示时逐位相同；不可表示时误差 ≤ 半个目标格且上界可达（可断言、非估计）。 |
+| 易用性 | `CarveFacePoint::new`（v2 语义，默认 store 格架）不变，新增 `at_level` 显式标注；`max_cross_lod_points` 默认 0 = 拒绝，调用方显式 opt-in。 |
+| 易维护性 | 只有 `project_seam_axes` 一个映射实现，三条入口（`project_seam_index` / `project_seam_index_at_lod` / 内部）都汇到它；侧位翻转、half-up 量化各一处。 |
+| 易拓展性 | `F` 取共同细格后，任何 `Ss/St` 组合都走同一条规则；`CARVE_CROSS_LOD_MAX_DELTA` 单点可调；走格可替换为其它连续性规则而不动映射。 |
+| 易迭代性 | `RIVER_CARVE_VERSION` 2 → 3 + ledger 三个计数进指纹 ⇒ 任何行为变化都会被两遍指纹测试发现。 |
+| 健壮性 | 全部 `checked_*` / `Result`；越界索引、LOD 差、30 位装不下、预算超限都在第一次投影之前拒绝，store 逐位不变。 |
+| 安全 | `src/` 零 `unsafe`、零 `panic!` / `unwrap` / `expect`（测试在 `text/unit/`）；无浮点参与几何换算。 |
+
+**取舍记录**：
+
+1. 选「共同细格 + half-up」而不是「按目标格重采样折线」——后者要引入插值/浮点，且同 LOD 时就无法与
+   既有 `map_lattice` 逐位对齐。
+2. 选整数 Bresenham 而不是 DDA 有理步进——Bresenham 无分母、无浮点、步数固定，两遍可逐位复现。
+3. 走格**排除起点**：起点由上一段的终点（或首点）给出，避免重复格点；终点必含，否则段尾丢格。
+4. 预算上界用 `|Δx|+|Δy|` 而非 `max`：更松但**严格是上界**，不会在合规输入上误拒（fail-closed 只用
+   在真超限时）。
+5. `CrossLodOutOfRange` 同时承载「差太大」与「30 位装不下」：两者都是「这个 LOD 无法参与重投影」，
+   由 Display 分臂区分，不新增第二个语义相同的变体。
+
+**已知未覆盖项**：
+
+1. 跨棱方向仍是**镜像**而非球面弧长重采样（见 §9.3）——跨 LOD 不改变这一点。
+2. 只支持**一跳**相邻面；`FACE → NEIGHBOR → OTHER`（OTHER 不邻本面）在 OTHER 处拒绝。
+3. `|Δlevel| ≤ 4`、`level ≤ 15` 是本层的硬边界，超出即拒（不是静默降级）。
+4. 走格产出的是 4 连通阶梯，不是平滑曲线；宽度、级别、汇流判定仍由调用方给，LOD 差只作用于重投影。
+5. `CarveFacePoint::level == None` 与显式 `Some(store_level)` 语义相同但走不同分支（前者免去 LOD 校验），
+   两者未做「必须相等」的强制——`None` 是 v2 兼容入口。

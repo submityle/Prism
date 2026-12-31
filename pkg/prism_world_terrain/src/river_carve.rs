@@ -95,7 +95,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::face_seam::{
-    face_seam_neighbor, FaceAxis, FaceEdge, FaceSeamError, FACE_SEAM_PARAM_ONE,
+    face_seam_neighbor, FaceAxis, FaceEdge, FaceSeamError, SeamParam, FACE_SEAM_PARAM_ONE,
 };
 use crate::heightfield_edit::{
     HeightEditCommit, HeightEditError, HeightEditInvalidation, HeightEditLattice, HeightEditLimits,
@@ -106,8 +106,19 @@ use crate::{CubeFace, TileEdge, TileError, TileKey};
 /// Revision of the carve, ledger and write-back contract.
 ///
 /// Version `2` adds cross-face reach reprojection and confluence order scaling;
-/// both are folded into [`CarvePlan::fingerprint`].
-pub const RIVER_CARVE_VERSION: u32 = 2;
+/// version `3` adds cross-LOD reprojection, the refinement it inserts and the
+/// per-batch LOD gap it admits. All three are folded into
+/// [`CarvePlan::fingerprint`].
+pub const RIVER_CARVE_VERSION: u32 = 3;
+
+/// Widest LOD gap one face-tagged reach may bridge.
+///
+/// One level quadruples the cells along a face edge (`side_len` doubles and each
+/// tile edge doubles with it), so a gap of `n` levels multiplies the lattice points
+/// a reprojection has to touch by `4^n`. Four levels is already `256`, far past any
+/// hand-authored river, so a wider gap is treated as a caller mistake and refused
+/// instead of quietly allocating a six-figure polyline.
+pub const CARVE_CROSS_LOD_MAX_DELTA: u8 = 4;
 
 /// Cut depth one confluence order step adds below the reach's own bed.
 ///
@@ -281,21 +292,51 @@ impl CarveReach {
 /// cross-face reach is expressed in lattice indices: index `[u32; 2]` of `face`,
 /// with both components in `0..=segments`, exactly like
 /// [`CarveGeometry::nearest_index`] produces.
+///
+/// A point may also name the LOD it was authored at. [`CarveFacePoint::new`] leaves
+/// the level open, which keeps the shipped meaning — the index is already in the
+/// store's own lattice — and
+/// [`CarveFacePoint::at_level`] states it, which is what a reach authored on a
+/// neighbour face cached at a different LOD needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CarveFacePoint {
     face: CubeFace,
+    level: Option<u8>,
     index: [u32; 2],
 }
 
 impl CarveFacePoint {
-    /// Creates a face-tagged lattice point.
+    /// Creates a face-tagged lattice point in the store's own lattice.
     pub const fn new(face: CubeFace, index: [u32; 2]) -> Self {
-        Self { face, index }
+        Self {
+            face,
+            level: None,
+            index,
+        }
+    }
+
+    /// Creates a face-tagged lattice point authored at `level`.
+    ///
+    /// The index counts cells of that level's lattice, i.e. `4^level` cells per
+    /// face edge. A level equal to the store's is equivalent to
+    /// [`CarveFacePoint::new`]; a different one is reprojected onto the store's
+    /// lattice before the carve sees it.
+    pub const fn at_level(face: CubeFace, level: u8, index: [u32; 2]) -> Self {
+        Self {
+            face,
+            level: Some(level),
+            index,
+        }
     }
 
     /// The face the point was authored on.
     pub const fn face(self) -> CubeFace {
         self.face
+    }
+
+    /// The LOD the point was authored at, or `None` for the store's own lattice.
+    pub const fn level(self) -> Option<u8> {
+        self.level
     }
 
     /// The lattice index on that face.
@@ -327,7 +368,8 @@ impl CarveFaceReach {
         owned.extend_from_slice(points);
         let mut total_sq = 0i128;
         for pair in owned.windows(2) {
-            let squared = segment_squared_length(lattice_of(pair[0]), lattice_of(pair[1]))?;
+            let (from, to, _) = shared_lattice(pair[0], pair[1])?;
+            let squared = segment_squared_length(from, to)?;
             total_sq = total_sq
                 .checked_add(squared)
                 .ok_or(CarveError::CoordinateOverflow)?;
@@ -389,6 +431,14 @@ pub struct CarveLimits {
     /// reprojection is opt-in, so a caller that never authored a
     /// [`CarveFaceReach`] cannot start paying for one by accident.
     pub max_cross_face_points: usize,
+    /// Maximum lattice points the cross-LOD refinement may emit.
+    ///
+    /// A target lattice one level finer has four times as many cells per face edge,
+    /// so the refinement inserts points a same-LOD batch never pays for. Defaults to
+    /// `0` for a limit built by [`CarveLimits::new`] and only applies to a batch that
+    /// actually carries a point authored at another level, so an equal-LOD batch is
+    /// unaffected.
+    pub max_cross_lod_points: usize,
 }
 
 impl CarveLimits {
@@ -405,6 +455,7 @@ impl CarveLimits {
             max_work_units,
             max_bytes,
             max_cross_face_points: 0,
+            max_cross_lod_points: 0,
         }
     }
 
@@ -412,6 +463,14 @@ impl CarveLimits {
     pub const fn with_cross_face_points(self, max_cross_face_points: usize) -> Self {
         Self {
             max_cross_face_points,
+            ..self
+        }
+    }
+
+    /// Sets the refinement limit of a batch that crosses LODs.
+    pub const fn with_cross_lod_points(self, max_cross_lod_points: usize) -> Self {
+        Self {
+            max_cross_lod_points,
             ..self
         }
     }
@@ -515,6 +574,12 @@ pub struct CarveLedger {
     pub cross_face_points: usize,
     /// Sub-reaches the seam projection carved on this store's face.
     pub cross_face_reaches: usize,
+    /// Admitted points authored at a level other than the store's.
+    pub cross_lod_points: usize,
+    /// Lattice points the cross-LOD refinement emitted from those points.
+    pub cross_lod_refined_points: usize,
+    /// Widest LOD gap the projection had to bridge.
+    pub cross_lod_max_delta: u32,
     /// Work units charged against [`CarveLimits`].
     pub work_units: usize,
     /// Logical peak payload charged against [`CarveLimits`].
@@ -759,6 +824,23 @@ pub enum CarveError {
         /// Face of the second point.
         to: CubeFace,
     },
+    /// A face-tagged reach bridges a LOD gap the reprojection does not support.
+    ///
+    /// Also raised when one of the two levels cannot be indexed by the 30-bit seam
+    /// parameter at all; then both fields carry the offending level.
+    CrossLodOutOfRange {
+        /// LOD the point was authored at.
+        source_level: u8,
+        /// LOD of the store's lattice.
+        target_level: u8,
+    },
+    /// The cross-LOD refinement budget would be exceeded.
+    CrossLodLimit {
+        /// Lattice points the refinement would emit.
+        points: usize,
+        /// Admitted lattice points.
+        limit: usize,
+    },
     /// A face lattice is too dense for the 30-bit seam parameter.
     SeamLodOutOfRange {
         /// Cells along one face edge.
@@ -841,6 +923,25 @@ impl fmt::Display for CarveError {
             Self::CrossFaceNotAdjacent { from, to } => write!(
                 formatter,
                 "river carve cannot reproject {from:?} onto {to:?}: the faces share no edge"
+            ),
+            Self::CrossLodOutOfRange {
+                source_level,
+                target_level,
+            } if source_level == target_level => write!(
+                formatter,
+                "river carve cannot index LOD {source_level} in 30 seam bits"
+            ),
+            Self::CrossLodOutOfRange {
+                source_level,
+                target_level,
+            } => write!(
+                formatter,
+                "river carve cannot bridge LOD {source_level} to LOD {target_level}: the gap \
+                 exceeds {CARVE_CROSS_LOD_MAX_DELTA} levels"
+            ),
+            Self::CrossLodLimit { points, limit } => write!(
+                formatter,
+                "river carve refines {points} cross-LOD points but the limit is {limit}"
             ),
             Self::SeamLodOutOfRange { segments } => write!(
                 formatter,
@@ -926,6 +1027,9 @@ pub fn prepare_carve(
         out_of_lattice_samples: splat.out_of_lattice_samples,
         cross_face_points: projected.points,
         cross_face_reaches: projected.reaches.len(),
+        cross_lod_points: projected.cross_lod_points,
+        cross_lod_refined_points: projected.cross_lod_refined_points,
+        cross_lod_max_delta: projected.cross_lod_max_delta,
         requested_mm,
         splatted_mm: splat_mm,
         dropped_mm: splat.dropped_mm,
@@ -1089,9 +1193,65 @@ pub(crate) fn order_depth_mm(order: u32) -> i64 {
     i64::from(order.min(CARVE_ORDER_MAX)) * CARVE_ORDER_DEPTH_MM
 }
 
-/// The index pair of a face-tagged point, widened for the integer helpers.
-fn lattice_of(point: CarveFacePoint) -> [i64; 2] {
-    [i64::from(point.index()[0]), i64::from(point.index()[1])]
+/// Cells along one face edge at `level`, i.e. `4^level`.
+///
+/// `None` means the level cannot be a seam lattice at all: the 30-bit seam
+/// parameter addresses at most `2^30` cells per edge, which is level `15`.
+pub(crate) fn face_segments(level: u8) -> Option<u32> {
+    1u32.checked_shl(u32::from(level).checked_mul(2)?)
+}
+
+/// One face-tagged index pair widened into a common lattice of `fine` cells.
+///
+/// A point without a level is taken to be in the store's own lattice, which is the
+/// only lattice such a point can meaningfully be compared in.
+fn widen_index(index: [u32; 2], segments: Option<u32>, fine: u32) -> Result<[i64; 2], CarveError> {
+    let ratio = match segments {
+        Some(segments) => fine / segments,
+        None => 1,
+    };
+    let mut widened = [0i64; 2];
+    for axis in 0..2 {
+        let scaled = u64::from(index[axis])
+            .checked_mul(u64::from(ratio))
+            .ok_or(CarveError::CoordinateOverflow)?;
+        widened[axis] = i64::try_from(scaled).map_err(|_| CarveError::CoordinateOverflow)?;
+    }
+    Ok(widened)
+}
+
+/// Both ends of one reach segment, expressed in a common lattice.
+///
+/// The common lattice is the finer of the two the ends name, so the scaling is a
+/// whole number of cells on both sides and the segment's length stays exact.
+fn shared_lattice(
+    from: CarveFacePoint,
+    to: CarveFacePoint,
+) -> Result<([i64; 2], [i64; 2], u32), CarveError> {
+    fn segments(point: CarveFacePoint) -> Result<Option<u32>, CarveError> {
+        match point.level() {
+            Some(level) => face_segments(level)
+                .map(Some)
+                .ok_or(CarveError::CrossLodOutOfRange {
+                    source_level: level,
+                    target_level: level,
+                }),
+            None => Ok(None),
+        }
+    }
+    let from_segments = segments(from)?;
+    let to_segments = segments(to)?;
+    let fine = match (from_segments, to_segments) {
+        (Some(left), Some(right)) => left.max(right),
+        (Some(left), None) => left,
+        (None, Some(right)) => right,
+        (None, None) => 1,
+    };
+    Ok((
+        widen_index(from.index(), from_segments, fine)?,
+        widen_index(to.index(), to_segments, fine)?,
+        fine,
+    ))
 }
 
 /// Lattice axis of a [`FaceAxis`], as an index component.
@@ -1131,26 +1291,71 @@ pub(crate) fn seam_edge_between(
     })
 }
 
-/// Projects a lattice point of one face onto the lattice of another face.
+/// Rounds a seam parameter onto a lattice of `segments` cells per face edge.
 ///
-/// The along-seam coordinate travels through `SeamParam`: the source lattice index
-/// becomes a 30-bit parameter, the pairing's direction bit mirrors it, and the
-/// neighbour's lattice step turns it back into an index. Because `map_lattice` is
-/// the same call the mesh weld uses, a seam point and a welded seam vertex cannot
-/// disagree — there is no second mapping to drift.
+/// `SeamParam::to_lattice` refuses a parameter that is not already on a rail, which
+/// is right for a weld — a welded vertex may not move. A reprojection has the
+/// opposite requirement: it *must* land on the neighbour's rails, so the same
+/// question is answered with one documented rounding rule instead of a refusal.
 ///
-/// The across-seam coordinate is the distance from the shared edge, in cells. The
-/// two faces are mirror images about the seam plane, so that distance is the same
-/// on both sides and only the side it is measured from flips; carrying it over
-/// makes the projection a lattice bijection, so `A -> B -> A` returns the exact
-/// bits it started from instead of folding every off-seam point onto the edge.
-pub(crate) fn project_seam_index(
+/// The rule is round-half-up: the nearest rail, and an exact half goes to the
+/// larger index. It is a function of the 30-bit parameter alone, so it is
+/// deterministic, integer-only, and it is the identity whenever the parameter is
+/// already representable — which is why the equal-LOD path below stays bit-exact.
+fn quantize_param(param: SeamParam, segments: u32) -> Result<u32, CarveError> {
+    if segments == 0 || !segments.is_power_of_two() || segments > FACE_SEAM_PARAM_ONE {
+        return Err(CarveError::Seam(FaceSeamError::LodOutOfRange));
+    }
+    // `2^30 / segments` is a power of two, so the division is a shift.
+    let bits = FACE_SEAM_PARAM_ONE.trailing_zeros() - segments.trailing_zeros();
+    let half = (1u32 << bits) >> 1;
+    Ok((param.get() + half) >> bits)
+}
+
+/// Projects a lattice point of one face onto another face's lattice, at any LODs.
+///
+/// `source_segments` and `target_segments` are cells per face edge of the two
+/// lattices. Both are powers of two, so one divides the other and the finer of the
+/// two is a common refinement in which every index of either lattice is an
+/// integer. The whole map runs in that refinement, which is what lets one code
+/// path serve both LOD cases:
+///
+/// * along the seam the fine index becomes a 30-bit [`SeamParam`], the pairing's
+///   direction bit mirrors it, and [`quantize_param`] lands it on a target rail;
+/// * across the seam the distance from the shared edge is carried in fine cells and
+///   divided down to target cells by the same round-half-up rule, then measured
+///   from the target edge's own side.
+///
+/// With equal segments both ratios are one, no rounding can fire, and the result is
+/// bit-identical to [`FaceSeamNeighbor::map_lattice`] — the equal-LOD branch is this
+/// function with `source_segments == target_segments`, not a second copy of it.
+///
+/// Because every step is integer, `A -> B -> A` at equal LOD returns the exact bits
+/// it started from. Across LODs it cannot: the coarser side has no rail between two
+/// of its cells, so a point of the finer side has to choose a neighbour. The error
+/// of that choice is at most half a target cell on each axis, i.e.
+/// `max(source, target) / (2 * target)` cells of the finer lattice, and the finer
+/// direction (`target_segments >= source_segments`) is exact.
+fn project_seam_axes(
     target: CubeFace,
-    segments: u32,
+    target_segments: u32,
+    source_segments: u32,
     point: CarveFacePoint,
 ) -> Result<[u32; 2], CarveError> {
+    let fine = source_segments.max(target_segments);
+    let source_per_fine = u64::from(fine / source_segments);
+    let fine_per_target = u64::from(fine / target_segments);
     if point.face() == target {
-        return Ok(point.index());
+        // Same face, so there is no seam to cross: a different LOD is a pure
+        // per-axis resample onto the store's rails.
+        if source_segments == target_segments {
+            return Ok(point.index());
+        }
+        let mut index = [0u32; 2];
+        for axis in 0..2 {
+            index[axis] = resample_index(point.index()[axis], source_per_fine, fine_per_target)?;
+        }
+        return Ok(index);
     }
     let edge = seam_edge_between(target, point.face())?;
     let pairing = face_seam_neighbor(edge);
@@ -1167,25 +1372,47 @@ pub(crate) fn project_seam_index(
     let source_axis = axis_index(source_edge.axis());
     let target_axis = axis_index(edge.axis());
     let along = point.index()[source_axis];
-    if along > segments {
+    if along > source_segments {
         return Err(CarveError::Seam(FaceSeamError::ParamNotRepresentable));
     }
-    let mapped = back
-        .map_lattice(along, segments, segments)
-        .map_err(CarveError::Seam)?;
+    // The along-seam coordinate is a fraction of the edge, so it has to be stated in
+    // the common refinement before it can be mirrored or re-railed: a source cell is
+    // one fine cell when the source is the finer side and several when it is not.
+    let along_fine = u64::from(along)
+        .checked_mul(source_per_fine)
+        .ok_or(CarveError::SizeOverflow)?;
+    let along_param = SeamParam::from_lattice(
+        u32::try_from(along_fine).map_err(|_| CarveError::SizeOverflow)?,
+        fine,
+    )
+    .map_err(CarveError::Seam)?;
+    let mapped = quantize_param(back.map_param(along_param), target_segments)?;
     // The two faces are mirror images about the seam plane, so a point's distance
     // from the shared edge is the same on both; only the side it is measured from
     // flips, which is exactly the edge's constant index. Keeping that distance is
     // what makes the map invertible: collapsing it onto the edge would lose every
     // point that is not already on the seam.
-    let across = point.index()[1 - source_axis].abs_diff(source_edge.constant_index(segments));
-    if across > segments {
+    let across =
+        point.index()[1 - source_axis].abs_diff(source_edge.constant_index(source_segments));
+    if across > source_segments {
         return Err(CarveError::Seam(FaceSeamError::ParamNotRepresentable));
     }
-    let across = if edge.constant_index(segments) == 0 {
+    let across_fine = u64::from(across)
+        .checked_mul(source_per_fine)
+        .ok_or(CarveError::SizeOverflow)?;
+    let across = u32::try_from(
+        across_fine
+            .checked_add(fine_per_target / 2)
+            .ok_or(CarveError::SizeOverflow)?
+            / fine_per_target,
+    )
+    .map_err(|_| CarveError::SizeOverflow)?;
+    let across = if edge.constant_index(target_segments) == 0 {
         across
     } else {
-        segments - across
+        target_segments
+            .checked_sub(across)
+            .ok_or(CarveError::SizeOverflow)?
     };
     let mut index = [0u32; 2];
     index[target_axis] = mapped;
@@ -1193,17 +1420,119 @@ pub(crate) fn project_seam_index(
     Ok(index)
 }
 
+/// Rounds one lattice index of the finer side down to the coarser side's rails.
+fn resample_index(
+    index: u32,
+    source_per_fine: u64,
+    fine_per_target: u64,
+) -> Result<u32, CarveError> {
+    let fine = u64::from(index)
+        .checked_mul(source_per_fine)
+        .and_then(|value| value.checked_add(fine_per_target / 2))
+        .ok_or(CarveError::SizeOverflow)?;
+    u32::try_from(fine / fine_per_target).map_err(|_| CarveError::SizeOverflow)
+}
+
+/// Projects a lattice point onto the store's lattice at the store's own LOD.
+///
+/// This is the equal-LOD form of [`project_seam_axes`]: a point that names no level,
+/// or names the store's own, is mapped with `source_segments == target_segments`,
+/// which cannot round and is therefore bit-exact.
+pub(crate) fn project_seam_index(
+    target: CubeFace,
+    segments: u32,
+    point: CarveFacePoint,
+) -> Result<[u32; 2], CarveError> {
+    project_seam_axes(target, segments, segments, point)
+}
+
+/// Projects one face-tagged point onto a lattice of `target_level`, across LODs.
+///
+/// This is the whole point map a batch uses, and the entry point a test needs to
+/// state a round-trip bound without building a store: the LOD gap is checked before
+/// anything is mapped, so an unsupported gap is refused without touching a single
+/// parameter.
+pub(crate) fn project_seam_index_at_lod(
+    target: CubeFace,
+    target_level: u8,
+    target_segments: u32,
+    point: CarveFacePoint,
+) -> Result<[u32; 2], CarveError> {
+    let Some(level) = point.level() else {
+        return project_seam_index(target, target_segments, point);
+    };
+    let segments = face_segments(level).ok_or(CarveError::CrossLodOutOfRange {
+        source_level: level,
+        target_level,
+    })?;
+    if level.abs_diff(target_level) > CARVE_CROSS_LOD_MAX_DELTA {
+        return Err(CarveError::CrossLodOutOfRange {
+            source_level: level,
+            target_level,
+        });
+    }
+    project_seam_axes(target, target_segments, segments, point)
+}
+
 /// Sub-reaches one face-tagged list contributes to a single store.
 struct ProjectedReaches {
     reaches: Vec<CarveReach>,
     points: usize,
+    cross_lod_points: usize,
+    cross_lod_refined_points: usize,
+    cross_lod_max_delta: u32,
+}
+
+/// What one projection pass observed of the LOD gap it had to bridge.
+#[derive(Clone, Copy, Debug, Default)]
+struct CrossLodStats {
+    points: usize,
+    refined_points: usize,
+    max_delta: u32,
+}
+
+/// Whether one point was authored on a lattice other than the store's.
+fn is_cross_lod(geometry: &CarveGeometry, point: CarveFacePoint) -> bool {
+    point.level().is_some_and(|level| level != geometry.level)
+}
+
+/// Upper bound of the lattice points one reach can emit after a LOD change.
+///
+/// The bound is counted per segment from the *source* index deltas alone, so it can
+/// be summed before anything is projected. A segment whose ends are `d` cells apart
+/// on the source side spans at most `ceil(d * target / source) + 1` cells on the
+/// target side per axis — the ceiling accounts for the extra half-cell each rounded
+/// end can add — and a lattice walk visits at most `|dx| + |dy| + 1` cells, so
+/// `2 * ceil(d * target / source) + 3` cannot be exceeded. The plus one covers the
+/// reach's first point.
+pub(crate) fn refined_bound(
+    reach: &CarveFaceReach,
+    target_segments: u32,
+) -> Result<usize, CarveError> {
+    let mut bound = 1usize;
+    for pair in reach.points().windows(2) {
+        let (from, to, fine) = shared_lattice(pair[0], pair[1])?;
+        // `delta` is stated in fine cells, so the ceiling division turns it into
+        // target cells without ever going through a fraction.
+        let delta = (to[0] - from[0]).unsigned_abs() + (to[1] - from[1]).unsigned_abs();
+        let denominator = u64::from(fine);
+        let scaled = delta
+            .checked_mul(u64::from(target_segments))
+            .and_then(|value| value.checked_add(denominator - 1))
+            .ok_or(CarveError::SizeOverflow)?
+            / denominator;
+        bound = bound
+            .checked_add(usize::try_from(2 * scaled + 3).map_err(|_| CarveError::SizeOverflow)?)
+            .ok_or(CarveError::SizeOverflow)?;
+    }
+    Ok(bound)
 }
 
 /// Reprojects every face-tagged reach onto the store's face before any sweep.
 ///
-/// The seam budget is checked first, so a batch that is too large is refused
-/// before a single point is mapped; per-point work and payload are charged only
-/// once the batch is admitted.
+/// The seam and LOD budgets are checked first, so a batch that is too large is
+/// refused before a single point is mapped; per-point work and payload are charged
+/// only once the batch is admitted.
 fn project_face_reaches(
     geometry: &CarveGeometry,
     reaches: &[CarveFaceReach],
@@ -1214,6 +1543,21 @@ fn project_face_reaches(
         points = points
             .checked_add(reach.points().len())
             .ok_or(CarveError::SizeOverflow)?;
+        for point in reach.points() {
+            let Some(level) = point.level() else {
+                continue;
+            };
+            face_segments(level).ok_or(CarveError::CrossLodOutOfRange {
+                source_level: level,
+                target_level: geometry.level,
+            })?;
+            if level.abs_diff(geometry.level) > CARVE_CROSS_LOD_MAX_DELTA {
+                return Err(CarveError::CrossLodOutOfRange {
+                    source_level: level,
+                    target_level: geometry.level,
+                });
+            }
+        }
     }
     if points > budget.limits.max_cross_face_points {
         return Err(CarveError::CrossFaceLimit {
@@ -1225,15 +1569,49 @@ fn project_face_reaches(
     if segments > FACE_SEAM_PARAM_ONE {
         return Err(CarveError::SeamLodOutOfRange { segments });
     }
+    // The refinement a LOD gap inserts is counted before any reach is projected, so
+    // a batch that would grow past the LOD budget is refused with the store still
+    // bit-unchanged instead of after a six-figure polygon has been built.
+    let mut refined = 0usize;
+    for reach in reaches {
+        refined = refined
+            .checked_add(refined_bound(reach, segments)?)
+            .ok_or(CarveError::SizeOverflow)?;
+    }
+    let cross_lod = reaches.iter().any(|reach| {
+        reach
+            .points()
+            .iter()
+            .any(|point| is_cross_lod(geometry, *point))
+    });
+    if cross_lod && refined > budget.limits.max_cross_lod_points {
+        return Err(CarveError::CrossLodLimit {
+            points: refined,
+            limit: budget.limits.max_cross_lod_points,
+        });
+    }
     let mut projected: Vec<CarveReach> = reserve(reaches.len())?;
+    let mut stats = CrossLodStats::default();
     for reach in reaches {
         budget.charge_work(reach.points().len())?;
         budget.charge_bytes(reach.points().len() * 32)?;
-        project_one_reach(geometry, reach, &mut projected)?;
+        if reach
+            .points()
+            .iter()
+            .any(|point| is_cross_lod(geometry, *point))
+        {
+            let grown = refined_bound(reach, segments)?.saturating_sub(reach.points().len());
+            budget.charge_work(grown)?;
+            budget.charge_bytes(grown * 32)?;
+        }
+        project_one_reach(geometry, reach, &mut projected, &mut stats)?;
     }
     Ok(ProjectedReaches {
         reaches: projected,
         points,
+        cross_lod_points: stats.points,
+        cross_lod_refined_points: stats.refined_points,
+        cross_lod_max_delta: stats.max_delta,
     })
 }
 
@@ -1245,28 +1623,142 @@ fn project_face_reaches(
 /// duplicate lattice points are dropped — a reach that merely touches the seam ends
 /// exactly on it rather than gaining a zero-length tail — and a reach that collapses
 /// to a single point carries no direction, so it is skipped.
+///
+/// A segment whose ends were authored at a different LOD than the store's is
+/// additionally walked: the target lattice has rails the source reach does not
+/// mention — a finer target has several between two source cells, a coarser one has
+/// several source cells between two of its own — so the walk emits every target cell
+/// of the projected segment. Without it a segment spanning four target cells would
+/// shrink to its two rounded ends, which is exactly the point loss that rounding
+/// alone cannot see. With equal LODs the ends already are target rails, the walk
+/// would only insert the ends' own interior, and it is therefore skipped so the
+/// shipped equal-LOD polyline stays bit-identical.
 fn project_one_reach(
     geometry: &CarveGeometry,
     reach: &CarveFaceReach,
     out: &mut Vec<CarveReach>,
+    stats: &mut CrossLodStats,
 ) -> Result<(), CarveError> {
-    let face = geometry.face;
-    let segments = geometry.face_side;
     let mut points: Vec<[i64; 2]> = reserve(reach.points().len())?;
     let mut previous: Option<[u32; 2]> = None;
+    let cross_lod = reach
+        .points()
+        .iter()
+        .any(|point| is_cross_lod(geometry, *point));
     for point in reach.points() {
-        check_lattice_index(segments, point.index())?;
-        let index = project_seam_index(face, segments, *point)?;
+        let source_segments = match point.level() {
+            Some(level) => face_segments(level).ok_or(CarveError::CrossLodOutOfRange {
+                source_level: level,
+                target_level: geometry.level,
+            })?,
+            None => geometry.face_side,
+        };
+        check_lattice_index(source_segments, point.index())?;
+        let index =
+            project_seam_index_at_lod(geometry.face, geometry.level, geometry.face_side, *point)?;
         if previous == Some(index) {
             continue;
         }
+        let refined = source_segments != geometry.face_side;
+        match previous {
+            None => points.push(geometry.position_of([i64::from(index[0]), i64::from(index[1])])?),
+            Some(from) if refined => push_lattice_walk(geometry, from, index, &mut points)?,
+            Some(_) => {
+                points.push(geometry.position_of([i64::from(index[0]), i64::from(index[1])])?)
+            }
+        }
         previous = Some(index);
-        points.push(geometry.position_of([i64::from(index[0]), i64::from(index[1])])?);
+    }
+    if cross_lod {
+        stats.points = stats
+            .points
+            .checked_add(reach.points().len())
+            .ok_or(CarveError::SizeOverflow)?;
+        stats.refined_points = stats
+            .refined_points
+            .checked_add(points.len())
+            .ok_or(CarveError::SizeOverflow)?;
+        for point in reach.points() {
+            if let Some(level) = point.level() {
+                stats.max_delta = stats
+                    .max_delta
+                    .max(u32::from(level.abs_diff(geometry.level)));
+            }
+        }
     }
     if points.len() >= 2 {
         out.push(CarveReach::new(&points, reach.width_mm())?.with_order(reach.order()));
     }
     Ok(())
+}
+
+/// Emits every lattice cell of the integer segment `from -> to`, `from` excluded.
+///
+/// This is the refinement rule a LOD change needs, and it is a plain integer
+/// Bresenham walk: the step decision compares doubled error terms only, so the
+/// emitted cells are a function of the ordered pair `(from, to)` and of nothing
+/// else — no floating point, no platform rounding, no allocation, no panic. A reach is
+/// directed (upstream first), so the walk following that direction is the intended
+/// behaviour rather than an accident.
+///
+/// The walk yields exactly `max(|dx|, |dy|)` cells: consecutive cells differ by one
+/// step on each axis, each axis is monotone, the first cell is `from` plus one step,
+/// and the last cell is `to`. Those four properties are what makes a subdivided or
+/// aggregated reach keep its whole length instead of losing a cell to rounding.
+pub(crate) fn lattice_walk(
+    from: [u32; 2],
+    to: [u32; 2],
+    mut visit: impl FnMut([u32; 2]),
+) -> Result<(), CarveError> {
+    let mut x = i64::from(from[0]);
+    let mut y = i64::from(from[1]);
+    let target_x = i64::from(to[0]);
+    let target_y = i64::from(to[1]);
+    let dx = (target_x - x).abs();
+    let dy = -(target_y - y).abs();
+    let step_x = if x < target_x { 1 } else { -1 };
+    let step_y = if y < target_y { 1 } else { -1 };
+    let mut error = dx + dy;
+    while x != target_x || y != target_y {
+        let doubled = 2 * error;
+        if doubled >= dy {
+            error += dy;
+            x += step_x;
+        }
+        if doubled <= dx {
+            error += dx;
+            y += step_y;
+        }
+        let cell = [
+            u32::try_from(x).map_err(|_| CarveError::SizeOverflow)?,
+            u32::try_from(y).map_err(|_| CarveError::SizeOverflow)?,
+        ];
+        visit(cell);
+    }
+    Ok(())
+}
+
+/// Emits the walked segment of `from -> to` as millimetre positions.
+fn push_lattice_walk(
+    geometry: &CarveGeometry,
+    from: [u32; 2],
+    to: [u32; 2],
+    points: &mut Vec<[i64; 2]>,
+) -> Result<(), CarveError> {
+    let mut failure: Option<CarveError> = None;
+    lattice_walk(from, to, |cell| {
+        if failure.is_some() {
+            return;
+        }
+        match geometry.position_of([i64::from(cell[0]), i64::from(cell[1])]) {
+            Ok(position) => points.push(position),
+            Err(error) => failure = Some(error),
+        }
+    })?;
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Four-dimensional, fail-closed admission accounting.
@@ -1903,6 +2395,9 @@ fn fingerprint(bounds: CarveBounds, ledger: &CarveLedger, writes: &[HeightEditSa
         ledger.range_clamped_samples as u64,
         ledger.cross_face_points as u64,
         ledger.cross_face_reaches as u64,
+        ledger.cross_lod_points as u64,
+        ledger.cross_lod_refined_points as u64,
+        u64::from(ledger.cross_lod_max_delta),
     ] {
         state = fold_u64(state, value);
     }
