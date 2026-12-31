@@ -73,7 +73,7 @@ use super::layout::{
     MAX_POINTS,
 };
 use super::scene::{ResidentBody, ResidentShape, ResidentWorldConfig};
-use super::validate_scene_with_joints;
+use super::{FLAG_DYNAMIC, validate_scene_with_joints};
 
 /// Workgroup size of every resident kernel, matching `@workgroup_size(64)`.
 const WORKGROUP: u32 = 64;
@@ -99,6 +99,20 @@ const COUNTER_BYTES: u64 = (COUNTER_ARRAY_LEN * 4) as u64;
 
 /// Bytes of one indirect dispatch-argument block.
 const ARGS_BYTES: u64 = 4 * 4;
+
+/// Argument blocks the joint stage's gate writes: one for the joint-slot
+/// dispatches, one for the per-body dispatches, then one per joint row scan
+/// level.
+const JOINT_ARGS_LEVELS: usize = 8;
+
+/// Bytes of the joint stage's indirect argument block, matching `MAX_SCAN_LEVELS`
+/// in `resident_rigid_joint_args.wgsl`. Eight levels cover `512^8` elements, which
+/// is far past any `u32` body capacity, so a real chain never truncates.
+const JOINT_ARGS_BYTES: u64 = 2 * ARGS_BYTES + 4 * JOINT_ARGS_LEVELS as u64;
+
+/// Bytes of the joint gate mirror copied into the metrics ring: the joint-slot
+/// block, the per-body block, and the row scan's first level.
+const JOINT_GATE_BYTES: u64 = 3 * ARGS_BYTES;
 
 /// Rows a joint contributes to the per-body row table, matching `MAX_ROWS` in
 /// `resident_rigid_joint.wgsl`. The row index is packed into four bits, so this
@@ -166,6 +180,18 @@ struct ArgsParams {
     count_offset: u32,
     /// Padding to a 16-byte boundary.
     pad: u32,
+}
+
+/// Uniform parameters of the joint-stage motion gate, mirroring
+/// `JointArgsParams` in `resident_rigid_joint_args.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct JointArgsParams {
+    /// `(joint slot count, body count, body capacity, movement flag lane)`.
+    counts: [u32; 4],
+    /// `(joint workgroup size, body workgroup size, scan block width, row scan
+    /// level count)`.
+    workgroups: [u32; 4],
 }
 
 ///
@@ -302,6 +328,12 @@ pub struct ResidentMetrics {
     /// One if this frame reused the previous frame's pair set because no body
     /// moved, zero if the broad phase rebuilt it.
     pub skipped: u32,
+    /// Workgroup counts the joint stage's own motion gate produced for this
+    /// frame: the joint-slot dispatches, the per-body dispatches, and the first
+    /// level of the joint row scan. All zero means the joint stage did no work
+    /// at all — not one of its passes launched a workgroup — which is the
+    /// device-side statement that a settled articulated scene is free.
+    pub joint_workgroups: [u32; 3],
     /// Index of the frame these counters describe.
     pub frame_index: u64,
 }
@@ -522,6 +554,9 @@ struct Pipelines {
     /// Kept alive so the joint pipelines it produced stay valid.
     #[expect(dead_code, reason = "kept alive so its pipelines stay valid")]
     joint_module: ShaderModule,
+    /// Kept alive so the joint gate pipeline it produced stays valid.
+    #[expect(dead_code, reason = "kept alive so its pipeline stays valid")]
+    joint_args_module: ShaderModule,
 
     reset_scratch: ComputePipeline,
     capture_frame_pose: ComputePipeline,
@@ -562,6 +597,8 @@ struct Pipelines {
     build_args: ComputePipeline,
     /// Turns the previous frame's movement flag into broad-phase workgroup counts.
     build_motion_args: ComputePipeline,
+    /// Turns the same movement flag into the joint stage's workgroup counts.
+    build_joint_args: ComputePipeline,
     /// Records, after the solve, whether any body left its frame-start pose.
     motion_probe: ComputePipeline,
 }
@@ -659,6 +696,10 @@ pub struct GpuResidentRigidWorld {
     /// The broad-phase motion gate's argument block: zero groups when the
     /// previous frame reported no movement.
     args_motion: Buffer,
+    /// The joint stage's gate arguments: one joint-slot block, one per-body
+    /// block, and one per joint row scan level, each zero-sized when the
+    /// previous frame reported no movement.
+    args_joint: Buffer,
     /// Staging buffer for [`Self::read_bodies`].
     body_staging: Buffer,
 
@@ -678,6 +719,8 @@ pub struct GpuResidentRigidWorld {
     bg_args: BindGroup,
     /// Bind group over the motion gate's parameters, counters and arguments.
     bg_motion: BindGroup,
+    /// Bind group over the joint gate's parameters, counters and arguments.
+    bg_joint_args: BindGroup,
     /// Bind group over the refit clear pass's parameters and node bounds.
     bg_clear: BindGroup,
     /// Bind group over the bounds pass's parameters and inputs.
@@ -991,6 +1034,12 @@ impl GpuResidentRigidWorld {
             usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let args_joint = device.create_buffer(&BufferDescriptor {
+            label: Some("resident-rigid-args-joint"),
+            size: JOINT_ARGS_BYTES,
+            usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let body_staging = buffer::staging(
             &device,
             "resident-rigid-body-staging",
@@ -1130,6 +1179,12 @@ impl GpuResidentRigidWorld {
             label: Some("prism_resident_rigid_joint"),
             source: ShaderSource::Wgsl(
                 include_str!("../../shaders/resident_rigid_joint.wgsl").into(),
+            ),
+        });
+        let joint_args_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("prism_resident_rigid_joint_args"),
+            source: ShaderSource::Wgsl(
+                include_str!("../../shaders/resident_rigid_joint_args.wgsl").into(),
             ),
         });
 
@@ -1394,6 +1449,13 @@ impl GpuResidentRigidWorld {
                 "resident-build-motion-args",
                 "build_motion_args",
             ),
+            build_joint_args: compile(
+                &device,
+                &joint_args_module,
+                &args_pl_layout,
+                "resident-build-joint-args",
+                "build_joint_args",
+            ),
             resident_module,
             clear_module,
             bbox_module,
@@ -1401,6 +1463,7 @@ impl GpuResidentRigidWorld {
             args_module,
             motion_args_module,
             joint_module,
+            joint_args_module,
         };
 
         // ---- bind groups ---------------------------------------------------
@@ -1534,6 +1597,42 @@ impl GpuResidentRigidWorld {
             layout: &args_layout,
             entries: &[entry(0, &motion_params), entry(1, &counters), entry(2, &args_motion)],
         });
+        let joint_args_params = buffer::uniform(
+            &device,
+            "resident-rigid-joint-args-params",
+            &JointArgsParams {
+                counts: [
+                    joint_count,
+                    // Body capacity, not body count: the row table carries one
+                    // sentinel slot past the last body, `joint_clear` fills it,
+                    // and the per-body passes that only need the body count guard
+                    // themselves.
+                    body_capacity,
+                    COUNTER_MOVED as u32,
+                    0,
+                ],
+                workgroups: [
+                    WORKGROUP,
+                    WORKGROUP,
+                    u32::try_from(SCAN_BLOCK).unwrap_or(u32::MAX),
+                    // The joint row scan covers `body_capacity` elements and folds
+                    // by one block per level, so its pyramid depth is a pure
+                    // function of that capacity — the same function
+                    // `ScanChain::new` uses to size the chain.
+                    u32::try_from(scan_level_lens(body_capacity as usize).len())
+                        .unwrap_or(u32::MAX),
+                ],
+            },
+        );
+        let bg_joint_args = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("resident-rigid-joint-args-bind"),
+            layout: &args_layout,
+            entries: &[
+                entry(0, &joint_args_params),
+                entry(1, &counters),
+                entry(2, &args_joint),
+            ],
+        });
         let bg_joint = device.create_bind_group(&BindGroupDescriptor {
             label: Some("resident-rigid-joint-bind"),
             layout: &joint_bind_layout,
@@ -1579,7 +1678,7 @@ impl GpuResidentRigidWorld {
             staging: buffer::staging(
                 &device,
                 &format!("resident-rigid-metrics-{index}"),
-                COUNTER_BYTES,
+                COUNTER_BYTES + JOINT_GATE_BYTES,
             ),
             ready: Arc::new(AtomicBool::new(false)),
             state: SlotState::Idle,
@@ -1627,6 +1726,7 @@ impl GpuResidentRigidWorld {
             incidence,
             args,
             args_motion,
+            args_joint,
             body_staging,
             tree,
             pipelines,
@@ -1635,6 +1735,7 @@ impl GpuResidentRigidWorld {
             bg_scratch,
             bg_args,
             bg_motion,
+            bg_joint_args,
             bg_clear,
             bg_bbox,
             bg_joint,
@@ -1840,6 +1941,17 @@ impl GpuResidentRigidWorld {
             for (lane, bytes) in lanes.iter_mut().zip(view.chunks_exact(4)) {
                 *lane = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             }
+            let gate_base = usize::try_from(COUNTER_BYTES / 4).unwrap_or(0);
+            let mut joint_workgroups = [0u32; 3];
+            for (lanes, groups) in joint_workgroups.iter_mut().enumerate() {
+                let base = gate_base + lanes * 4;
+                // The mirror is three `(x, y, z, unused)` blocks; the first lane
+                // of each is the workgroup count.
+                *groups = view
+                    .get(base * 4..base * 4 + 4)
+                    .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+                    .map_or(0, u32::from_le_bytes);
+            }
             drop(view);
             slot.staging.unmap();
             slot.state = SlotState::Idle;
@@ -1850,6 +1962,7 @@ impl GpuResidentRigidWorld {
                 overflow: lanes[COUNTER_OVERFLOW],
                 unsupported: lanes[COUNTER_UNSUPPORTED],
                 skipped: lanes[COUNTER_SKIPPED],
+                joint_workgroups,
                 frame_index: slot.frame,
             });
         }
@@ -1926,6 +2039,19 @@ impl GpuResidentRigidWorld {
             &self.bg_motion,
             1,
         );
+        // The joint stage consumes the same flag, so its argument block is built
+        // here too — before `reset_scratch` clears the lane both builders read.
+        // One workgroup, one frame: the joint stage's own gate costs a single
+        // compute dispatch per frame and no host work.
+        if self.joint_count > 0 {
+            self.dispatch_single(
+                &mut encoder,
+                &self.pipelines.build_joint_args,
+                "build-joint-args",
+                &self.bg_joint_args,
+                1,
+            );
+        }
         self.dispatch(
             &mut encoder,
             &self.pipelines.reset_scratch,
@@ -2024,30 +2150,30 @@ impl GpuResidentRigidWorld {
         // ride along in `joint_row_count` because a row set is relaxed by the
         // number of joint sets sharing a body, which is known before the solve.
         if self.joint_count > 0 {
-            self.dispatch_joint(
+            self.dispatch_joint_indirect(
                 &mut encoder,
                 &self.pipelines.joint_clear,
                 "joint-clear",
-                self.body_capacity,
+                ARGS_BYTES,
             );
-            self.dispatch_joint(
+            self.dispatch_joint_indirect(
                 &mut encoder,
                 &self.pipelines.joint_row_count,
                 "joint-row-count",
-                self.joint_count,
+                0,
             );
-            self.record_scan(&mut encoder, &self.joint_row_scan);
-            self.dispatch_joint(
+            self.record_joint_row_scan(&mut encoder);
+            self.dispatch_joint_indirect(
                 &mut encoder,
                 &self.pipelines.joint_row_fill,
                 "joint-row-fill",
-                self.joint_count,
+                0,
             );
-            self.dispatch_joint(
+            self.dispatch_joint_indirect(
                 &mut encoder,
                 &self.pipelines.joint_row_sort,
                 "joint-row-sort",
-                body_count,
+                ARGS_BYTES,
             );
         }
 
@@ -2086,17 +2212,17 @@ impl GpuResidentRigidWorld {
             // from the previous substep before the first iteration, so a settled
             // joint holds its load instead of re-deriving it from scratch.
             if self.joint_count > 0 {
-                self.dispatch_joint(
+                self.dispatch_joint_indirect(
                     &mut encoder,
                     &self.pipelines.joint_warm_start,
                     "joint-warm-start",
-                    self.joint_count,
+                    0,
                 );
-                self.dispatch_joint(
+                self.dispatch_joint_indirect(
                     &mut encoder,
                     &self.pipelines.joint_apply,
                     "joint-gather-warm-start",
-                    body_count,
+                    ARGS_BYTES,
                 );
             }
             for _ in 0..self.velocity_iterations {
@@ -2119,17 +2245,17 @@ impl GpuResidentRigidWorld {
                 // the joint gather produces. Jacobi within each row set, so the
                 // result stays independent of workgroup scheduling.
                 if self.joint_count > 0 {
-                    self.dispatch_joint(
+                    self.dispatch_joint_indirect(
                         &mut encoder,
                         &self.pipelines.joint_solve,
                         "joint-solve",
-                        self.joint_count,
+                        0,
                     );
-                    self.dispatch_joint(
+                    self.dispatch_joint_indirect(
                         &mut encoder,
                         &self.pipelines.joint_apply,
                         "joint-gather-solve",
-                        body_count,
+                        ARGS_BYTES,
                     );
                 }
             }
@@ -2145,17 +2271,17 @@ impl GpuResidentRigidWorld {
             // energy. The relax iterations below then re-solve the anchor
             // velocities against the corrected pose.
             if self.joint_count > 0 {
-                self.dispatch_joint(
+                self.dispatch_joint_indirect(
                     &mut encoder,
                     &self.pipelines.joint_project,
                     "joint-project",
-                    self.joint_count,
+                    0,
                 );
-                self.dispatch_joint(
+                self.dispatch_joint_indirect(
                     &mut encoder,
                     &self.pipelines.joint_apply_position,
                     "joint-apply-position",
-                    body_count,
+                    ARGS_BYTES,
                 );
             }
             for _ in 0..self.relax_iterations {
@@ -2173,24 +2299,34 @@ impl GpuResidentRigidWorld {
                     parity,
                 );
                 if self.joint_count > 0 {
-                    self.dispatch_joint(
+                    self.dispatch_joint_indirect(
                         &mut encoder,
                         &self.pipelines.joint_relax,
                         "joint-relax",
-                        self.joint_count,
+                        0,
                     );
-                    self.dispatch_joint(
+                    self.dispatch_joint_indirect(
                         &mut encoder,
                         &self.pipelines.joint_apply,
                         "joint-gather-relax",
-                        body_count,
+                        ARGS_BYTES,
                     );
                 }
             }
         }
 
         // Restitution is a per-frame decision against the pre-solve approach
-        // speed, so it runs once after every substep rather than inside them.
+        // speed, so it runs after every substep rather than inside them. Each
+        // sweep is followed by its own gather, so the next sweep sees the normal
+        // velocities this one produced and only has to drive down the residual:
+        // the sweep itself recomputes the impulse from the live velocity, so
+        // repeating it without a gather in between would apply it twice.
+        //
+        // One sweep is the default and is bit-identical to the single-pass
+        // behaviour a world built before this knob existed had. More sweeps cost
+        // one solve plus one gather per sweep and are a per-scene trade: they pay
+        // off when several contact points share a body within one frame, which is
+        // exactly the case a single sweep resolves sequentially.
         self.dispatch_indirect(
             &mut encoder,
             &self.pipelines.restitution_impulse,
@@ -2257,6 +2393,17 @@ impl GpuResidentRigidWorld {
                 &self.metrics.slots[slot].staging,
                 COUNTER_BYTES,
             );
+            // Mirror the joint gate's own argument block into the same slot, so
+            // "the joint stage ran" is a number the host can audit without a
+            // readback stall. The copy is ordered after the gate kernel that
+            // wrote it by being recorded later in the same encoder.
+            encoder.copy_buffer_to_buffer(
+                &self.args_joint,
+                0,
+                &self.metrics.slots[slot].staging,
+                COUNTER_BYTES,
+                JOINT_GATE_BYTES,
+            );
         }
 
         let frame = self.steps;
@@ -2291,6 +2438,73 @@ impl GpuResidentRigidWorld {
                 .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
         }
 
+        Ok(())
+    }
+
+    /// Nudges one body awake by setting its linear velocity, without a sync.
+    ///
+    /// A settled world has no other way in: every wake path is device-side and
+    /// `reset_scratch` clears the per-body wake flags at the head of each frame, so
+    /// a host cannot raise `FLAG_WAKE` between frames and have it survive. This
+    /// method is the deliberate exception — the one place the host writes live
+    /// simulation state — and it exists because the alternative, rebuilding the
+    /// world, would discard exactly the settled state the caller wanted to poke.
+    ///
+    /// It writes three things, each for a reason:
+    ///
+    /// - `flags.x = FLAG_DYNAMIC`, the only way to clear `FLAG_ASLEEP`: while a
+    ///   body is asleep `sleep_update` zeroes its velocity every frame and never
+    ///   wakes it on its own, so a velocity write alone would be discarded.
+    /// - `lin.xyz = linear`, the velocity the body starts the next frame with. The
+    ///   write only covers the flag word, so the packed shape kind beside it is
+    ///   untouched.
+    /// - `counters[COUNTER_MOVED] = 1`, which opens this frame's movement gate:
+    ///   the device is told what its own probe would have reported, that state
+    ///   changed since the last frame. Without it the poke would only take effect
+    ///   one frame later, because the probe that observes the new velocity runs at
+    ///   the *end* of the frame.
+    ///
+    /// Nothing here waits on the device or reads anything back, so
+    /// [`Self::host_sync_count`] does not move, and the writes are ordered before
+    /// every command of the next [`Self::step`] because they travel on the same
+    /// queue. This is a per-poke host write, not a per-frame one: a world stepped
+    /// every frame without a poke still runs with zero host interaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentRigidError::WorldPoisoned`] for a world that has latched a
+    /// run-time fault, and [`ResidentRigidError::InvalidInput`] if `index` is not a
+    /// body of this world or `linear` is not finite.
+    pub fn wake_body(&mut self, index: u32, linear: Vec3) -> Result<(), ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+        if index >= self.body_count {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "wake_body index",
+                reason: "index must address a body of this world",
+            });
+        }
+        if !linear.is_finite() {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "wake_body velocity",
+                reason: "velocity must be finite",
+            });
+        }
+
+        let lane = u64::from(index) * BODY_BYTES;
+        let flags = core::mem::offset_of!(GpuBody, flags);
+        let lin = core::mem::offset_of!(GpuBody, lin);
+        self.queue
+            .write_buffer(&self.bodies, lane + flags as u64, &FLAG_DYNAMIC.to_le_bytes());
+        self.queue.write_buffer(
+            &self.bodies,
+            lane + lin as u64,
+            bytemuck::bytes_of(&[linear.x, linear.y, linear.z, 0.0_f32]),
+        );
+        self.queue.write_buffer(
+            &self.counters,
+            COUNTER_MOVED as u64 * 4,
+            &1_u32.to_le_bytes(),
+        );
         Ok(())
     }
 
@@ -2565,30 +2779,36 @@ impl GpuResidentRigidWorld {
         pass.dispatch_workgroups(groups, 1, 1);
     }
 
-    /// Records one dispatch of a joint pipeline.
+    /// Records one dispatch of a joint pipeline, sized by the joint stage's gate.
     ///
     /// The joint pipelines bind only group 0 — their own table, impulses and row
     /// slab — so they cannot share [`Self::dispatch`], which binds the contact
     /// state at groups 0 through 2. No parity applies: none of the joint buffers
     /// is double-buffered, because no joint pass reads a previous frame's output.
-    fn dispatch_joint(
+    ///
+    /// Every joint dispatch is indirect: the group count lives in
+    /// [`Self::args_joint`], which the gate kernel rewrites each frame from the
+    /// same movement flag the broad phase reads. There is no host-sized joint
+    /// dispatch left, so "the joint stage did nothing on a settled frame" is a
+    /// device-side fact rather than a host-side assumption.
+    ///
+    /// `offset` selects the argument block: `0` for joint-slot passes, one
+    /// [`ARGS_BYTES`] for per-body passes, and two blocks plus one per level for
+    /// the joint row scan.
+    fn dispatch_joint_indirect(
         &self,
         encoder: &mut CommandEncoder,
         pipeline: &ComputePipeline,
         label: &str,
-        count: u32,
+        offset: u64,
     ) {
-        let groups = count.div_ceil(WORKGROUP);
-        if groups == 0 {
-            return;
-        }
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some(label),
             timestamp_writes: None,
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.bg_joint, &[]);
-        pass.dispatch_workgroups(groups, 1, 1);
+        pass.dispatch_workgroups_indirect(&self.args_joint, offset);
     }
 
     /// Records one indirectly-sized dispatch of a resident pipeline.
@@ -2652,6 +2872,61 @@ impl GpuResidentRigidWorld {
         pass.dispatch_workgroups(groups, 1, 1);
     }
 
+    /// Records one single-bind-group dispatch sized by an indirect argument block.
+    fn dispatch_single_indirect(
+        &self,
+        encoder: &mut CommandEncoder,
+        pipeline: &ComputePipeline,
+        label: &str,
+        bind: &BindGroup,
+        args: &Buffer,
+        offset: u64,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.dispatch_workgroups_indirect(args, offset);
+    }
+
+    /// Records the full multi-level scan of the joint row chain, gated per level.
+    ///
+    /// Every level reads its own argument block, so the joint gate's decision
+    /// reaches the scan too: a closed gate makes the whole pyramid zero-sized.
+    /// Each level keeps its own block rather than sharing the level-0 count
+    /// because the scan writes one `block_sums` entry per launched workgroup, and
+    /// a level sized for `n` elements would over-write its shorter child level's
+    /// slab.
+    fn record_joint_row_scan(&self, encoder: &mut CommandEncoder) {
+        let chain = &self.joint_row_scan;
+        debug_assert!(
+            chain.binds.len() <= JOINT_ARGS_LEVELS,
+            "joint row scan is deeper than the joint gate reserves argument blocks for"
+        );
+        for level in 0..chain.binds.len() {
+            self.dispatch_single_indirect(
+                encoder,
+                &self.pipelines.scan_block,
+                "joint-row-scan-block",
+                &chain.binds[level],
+                &self.args_joint,
+                joint_scan_args_offset(level),
+            );
+        }
+        for level in (0..chain.binds.len().saturating_sub(1)).rev() {
+            self.dispatch_single_indirect(
+                encoder,
+                &self.pipelines.add_offsets,
+                "joint-row-scan-add-offsets",
+                &chain.binds[level],
+                &self.args_joint,
+                joint_scan_args_offset(level),
+            );
+        }
+    }
+
     /// Records the full multi-level scan of one chain.
     fn record_scan(&self, encoder: &mut CommandEncoder, chain: &ScanChain) {
         // Down the pyramid: each level in place, emitting the next level of
@@ -2686,6 +2961,16 @@ fn scan_groups(len: usize) -> u32 {
     u32::try_from(len.div_ceil(SCAN_BLOCK))
         .unwrap_or(u32::MAX)
         .min(MAX_GROUPS_PER_DIM)
+}
+
+/// Byte offset of the joint gate's argument block for joint row scan `level`.
+///
+/// The gate reserves one block per level, so the offset is a plain stride past the
+/// joint-slot and per-body blocks. A chain deeper than the reservation is
+/// impossible for a `u32` body capacity (five levels suffice for `u32::MAX`
+/// elements) and `record_joint_row_scan` asserts it.
+fn joint_scan_args_offset(level: usize) -> u64 {
+    2 * ARGS_BYTES + level.min(JOINT_ARGS_LEVELS - 1) as u64 * ARGS_BYTES
 }
 
 /// The validated packed bodies and their initial primitive boxes.
