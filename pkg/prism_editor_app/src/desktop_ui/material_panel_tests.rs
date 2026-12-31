@@ -38,6 +38,12 @@ fn layer(
     .expect("valid layer spec")
 }
 
+fn one_layer_stack() -> LayerStack {
+    let mut stack = two_layer_stack();
+    stack.remove_layer("base").unwrap();
+    stack
+}
+
 fn two_layer_stack() -> LayerStack {
     let mut stack =
         LayerStack::new("stack", "material", surface(4, 10)).expect("valid empty stack");
@@ -3180,4 +3186,86 @@ fn material_panel_publish_manifest_records_the_spectral_mode() {
     let manifest = Json::parse(&manifest);
     assert_eq!(manifest.get("film_spectrum").text(), "spectral");
     assert_eq!(manifest.get("medium_model").text(), "absorption_only");
+}
+
+#[test]
+fn material_panel_deletes_a_layer_from_the_graph_view_and_keeps_the_neighbour() {
+    let mut panel = panel();
+    switch_to(&mut panel, MaterialPanelView::Graph);
+    let revision = panel.workbench().revision();
+
+    // No selection: reported, never an edit.
+    panel
+        .event("material:view:graph:delete", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(
+        panel.status(),
+        "error: select a layer in the graph view before deleting it"
+    );
+    assert_eq!(panel.workbench().revision(), revision);
+
+    panel
+        .event("material:view:graph:select:coat", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:view:graph:delete", &UiEvent::Activate)
+        .unwrap();
+    let stack = panel.layer_stack().unwrap();
+    assert_eq!(
+        stack.layers().iter().map(|layer| layer.id()).collect::<Vec<_>>(),
+        ["base"]
+    );
+    assert_eq!(stack.layer_index("coat"), None);
+    assert_eq!(panel.workbench().revision(), revision + 1);
+    assert!(panel.workbench().is_dirty());
+    // The neighbour stays selected so repeated deletes keep working.
+    assert_eq!(
+        panel.status(),
+        format!("deleted layer coat, selected base (revision {})", revision + 1)
+    );
+    assert_eq!(
+        panel.workbench().view(&panel.profile()).unwrap().selected_layer.as_deref(),
+        Some("base")
+    );
+    // Still the graph view: deletion is an edit, not a view switch.
+    assert_eq!(panel.view(), MaterialPanelView::Graph);
+
+    // Undo restores the deleted layer.
+    panel
+        .event("material:undo", &UiEvent::Activate)
+        .unwrap();
+    let stack = panel.layer_stack().unwrap();
+    assert_eq!(
+        stack.layers().iter().map(|layer| layer.id()).collect::<Vec<_>>(),
+        ["coat", "base"]
+    );
+}
+
+#[test]
+fn material_panel_refuses_to_empty_the_stack() {
+    // A one-layer stack is the boundary: deleting it would leave no layer to
+    // compile, so the panel reports the refusal and leaves the document alone.
+    let mut panel = MaterialLayerStackPanel::from_layer_stack(
+        one_layer_stack(),
+        profile(&[]),
+        template(),
+    )
+    .expect("panel from one-layer stack");
+    switch_to(&mut panel, MaterialPanelView::Medium);
+    let revision = panel.workbench().revision();
+    let before = format!("{:?}", panel.layer_stack().unwrap());
+
+    panel
+        .event("material:view:medium:select:coat", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:view:medium:delete", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(
+        panel.status(),
+        "error: cannot delete layer coat: a stack keeps at least one layer"
+    );
+    assert_eq!(panel.workbench().revision(), revision);
+    assert!(!panel.workbench().is_dirty());
+    assert_eq!(format!("{:?}", panel.layer_stack().unwrap()), before);
 }

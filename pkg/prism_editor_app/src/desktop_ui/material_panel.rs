@@ -70,6 +70,16 @@ const MEDIUM_SELECT_PREFIX: &str = "material:view:medium:select:";
 /// survive the move.
 const GRAPH_UP_KEY: &str = "material:view:graph:up";
 const GRAPH_DOWN_KEY: &str = "material:view:graph:down";
+/// Graph-view deletion of the selected layer.
+///
+/// The graph view is where a reader sees order and cost, so it must also be
+/// able to drop a layer without going back to the layer list. Deletion is a
+/// normal stack edit (revision, dirty, stale validation, undo) and keeps the
+/// neighbour selected; it refuses to empty the stack, because a stack without
+/// layers has no substrate interface to compile.
+const GRAPH_DELETE_KEY: &str = "material:view:graph:delete";
+/// Medium-view deletion of the selected layer, same contract as the graph one.
+const MEDIUM_DELETE_KEY: &str = "material:view:medium:delete";
 /// Medium-view step actions. Each one is a normal stack edit of the selected
 /// layer's medium, so it bumps the revision, dirties the stack, stales a
 /// recorded validation and enters the undo history.
@@ -966,6 +976,55 @@ impl MaterialLayerStackPanel {
         self.move_layer(&id, up)
     }
 
+    /// Deletes the selected layer and keeps its neighbour selected.
+    ///
+    /// The stack keeps at least one layer: a layer stack is compiled top layer
+    /// first down to the substrate interface, so an empty stack has nothing to
+    /// compile. The refusal is a panel policy, reported in the status line, and
+    /// it leaves the document untouched.
+    fn graph_delete(&mut self) -> Result<(), String> {
+        let Some(id) = self.selected_layer_id() else {
+            self.status = "error: select a layer in the graph view before deleting it".to_owned();
+            return Ok(());
+        };
+        let (index, count) = {
+            let stack = self
+                .workbench
+                .layer_stack()
+                .map_err(|error| error.to_string())?;
+            let index = stack
+                .layer_index(&id)
+                .ok_or_else(|| format!("unknown layer: {id}"))?;
+            (index, stack.layer_count())
+        };
+        if count <= 1 {
+            self.status =
+                format!("error: cannot delete layer {id}: a stack keeps at least one layer");
+            return Ok(());
+        }
+        let neighbour = {
+            let stack = self
+                .workbench
+                .layer_stack()
+                .map_err(|error| error.to_string())?;
+            let next = if index + 1 < count { index + 1 } else { index - 1 };
+            stack.layers().get(next).map(|layer| layer.id().to_owned())
+        };
+        let revision = self
+            .workbench
+            .remove_layer(&id)
+            .map_err(|error| error.to_string())?;
+        self.status = format!("deleted layer {id} (revision {revision})");
+        if let Some(neighbour) = neighbour {
+            if self.workbench.select_layer(&neighbour).is_ok() {
+                self.status = format!(
+                    "deleted layer {id}, selected {neighbour} (revision {revision})"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn adjust_roughness(&mut self, id: &str, delta: f32) -> Result<(), String> {
         let stack = self
             .workbench
@@ -1691,6 +1750,7 @@ impl MaterialLayerStackPanel {
         for (key, label, width) in [
             (GRAPH_UP_KEY, "Move up", 76.0),
             (GRAPH_DOWN_KEY, "Move down", 84.0),
+            (GRAPH_DELETE_KEY, "Delete", 68.0),
         ] {
             move_row = move_row.child(button(key, label, width));
             bindings.push((key.to_owned(), UiTrigger::Activate));
@@ -2465,6 +2525,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             PickLayer(String),
             GraphUp,
             GraphDown,
+    GraphDelete,
             MediumScatteringUp,
             MediumScatteringDown,
             MediumAbsorptionUp,
@@ -2498,6 +2559,8 @@ impl DesktopPanel for MaterialLayerStackPanel {
             STATE_BINDING_CLEAR_KEY => Action::StateClear,
             GRAPH_UP_KEY => Action::GraphUp,
             GRAPH_DOWN_KEY => Action::GraphDown,
+            GRAPH_DELETE_KEY => Action::GraphDelete,
+            MEDIUM_DELETE_KEY => Action::GraphDelete,
             MEDIUM_SCATTERING_UP_KEY => Action::MediumScatteringUp,
             MEDIUM_SCATTERING_DOWN_KEY => Action::MediumScatteringDown,
             MEDIUM_ABSORPTION_UP_KEY => Action::MediumAbsorptionUp,
@@ -2737,6 +2800,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Action::PickLayer(id) => self.select(&id),
             Action::GraphUp => self.graph_move(true),
             Action::GraphDown => self.graph_move(false),
+            Action::GraphDelete => self.graph_delete(),
             Action::MediumScatteringUp => self.step_medium_scattering(MEDIUM_STEP),
             Action::MediumScatteringDown => self.step_medium_scattering(-MEDIUM_STEP),
             Action::MediumAbsorptionUp => self.step_medium_absorption(MEDIUM_STEP),
