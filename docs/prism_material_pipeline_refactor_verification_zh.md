@@ -4857,3 +4857,19 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 * 求积侧的膜反射率用绝对折射率对 `(eta*incident, incident)`，即从层内看向层外；薄膜无损耗，反射率互易，因此与方向瓣侧（从外看内）一致。`zero_thickness_film_matches_the_bare_interface` 是这条配对的回归哨兵。
 * 光谱模式刻意保留三通道求积上色：32 步求积 × 4 波长的代价与二阶色差不成比例，测试把“每个有膜界面恰一次三通道求值”钉住，防止例外扩散。
 * 有膜 slab 的两条解析对拍原先用裸 Fresnel 的内部回返积分预测多次散射分母，属于同一条近似；本轮把它们升级成 `internal_return_film`，判据不变（5e-3）。
+
+## 8.98 2026-12-31 L36 图视图与介质视图的删层
+
+8.98.1 结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_editor_app --lib` | **154 passed / 0 failed**（基线 152） |
+| `material_panel_deletes_a_layer_from_the_graph_view_and_keeps_the_neighbour` | 通过：无选中只报错、删除后邻居选中、revision +1、dirty、undo 复原 |
+| `material_panel_refuses_to_empty_the_stack` | 通过：单层栈删除被拒，revision/dirty/文档快照均不变 |
+
+8.98.2 说明
+
+* 两个视图共用同一个动作（`Action::GraphDelete`），键名各自保留，因为面板的键集合由渲染决定，视图切换后旧键必须消失。
+* “栈至少留一层”实现为面板策略而非 `LayerStack` 约束：`remove_layer` 仍允许删空，这样加载一个结构不完整的旧文档时不会被解析层拦住。
+* 删除按钮追加在图视图既有的重排行内，工具栏与层列表的行位置都不变，900 px 裁剪区的既有可达性测试继续通过。

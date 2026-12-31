@@ -5537,6 +5537,40 @@ let layer_orq=select(vec3<f32>(layer_refq),layer_orfq,layer_olf[layer_oi]>0.5);
 2. 光谱模式的增益上色仍是三通道近似（见 17.7.80.3）。
 3. GPU 侧数值复核（`physical_gpu_filmed_layers_match_cpu_interference_response`）本轮没能跑：`pkg/prism_render_app` 编译被同一仓库其它会话的半成品（`text/unit/gi_incident_lighting.rs`、`src/lighting_trace_gpu.rs`）挡住，只在 CPU/生成器层面完成验证。
 
+#### 17.7.81 L36：图视图与介质视图的删层（2026-12-31）
+
+##### 17.7.81.1 为什么把删除放进这两个视图
+
+L26 把图视图做成“看结构与成本、重排层”的地方，L27 补了邻层插入，于是唯一还留在层列表里的结构操作就是删除。可一个正在读 `graph:` 行或介质行的人，要删掉刚看明白的那一层却得先切回层列表——视图的语义因此不完整。本轮给图视图与介质视图各加一个删除动作，作用对象是**当前选中层**，与两个视图已有的选择行同源。
+
+##### 17.7.81.2 契约
+
+| 项 | 行为 |
+| --- | --- |
+| 动作键 | `material:view:graph:delete`、`material:view:medium:delete`（同一个 `Action::GraphDelete`） |
+| 无选中 | 只写状态 `error: select a layer in the graph view before deleting it`，不动文档 |
+| 会清空栈 | 拒绝：`error: cannot delete layer <id>: a stack keeps at least one layer`，不动文档、不动 revision、不置 dirty |
+| 正常删除 | 走 workbench 的 `remove_layer`（revision +1、置 dirty、已记录的验证标 stale、进 undo 历史），然后选中相邻层（优先下方，末层时取上方） |
+| 状态串 | `deleted layer <id>, selected <neighbour> (revision <n>)`；邻居选择失败时退化为 `deleted layer <id> (revision <n>)` |
+| 视图 | 删除后仍停在本视图——它是编辑，不是视图切换 |
+
+“栈至少留一层”是一条面板策略，不是 `LayerStack` 的新约束：`remove_layer` 本身允许删到空，但空栈没有可编译的顶层，发布与验证门禁都会挡下来，与其让用户走到那种状态再报错，不如在删除时就说清楚。
+
+##### 17.7.81.3 证据
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_editor_app --lib` | **154 passed / 0 failed**（基线 152，+2） |
+| `material_panel_deletes_a_layer_from_the_graph_view_and_keeps_the_neighbour` | 无选中被拒且 revision 不变；删 `coat` 后栈只剩 `base`、revision +1、dirty、邻居被选中、状态串带 revision；undo 后 `coat` 回到栈顶 |
+| `material_panel_refuses_to_empty_the_stack` | 单层栈在介质视图删除被拒，状态串如上，revision 不变、不置 dirty、文档快照不变 |
+| 按钮可达性 | 删除按钮追加在图视图既有的重排行（`Move up`/`Move down` 之后，68 px），工具栏与其它行位置不变 |
+
+##### 17.7.81.4 仍未完成
+
+1. 介质视图的重排按钮仍未提供（只有图视图有 `Move up`/`Move down`）。
+2. 删除不提供“删除并复制到剪贴板”之类的补偿动作，只有 undo。
+3. 发布仍是两个文件的暂存提交，没有目录级原子性（见 §18.33）。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
@@ -6255,7 +6289,8 @@ L27 关闭了“纤维/绒面”这一物理能力档的第一条：
 | 分层 CPU 求值成本（§17.7.79） | 已量化并加量级门禁（2/3/4 层 `195 µs / 2.5 ms / 21 ms` 每次采样） |
 | 主帧全链 readback golden / 跨后端多适配器 P50-P95-P99 / realtime↔PT 图像 parity | 仍开放 |
 | 介质不看 GI 与折射阴影、完整 MaterialX、GPU 编译调度接入消费方 | 仍开放 |
-| 图视图删除层、目录级原子发布、release 成本复核、按权剪枝 | 仍开放 |
+| 图视图与介质视图删除层（§17.7.81） | **已关闭**（栈至少留一层；undo 可恢复） |
+| 目录级原子发布、release 成本复核、按权剪枝、介质视图重排按钮 | 仍开放 |
 
 ## 18.32 2026-12-31 裁决更新（截至 L30）
 
