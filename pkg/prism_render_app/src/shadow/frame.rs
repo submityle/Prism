@@ -39,7 +39,9 @@ use alloc::vec::Vec;
 use std::sync::{Mutex, MutexGuard};
 
 use prism_math::Vec3;
-use prism_render_driver::{BindGroupId, RenderDevice, RenderQueue, TextureId, TextureViewId};
+use prism_render_driver::{
+    BindGroupId, RenderDevice, RenderQueue, SamplerId, TextureId, TextureViewId,
+};
 
 use super::caster::{
     ShadowCasterBatch, ShadowCasterLayouts, ShadowCasterStats, ShadowCasters,
@@ -353,6 +355,20 @@ impl ShadowGpuResources {
         let state = self.lock();
         let pool = state.pool.as_ref()?;
         (plan.is_active() && pool.texture().is_some()).then(|| pool.bind_group(plan))
+    }
+
+    /// The live atlas view and the comparison sampler that reads it, when a map
+    /// exists.
+    ///
+    /// GI hit-point shadows need both as *objects* rather than as a bind group:
+    /// the evaluator's layout already owns its bind-group slots, so the trace
+    /// binds these two next to its own tables instead of reusing the
+    /// composite's group.
+    #[must_use]
+    pub(crate) fn atlas_view_and_sampler(&self) -> Option<(TextureViewId, SamplerId)> {
+        let state = self.lock();
+        let pool = state.pool.as_ref()?;
+        Some((pool.array_view()?, pool.sampler()))
     }
 
     /// Rebuilds every GPU object for `generation`, dropping pipeline handles for

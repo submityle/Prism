@@ -378,6 +378,16 @@ impl ShadowMapPool {
         self.target.as_ref().map(|target| target.array_view)
     }
 
+    /// The comparison sampler every shadow lookup uses.
+    ///
+    /// Shared rather than duplicated: the evaluator samples the same layers
+    /// with the same filter, and a second sampler with different settings would
+    /// make GI and primary visibility disagree about the same texel.
+    #[must_use]
+    pub fn sampler(&self) -> SamplerId {
+        self.sampler
+    }
+
     /// The depth array itself, for the frame graph's layer imports.
     #[must_use]
     pub fn texture(&self) -> Option<TextureId> {
