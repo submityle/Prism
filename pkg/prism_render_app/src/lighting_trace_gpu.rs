@@ -992,6 +992,16 @@ pub struct NativeGiMaterialEvaluatorInput<'a> {
     /// block yet, so the flag it sets is an ABI promise rather than a shading
     /// change.
     pub frame_shadow: Option<crate::shadow::ShadowFramePlan>,
+    /// This frame's shadow atlas, viewed as one layer per caster face/slot.
+    ///
+    /// The evaluator's group-1 layout always carries the depth texture and the
+    /// comparison sampler (bindings 10 and 11), because the pipeline layout is
+    /// fixed at device creation while the suffix block is per frame. A frame
+    /// without a plan therefore binds a 1x1 neutral atlas and every read is
+    /// gated on the suffix flag, which keeps such a frame bit-identical.
+    pub shadow_atlas: Option<rhi::TextureViewId>,
+    /// Comparison sampler paired with `shadow_atlas`.
+    pub shadow_sampler: Option<rhi::SamplerId>,
 }
 
 impl<'a> NativeGiMaterialEvaluatorInput<'a> {
@@ -1059,6 +1069,8 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
             direct_textures: None,
             lobe_sample_budget: None,
             frame_shadow: None,
+            shadow_atlas: None,
+            shadow_sampler: None,
         }
     }
 
@@ -1115,8 +1127,28 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
         self
     }
 
+    /// Binds the atlas the plan's matrices project into.
+    ///
+    /// Passed separately from the plan because the plan is pure CPU data: the
+    /// caller proves the atlas and sampler belong to the same device as the
+    /// trace. Both must be supplied together; a half-bound pair is rejected by
+    /// `validate` rather than silently sampling the neutral dummy.
+    #[must_use]
+    pub fn with_shadow_atlas(
+        mut self,
+        atlas: rhi::TextureViewId,
+        sampler: rhi::SamplerId,
+    ) -> Self {
+        self.shadow_atlas = Some(atlas);
+        self.shadow_sampler = Some(sampler);
+        self
+    }
+
     fn validate(self, bindless: bool) -> Result<(), TraceGpuError> {
         self.incident_lighting.validate()?;
+        if self.shadow_atlas.is_some() != self.shadow_sampler.is_some() {
+            return Err(TraceGpuError::InvalidMaterialEvaluator);
+        }
         if let Some(owner) = &self.frame_owner {
             let material = owner.material();
             let execution = owner.execution();
@@ -2534,6 +2566,12 @@ pub struct LightingTraceGpu {
     evaluator_dummy_vt_atlas: rhi::TextureId,
     evaluator_dummy_vt_atlas_view: rhi::TextureViewId,
     evaluator_dummy_vt_sampler: rhi::SamplerId,
+    /// Neutral stand-in for `shadow_atlas`: one layer, cleared depth of 1.0 by
+    /// the default clear, so a gated read that somehow reached it would compare
+    /// as fully lit rather than as fully shadowed.
+    evaluator_dummy_shadow_atlas: rhi::TextureId,
+    evaluator_dummy_shadow_atlas_view: rhi::TextureViewId,
+    evaluator_dummy_shadow_sampler: rhi::SamplerId,
     bindless: bool,
     packed_execution_table: Vec<u32>,
     /// Latest packed light tree for `light_tree_epoch`'s publication.
@@ -2804,6 +2842,27 @@ impl LightingTraceGpu {
                 ty: rhi::BindingType::Sampler(rhi::SamplerBindingType::Filtering),
                 count: None,
             },
+            // 10 and 11: this frame's shadow atlas and its comparison sampler.
+            // Unconditional in both variants: the pipeline layout is built once
+            // per device while the suffix block is per frame, and the bindless
+            // generation table already owns 9. A frame with no plan binds the
+            // neutral dummy and never reads it.
+            rhi::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: rhi::ShaderStages::COMPUTE,
+                ty: rhi::BindingType::Texture {
+                    sample_type: rhi::TextureSampleType::Depth,
+                    view_dimension: rhi::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            rhi::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: rhi::ShaderStages::COMPUTE,
+                ty: rhi::BindingType::Sampler(rhi::SamplerBindingType::Comparison),
+                count: None,
+            },
         ];
         if bindless {
             evaluator_vt_entries.extend([
@@ -2959,6 +3018,35 @@ impl LightingTraceGpu {
             },
         );
         let evaluator_dummy_vt_sampler = device.create_sampler(&rhi::SamplerDescriptor::default());
+        // The shadow pair must exist even on frames that publish no block, so
+        // the group-1 layout and therefore the pipeline layout never vary. A
+        // one-layer depth texture is the smallest legal D2Array target for a
+        // `texture_depth_2d_array`, and `LessEqual` matches the comparison the
+        // composite's sampler performs.
+        let evaluator_dummy_shadow_atlas = device.create_texture(&rhi::TextureDescriptor {
+            label: Some("native-gi-evaluator-disabled-shadow-atlas".into()),
+            size: rhi::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rhi::TextureDimension::D2,
+            format: rhi::TextureFormat::Depth32Float,
+            usage: rhi::TextureUsages::TEXTURE_BINDING,
+        });
+        let evaluator_dummy_shadow_atlas_view = device.create_texture_view(
+            evaluator_dummy_shadow_atlas,
+            &rhi::TextureViewDescriptor {
+                dimension: rhi::TextureViewDimension::D2Array,
+                ..rhi::TextureViewDescriptor::default()
+            },
+        );
+        let evaluator_dummy_shadow_sampler = device.create_sampler(&rhi::SamplerDescriptor {
+            compare: Some(rhi::CompareFunction::LessEqual),
+            ..rhi::SamplerDescriptor::default()
+        });
         let material_candidate_layout =
             device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
                 label: Some("lighting-gi-material-candidate-build-layout".into()),
@@ -3083,6 +3171,9 @@ impl LightingTraceGpu {
             evaluator_dummy_vt_atlas,
             evaluator_dummy_vt_atlas_view,
             evaluator_dummy_vt_sampler,
+            evaluator_dummy_shadow_atlas,
+            evaluator_dummy_shadow_atlas_view,
+            evaluator_dummy_shadow_sampler,
             packed_rays: Vec::new(),
             packed_execution_table: Vec::new(),
             packed_light_tree: Vec::new(),
@@ -3724,6 +3815,13 @@ impl LightingTraceGpu {
                 ),
                 |vt| (vt.atlas_view, vt.sampler),
             );
+            // A frame with a plan binds the live atlas; every other frame binds
+            // the neutral dummy. The pair is not an optional layout entry, so
+            // both branches must supply one, and the cache key records which.
+            let (shadow_view, shadow_sampler) = evaluator.shadow_atlas.zip(evaluator.shadow_sampler).unwrap_or((
+                self.evaluator_dummy_shadow_atlas_view,
+                self.evaluator_dummy_shadow_sampler,
+            ));
             let direct_owner = evaluator
                 .direct_textures
                 .as_ref()
@@ -3747,6 +3845,8 @@ impl LightingTraceGpu {
                 previous,
                 previous_view,
                 previous_sampler,
+                previous_shadow_view,
+                previous_shadow_sampler,
                 previous_generation,
                 previous_sizes,
             )) = self.upload.evaluator_vt_bind_group
@@ -3754,6 +3854,8 @@ impl LightingTraceGpu {
                 if previous == material_group_buffers
                     && previous_view == atlas_view
                     && previous_sampler == sampler
+                    && previous_shadow_view == shadow_view
+                    && previous_shadow_sampler == shadow_sampler
                     && previous_generation == direct_generation
                     && previous_sizes == material_group_sizes
                     && !owner_changed
@@ -3766,6 +3868,8 @@ impl LightingTraceGpu {
                         material_group_sizes,
                         atlas_view,
                         sampler,
+                        shadow_view,
+                        shadow_sampler,
                         direct_owner.as_deref(),
                     );
                     self.upload.evaluator_vt_bind_group = Some((
@@ -3773,6 +3877,8 @@ impl LightingTraceGpu {
                         material_group_buffers,
                         atlas_view,
                         sampler,
+                        shadow_view,
+                        shadow_sampler,
                         direct_generation,
                         material_group_sizes,
                     ));
@@ -3784,6 +3890,8 @@ impl LightingTraceGpu {
                     material_group_sizes,
                     atlas_view,
                     sampler,
+                    shadow_view,
+                    shadow_sampler,
                     direct_owner.as_deref(),
                 );
                 self.upload.evaluator_vt_bind_group = Some((
@@ -3791,6 +3899,8 @@ impl LightingTraceGpu {
                     material_group_buffers,
                     atlas_view,
                     sampler,
+                    shadow_view,
+                    shadow_sampler,
                     direct_generation,
                     material_group_sizes,
                 ));
@@ -4201,6 +4311,8 @@ impl LightingTraceGpu {
         sizes: [u64; 5],
         atlas_view: rhi::TextureViewId,
         sampler: rhi::SamplerId,
+        shadow_view: rhi::TextureViewId,
+        shadow_sampler: rhi::SamplerId,
         direct_owner: Option<&NativeMaterialTextureBindingOwner>,
     ) -> rhi::BindGroupId {
         let mut entries = buffers
@@ -4232,6 +4344,14 @@ impl LightingTraceGpu {
             rhi::BindGroupEntry {
                 binding: 8,
                 resource: rhi::BindingResource::Sampler(sampler),
+            },
+            rhi::BindGroupEntry {
+                binding: 10,
+                resource: rhi::BindingResource::TextureView(shadow_view),
+            },
+            rhi::BindGroupEntry {
+                binding: 11,
+                resource: rhi::BindingResource::Sampler(shadow_sampler),
             },
         ]);
         if self.bindless {
@@ -4417,6 +4537,11 @@ impl Drop for LightingTraceGpu {
             self.evaluator_dummy_vt_atlas_view,
             self.evaluator_dummy_vt_sampler,
         );
+        let (shadow_texture, shadow_view, shadow_sampler) = (
+            self.evaluator_dummy_shadow_atlas,
+            self.evaluator_dummy_shadow_atlas_view,
+            self.evaluator_dummy_shadow_sampler,
+        );
         let device = self.device.clone();
         self.resource_owner.retire(Box::new(move || {
             drop(upload);
@@ -4430,6 +4555,9 @@ impl Drop for LightingTraceGpu {
             device.destroy_texture_view(view);
             device.destroy_texture(texture);
             device.destroy_sampler(sampler);
+            device.destroy_texture_view(shadow_view);
+            device.destroy_texture(shadow_texture);
+            device.destroy_sampler(shadow_sampler);
             for pipeline in pipelines.into_iter().chain(retired_pipelines) {
                 device.destroy_compute_pipeline(pipeline);
             }
@@ -5146,6 +5274,21 @@ fn material_candidate_shader_source() -> String {
     source
 }
 
+/// CPU mirror of the hit point's punctual shadow path (D1): the suffix block
+/// ABI, the slot word offsets, the matrix decode, the cube face convention and
+/// the gates that must reject before the atlas is read.
+#[cfg(test)]
+mod hit_shadow_mirror {
+    use super::*;
+    include!("../text/unit/gi_hit_shadow_mirror.rs");
+}
+
+#[cfg(test)]
+mod hit_shadow_gpu {
+    use super::*;
+    include!("../text/unit/gi_hit_shadow_gpu.rs");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5618,6 +5761,8 @@ mod tests {
                 size_bytes: 32,
             }),
         frame_shadow: None,
+        shadow_atlas: None,
+        shadow_sampler: None,
         }
         .with_direct_textures(Some(owner));
         assert_eq!(evaluator.config.texture_slot_count, slot_count);
@@ -5740,6 +5885,8 @@ mod tests {
                 size_bytes: 32,
             }),
         frame_shadow: None,
+        shadow_atlas: None,
+        shadow_sampler: None,
         };
 
         let mut too_short = evaluator();
@@ -6252,6 +6399,8 @@ mod tests {
             [32, 32, 32, 0, 32],
             trace.evaluator_dummy_vt_atlas_view,
             trace.evaluator_dummy_vt_sampler,
+            trace.evaluator_dummy_shadow_atlas_view,
+            trace.evaluator_dummy_shadow_sampler,
             None,
         );
         let groups = device.groups.lock().unwrap();
@@ -6292,6 +6441,17 @@ mod tests {
         assert_eq!(
             resource_for(8),
             rhi::BindingResource::Sampler(trace.evaluator_dummy_vt_sampler)
+        );
+        // The shadow pair is unconditional: a frame with no plan binds the
+        // neutral depth array and its comparison sampler, so the group matches
+        // the layout the pipeline was built against.
+        assert_eq!(
+            resource_for(10),
+            rhi::BindingResource::TextureView(trace.evaluator_dummy_shadow_atlas_view)
+        );
+        assert_eq!(
+            resource_for(11),
+            rhi::BindingResource::Sampler(trace.evaluator_dummy_shadow_sampler)
         );
         drop(groups);
         drop(trace);
@@ -6668,6 +6828,8 @@ mod tests {
             direct_textures: None,
             lobe_sample_budget: None,
         frame_shadow: None,
+        shadow_atlas: None,
+        shadow_sampler: None,
         }
         .with_direct_textures(direct_texture_owner)
         .with_lobe_sample_budget(lobe_sample_budget);
@@ -7566,6 +7728,8 @@ mod tests {
                 size_bytes: 32,
             }),
         frame_shadow: None,
+        shadow_atlas: None,
+        shadow_sampler: None,
         }
         .with_direct_textures(direct_texture_owner);
         let evaluator = if let Some(probe) = scene_probe {

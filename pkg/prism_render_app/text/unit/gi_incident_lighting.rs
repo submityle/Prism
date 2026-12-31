@@ -480,6 +480,8 @@ fn incident_light_edits_reuse_the_prepared_execution_allocation_and_binding() {
                 size_bytes: 32,
             }),
         frame_shadow: None,
+        shadow_atlas: None,
+        shadow_sampler: None,
         };
         let _recorder = pass
             .prepare_graph_with_material_evaluator(

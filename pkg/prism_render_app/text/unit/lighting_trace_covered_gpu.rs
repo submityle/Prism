@@ -376,6 +376,8 @@ impl CoveredGpuFixture {
             direct_textures: None,
             lobe_sample_budget: Some(lobe_sample_budget),
         frame_shadow: None,
+        shadow_atlas: None,
+        shadow_sampler: None,
         }
         .with_direct_textures(direct_textures);
         Some(Self {

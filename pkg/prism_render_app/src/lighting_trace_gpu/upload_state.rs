@@ -41,6 +41,10 @@ pub(super) struct TraceUploadState {
         [rhi::BufferId; 5],
         rhi::TextureViewId,
         rhi::SamplerId,
+        // The shadow pair is part of the key: a frame that turns its atlas on
+        // or off must not reuse a group bound to the other one.
+        rhi::TextureViewId,
+        rhi::SamplerId,
         Option<rhi::BufferId>,
         [u64; 5],
     )>,

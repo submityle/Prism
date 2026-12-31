@@ -371,6 +371,15 @@ fn prism_native_registered_evaluate(
 // keeps the evaluator below Metal's combined storage-buffer stage limit while
 // preserving both validated tables as real GPU data.
 @group(2) @binding(0) var<storage, read> execution_table: array<u32>;
+// This frame's shadow atlas, sampled with a comparison sampler at explicit LOD
+// 0. The slot tables and the per-layer matrices do *not* arrive here: the
+// evaluator already spends the portable eight storage slots, so they travel as
+// words in the execution suffix (see `native_incident_shadow_block_base`).
+// Bindings 10 and 11: the material contract beneath already owns 0..9 in both
+// variants (9 is the bindless generation table), so the shadow pair starts at
+// 10.
+@group(1) @binding(10) var native_shadow_atlas: texture_depth_2d_array;
+@group(1) @binding(11) var native_shadow_sampler: sampler_comparison;
 // The shared strict sampler owns the existing material bindings 5..8, including
 // the runtime page table clipped against its published entry_count.
 
@@ -677,6 +686,128 @@ fn native_incident_punctual_base() -> u32 {
 fn native_incident_area_base() -> u32 {
     return native_incident_punctual_base()+execution_table[native_incident_base()+3u]*20u;
 }
+
+// ---------------------------------------------------------------------------
+// This frame's shadow tables, decoded out of the execution suffix.
+//
+// The suffix header's word 5 is a flags word; bit 0 announces a
+// self-describing block that starts right after the area rows
+// (`lighting_trace_gpu/incident_lighting.rs`). The block is
+// `16` header words, then the `308` words of the composite's `ShadowUniforms`,
+// then `608` words of column-major `mat4x4<f32>`, one matrix per atlas layer in
+// the same order the caster pass wrote them (`world-to-light-clip`, so a hit
+// point is projected directly and never inverted).
+//
+// Decoding by word rather than declaring a second uniform block keeps one
+// publication for both lanes and costs no extra binding size. Every accessor
+// below is bounds-clipped and returns a neutral value when the block is absent,
+// so a frame published before the block existed reads exactly the words it read
+// then.
+// ---------------------------------------------------------------------------
+const NATIVE_SHADOW_BLOCK_HEADER_WORDS: u32 = 16u;
+const NATIVE_SHADOW_UNIFORM_WORDS: u32 = 308u;
+const NATIVE_SHADOW_MATRIX_WORDS: u32 = 608u;
+const NATIVE_SHADOW_MATRIX_WORDS_PER_LAYER: u32 = 16u;
+const NATIVE_SHADOW_BLOCK_WORDS: u32 = 16u + 308u + 608u;
+const NATIVE_SHADOW_MATRIX_COUNT: u32 = 38u;
+// Word offsets inside the `308`-word uniform block (`shadow/composite.rs`
+// `ShadowUniforms`): a `16`-byte header, then `16` cascade, `8` spot, `8` area
+// and `6` point slots of eight words each. Only the spot and point bands are
+// consumed here; the directional band is the composite's.
+const NATIVE_SHADOW_WORD_RESOLUTION: u32 = 2u;
+const NATIVE_SHADOW_WORD_FLAGS: u32 = 3u;
+const NATIVE_SHADOW_WORD_SPOTS: u32 = 132u;
+const NATIVE_SHADOW_WORD_POINTS: u32 = 260u;
+const NATIVE_SHADOW_SPOT_CAPACITY: u32 = 8u;
+// One cube per frame: the composite publishes at most `SHADOW_POINT_CUBES`
+// point slot, and its band's six rows are future headroom, not scanned here.
+const NATIVE_SHADOW_POINT_CAPACITY: u32 = 1u;
+const NATIVE_SHADOW_SLOT_WORDS: u32 = 8u;
+// The uniform block's own flag bits, spelled like the composite's so a frame
+// that sets `normal offset` moves the receiver the same way in both lanes.
+const NATIVE_SHADOW_FLAG_NORMAL_OFFSET: u32 = 2u;
+const NATIVE_SHADOW_SPOT_COUNT_SHIFT: u32 = 12u;
+const NATIVE_SHADOW_SPOT_COUNT_MASK: u32 = 0xfu << 12u;
+const NATIVE_SHADOW_POINT_COUNT_SHIFT: u32 = 16u;
+const NATIVE_SHADOW_POINT_COUNT_MASK: u32 = 0xfu << 16u;
+// One 3x3 comparison kernel, the composite's tap count and radius. A different
+// tap count here would move every penumbra edge by whole texels relative to the
+// primary frame.
+const NATIVE_SHADOW_PCF_RADIUS: i32 = 1;
+const NATIVE_SHADOW_PCF_TAPS: f32 = 9.0;
+// A cube's six faces in `CubeFace::ALL` order (+X, -X, +Y, -Y, +Z, -Z).
+const NATIVE_SHADOW_FACE_POSITIVE_X: u32 = 0u;
+const NATIVE_SHADOW_FACE_NEGATIVE_X: u32 = 1u;
+const NATIVE_SHADOW_FACE_POSITIVE_Y: u32 = 2u;
+const NATIVE_SHADOW_FACE_NEGATIVE_Y: u32 = 3u;
+const NATIVE_SHADOW_FACE_POSITIVE_Z: u32 = 4u;
+const NATIVE_SHADOW_FACE_NEGATIVE_Z: u32 = 5u;
+
+// First word of this frame's shadow block, or `INVALID` when the frame
+// published none.
+//
+// The oracle branch (mode 2) publishes no rows and no block, so it is refused
+// before the header is read: its suffix is only the two execution tables.
+fn native_incident_shadow_block_base() -> u32 {
+    if evaluator_config.lighting_mode==2u {return INVALID;}
+    let base=native_incident_base();
+    let words=arrayLength(&execution_table);
+    if base>=words {return INVALID;}
+    if (execution_table[base+5u]&1u)==0u {return INVALID;}
+    let block=native_incident_area_base()+execution_table[base+4u]*28u;
+    // Header plus both tables must fit: a truncated block is a malformed
+    // publication, and reading past it would borrow the next frame's words.
+    if block>words||words-block<NATIVE_SHADOW_BLOCK_WORDS {return INVALID;}
+    // The block is self-describing, so a publisher from a different ABI is
+    // refused instead of being reinterpreted: word 0 is the whole extent, 2 the
+    // uniform words, 3 the matrix count and 4 the matrix words.
+    if execution_table[block]!=NATIVE_SHADOW_BLOCK_WORDS
+        ||execution_table[block+2u]!=NATIVE_SHADOW_UNIFORM_WORDS
+        ||execution_table[block+3u]!=NATIVE_SHADOW_MATRIX_COUNT
+        ||execution_table[block+4u]!=NATIVE_SHADOW_MATRIX_WORDS {return INVALID;}
+    return block;
+}
+
+fn native_incident_shadow_block_word(index:u32) -> u32 {
+    let block=native_incident_shadow_block_base();
+    if block==INVALID {return 0u;}
+    let word=block+NATIVE_SHADOW_BLOCK_HEADER_WORDS+index;
+    if word>=arrayLength(&execution_table) {return 0u;}
+    return execution_table[word];
+}
+
+// One word of the composite's `ShadowUniforms` block, or `0` outside it.
+fn native_incident_shadow_uniform_word(index:u32) -> u32 {
+    if index>=NATIVE_SHADOW_UNIFORM_WORDS {return 0u;}
+    return native_incident_shadow_block_word(index);
+}
+
+// One word of the `608`-word matrix table, or `0` outside it.
+fn native_incident_shadow_matrix_word(index:u32) -> u32 {
+    if index>=NATIVE_SHADOW_MATRIX_WORDS {return 0u;}
+    return native_incident_shadow_block_word(NATIVE_SHADOW_UNIFORM_WORDS+index);
+}
+
+// One atlas layer's `world-to-light-clip` matrix.
+//
+// Column-major: word `column*4 + row`, the order `to_cols_array` wrote
+// (`shadow_point::point_face_matrix`) and the order the caster pass uploads.
+// `bitcast<f32>` rather than an aligned load, because the table starts at an
+// arbitrary word offset inside a `u32` array.
+fn native_incident_shadow_matrix(layer:u32) -> mat4x4<f32> {
+    var matrix:mat4x4<f32>;
+    for (var column=0u;column<4u;column+=1u) {
+        for (var row=0u;row<4u;row+=1u) {
+            matrix[column][row]=bitcast<f32>(native_incident_shadow_matrix_word(
+                layer*NATIVE_SHADOW_MATRIX_WORDS_PER_LAYER+column*4u+row));
+        }
+    }
+    return matrix;
+}
+
+fn native_incident_shadow_uniform_f32(index:u32) -> f32 {
+    return bitcast<f32>(native_incident_shadow_uniform_word(index));
+}
 fn native_incident_lighting_is_valid() -> bool {
     let base=native_incident_base();let words=arrayLength(&execution_table);
     if base>words || words-base<24u {return false;}
@@ -915,7 +1046,215 @@ fn registered_light(lighting: RegisteredLightingContext, index: u32) -> Register
     }
     // Match Native's punctual convention: the published emitter visibility
     // is part of attenuation. It is not a newly traced per-hit shadow sample.
-    return RegisteredLight(direction,native_incident_vec3(b+4u)*attenuation*native_incident_f32(b+12u),1.0,1.0);
+    let illuminance=native_incident_vec3(b+4u)*attenuation*native_incident_f32(b+12u);
+    // The primary frame attenuates this same light with this frame's own shadow
+    // map, so the hit point has to see the same occlusion: a receiver the
+    // composite shadows must not keep a bright indirect bounce through it. The
+    // multiplier is applied to the emitter's illuminance like the published
+    // visibility is — scalar, never weighted into a sum — and `local` is the
+    // composite's punctual table index, which is what a shadow slot names.
+    let shadow=native_incident_shadow_punctual_visibility(lighting,local,b);
+    return RegisteredLight(direction,illuminance*shadow,1.0,1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Punctual shadow sampling.
+//
+// The arithmetic below is the composite's `shadow_spot_visibility` and
+// `shadow_point_visibility` (`shadow/composite.rs`), evaluated against a hit
+// point instead of a pixel: same cone gate, same range window, same normal
+// offset, the same `world-to-light-clip` projection with the y axis flipped, the
+// same slope-scaled depth bias and the same 3x3 comparison kernel. Any
+// divergence would make a shadow edge visible exactly where the indirect term
+// disagrees with the direct one.
+//
+// Every rejection returns 1.0 *before* the comparison sampler is touched, so a
+// hit point outside the emitter's cone, range or fit keeps the light it had
+// before this pass existed — and a frame with no shadow block never reads the
+// atlas at all.
+// ---------------------------------------------------------------------------
+fn native_incident_shadow_project(world_position:vec3<f32>,view_proj:mat4x4<f32>) -> vec3<f32> {
+    let clip=view_proj*vec4<f32>(world_position,1.0);
+    let ndc=clip.xyz*(1.0/clip.w);
+    // Clip-space y grows upward, shadow-map rows grow downward.
+    return vec3<f32>(ndc.x*0.5+0.5,0.5-ndc.y*0.5,ndc.z);
+}
+
+fn native_incident_shadow_compare(uv:vec2<f32>,layer:u32,depth:f32) -> f32 {
+    // `textureSampleCompareLevel` compares at mip 0 and needs no derivatives,
+    // which is what a compute pass requires; the implicit-level form is not
+    // allowed here.
+    return textureSampleCompareLevel(native_shadow_atlas,native_shadow_sampler,uv,i32(layer),depth);
+}
+
+fn native_incident_shadow_pcf(uv:vec2<f32>,layer:u32,depth:f32) -> f32 {
+    let resolution=max(native_incident_shadow_uniform_word(NATIVE_SHADOW_WORD_RESOLUTION),1u);
+    let texel=1.0/f32(resolution);
+    var sum=0.0;
+    for (var y=-NATIVE_SHADOW_PCF_RADIUS;y<=NATIVE_SHADOW_PCF_RADIUS;y+=1) {
+        for (var x=-NATIVE_SHADOW_PCF_RADIUS;x<=NATIVE_SHADOW_PCF_RADIUS;x+=1) {
+            sum=sum+native_incident_shadow_compare(
+                uv+vec2<f32>(f32(x),f32(y))*texel,layer,depth);
+        }
+    }
+    return sum/NATIVE_SHADOW_PCF_TAPS;
+}
+
+// Slope-scaled depth bias, in normalised depth like the composite's: a receiver
+// lit at grazing incidence spans more depth per texel. The floor on the cosine
+// is the composite's, so the two lanes cannot disagree by a bias step.
+fn native_incident_shadow_slope(ndotl_input:f32) -> f32 {
+    let ndotl=clamp(ndotl_input,0.0,1.0);
+    return sqrt(max(1.0-ndotl*ndotl,0.0))/max(ndotl,0.15);
+}
+
+fn native_incident_shadow_normal_offset(
+    world_position:vec3<f32>,
+    normal:vec3<f32>,
+    normal_bias:f32,
+) -> vec3<f32> {
+    if (native_incident_shadow_uniform_word(NATIVE_SHADOW_WORD_FLAGS)
+        &NATIVE_SHADOW_FLAG_NORMAL_OFFSET)==0u {return world_position;}
+    return world_position+normal*normal_bias;
+}
+
+fn native_incident_shadow_spot_slot(light_index:u32) -> i32 {
+    let flags=native_incident_shadow_uniform_word(NATIVE_SHADOW_WORD_FLAGS);
+    let count=(flags&NATIVE_SHADOW_SPOT_COUNT_MASK)>>NATIVE_SHADOW_SPOT_COUNT_SHIFT;
+    var slot=0u;
+    loop {
+        if slot>=count||slot>=NATIVE_SHADOW_SPOT_CAPACITY {return -1;}
+        let row=NATIVE_SHADOW_WORD_SPOTS+slot*NATIVE_SHADOW_SLOT_WORDS;
+        let enabled=native_incident_shadow_uniform_f32(row+2u);
+        if enabled>0.5&&native_incident_shadow_uniform_word(row)==light_index {return i32(slot);}
+        slot=slot+1u;
+    }
+    return -1;
+}
+
+fn native_incident_shadow_point_slot(light_index:u32) -> i32 {
+    let flags=native_incident_shadow_uniform_word(NATIVE_SHADOW_WORD_FLAGS);
+    let count=(flags&NATIVE_SHADOW_POINT_COUNT_MASK)>>NATIVE_SHADOW_POINT_COUNT_SHIFT;
+    var slot=0u;
+    loop {
+        if slot>=count||slot>=NATIVE_SHADOW_POINT_CAPACITY {return -1;}
+        let row=NATIVE_SHADOW_WORD_POINTS+slot*NATIVE_SHADOW_SLOT_WORDS;
+        let enabled=native_incident_shadow_uniform_f32(row+2u);
+        if enabled>0.5&&native_incident_shadow_uniform_word(row)==light_index {return i32(slot);}
+        slot=slot+1u;
+    }
+    return -1;
+}
+
+// The cube face that owns `offset`, the light-to-receiver vector.
+//
+// This is `CubeFace::of_direction` spelled out: the largest absolute component
+// wins and ties go to the earlier face in `CubeFace::ALL` order, which is why
+// every test is `>=` against the axis that precedes it. The composite picks the
+// face from the *biased* receiver for the same reason — the six faces partition
+// the sphere, so a receiver within one normal-bias of an edge stays inside the
+// face it is compared against.
+fn native_incident_shadow_face(offset:vec3<f32>) -> u32 {
+    let magnitude=abs(offset);
+    if magnitude.x>=magnitude.y&&magnitude.x>=magnitude.z {
+        return select(NATIVE_SHADOW_FACE_POSITIVE_X,NATIVE_SHADOW_FACE_NEGATIVE_X,offset.x<0.0);
+    }
+    if magnitude.y>=magnitude.z {
+        return select(NATIVE_SHADOW_FACE_POSITIVE_Y,NATIVE_SHADOW_FACE_NEGATIVE_Y,offset.y<0.0);
+    }
+    return select(NATIVE_SHADOW_FACE_POSITIVE_Z,NATIVE_SHADOW_FACE_NEGATIVE_Z,offset.z<0.0);
+}
+
+fn native_incident_shadow_spot_visibility(
+    light_index:u32,
+    world_position:vec3<f32>,
+    normal:vec3<f32>,
+    light_position:vec3<f32>,
+    light_range:f32,
+    spot_axis:vec3<f32>,
+) -> f32 {
+    let slot_index=native_incident_shadow_spot_slot(light_index);
+    if slot_index<0 {return 1.0;}
+    let row=NATIVE_SHADOW_WORD_SPOTS+u32(slot_index)*NATIVE_SHADOW_SLOT_WORDS;
+    let to_light=light_position-world_position;
+    let distance_squared=dot(to_light,to_light);
+    if !finite(distance_squared)||distance_squared<=1.0e-8 {return 1.0;}
+    let to_light_direction=to_light*inverseSqrt(distance_squared);
+    // The cone test is the emitter's own: outside the outer cone the light
+    // delivers exactly zero, so its map must not participate at all.
+    if dot(spot_axis,-to_light_direction)<native_incident_shadow_uniform_f32(row+3u) {return 1.0;}
+    if light_range>0.0&&distance_squared>=light_range*light_range {return 1.0;}
+    let layer=native_incident_shadow_uniform_word(row+1u);
+    let offset_position=native_incident_shadow_normal_offset(
+        world_position,normal,native_incident_shadow_uniform_f32(row+7u));
+    let uv_depth=native_incident_shadow_project(
+        offset_position,native_incident_shadow_matrix(layer));
+    if any(uv_depth<vec3<f32>(0.0))||any(uv_depth>vec3<f32>(1.0)) {
+        // Behind the near plane, past the far plane, or outside the fit's uv
+        // square: nothing was rendered there, so nothing is known.
+        return 1.0;
+    }
+    let depth=uv_depth.z-native_incident_shadow_uniform_f32(row+6u)
+        *(1.0+native_incident_shadow_slope(dot(normal,to_light_direction)));
+    return native_incident_shadow_pcf(uv_depth.xy,layer,depth);
+}
+
+fn native_incident_shadow_point_visibility(
+    light_index:u32,
+    world_position:vec3<f32>,
+    normal:vec3<f32>,
+    light_position:vec3<f32>,
+    light_range:f32,
+) -> f32 {
+    let slot_index=native_incident_shadow_point_slot(light_index);
+    if slot_index<0 {return 1.0;}
+    let row=NATIVE_SHADOW_WORD_POINTS+u32(slot_index)*NATIVE_SHADOW_SLOT_WORDS;
+    let to_light=light_position-world_position;
+    let distance_squared=dot(to_light,to_light);
+    if !finite(distance_squared)||distance_squared<=1.0e-8 {return 1.0;}
+    let to_light_direction=to_light*inverseSqrt(distance_squared);
+    // Past the range window the attenuation is exactly zero, so the map must not
+    // participate: return before any texel is read.
+    if light_range>0.0&&distance_squared>=light_range*light_range {return 1.0;}
+    let layer_base=native_incident_shadow_uniform_word(row+1u);
+    // Point slots are `light_index, layer_base, enabled, far, texel, depth_bias,
+    // normal_bias, reserved` — one word earlier for the last two than a spot
+    // slot, which spends a word on `cos_outer`.
+    let offset_position=native_incident_shadow_normal_offset(
+        world_position,normal,native_incident_shadow_uniform_f32(row+6u));
+    let face=native_incident_shadow_face(offset_position-light_position);
+    let layer=layer_base+face;
+    let uv_depth=native_incident_shadow_project(
+        offset_position,native_incident_shadow_matrix(layer));
+    if any(uv_depth<vec3<f32>(0.0))||any(uv_depth>vec3<f32>(1.0)) {return 1.0;}
+    let depth=uv_depth.z-native_incident_shadow_uniform_f32(row+5u)
+        *(1.0+native_incident_shadow_slope(dot(normal,to_light_direction)));
+    return native_incident_shadow_pcf(uv_depth.xy,layer,depth);
+}
+
+// Visibility of one punctual row's light at this hit point.
+//
+// `light_index` is the composite's punctual table index the row was packed
+// from and `row` is the row's first suffix word, so the emitter's position,
+// range, cone and axis are read from the same record the illuminance came from.
+fn native_incident_shadow_punctual_visibility(
+    lighting:RegisteredLightingContext,
+    light_index:u32,
+    row:u32,
+) -> f32 {
+    if native_incident_shadow_block_base()==INVALID {return 1.0;}
+    let light_position=native_incident_vec3(row);
+    let light_range=native_incident_f32(row+3u);
+    // The same word the composite branches on: a cone means a spot layer, a
+    // point light means a cube, and a light may own at most one of them.
+    if native_incident_f32(row+7u)!=0.0 {
+        return native_incident_shadow_spot_visibility(
+            light_index,lighting.world_position,lighting.frame.normal,
+            light_position,light_range,native_incident_vec3(row+8u));
+    }
+    return native_incident_shadow_point_visibility(
+        light_index,lighting.world_position,lighting.frame.normal,
+        light_position,light_range);
 }
 
 fn registered_area(lighting: RegisteredLightingContext, index: u32) -> RegisteredArea {

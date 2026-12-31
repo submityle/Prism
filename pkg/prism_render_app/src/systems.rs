@@ -762,11 +762,14 @@ pub(crate) fn execute_frame<I>(
             // (see `frame.rs`), so a hit point can be tested against the map the
             // composite is about to sample. A frame with no live map keeps the
             // historical suffix: publishing an empty block would claim a shadow
-            // capability the frame does not have.
-            match pass.shadow_texture {
-                Some(_) if pass.shadow_plan.is_active() => {
-                    evaluator.with_frame_shadow(pass.shadow_plan)
-                }
+            // capability the frame does not have. The atlas view and the plan
+            // are admitted together for the same reason — a block whose
+            // matrices address layers that were never rendered would shadow
+            // against whatever the atlas happened to hold.
+            match (pass.shadow_texture, lighting_gpu.shadow().atlas_view_and_sampler()) {
+                (Some(_), Some((atlas, sampler))) if pass.shadow_plan.is_active() => evaluator
+                    .with_frame_shadow(pass.shadow_plan)
+                    .with_shadow_atlas(atlas, sampler),
                 _ => evaluator,
             }
         })
