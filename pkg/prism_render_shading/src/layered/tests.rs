@@ -3035,3 +3035,62 @@ fn sheen_lobe_is_reciprocal_and_adds_no_cross_term_to_the_glint_mixture() {
         }
     }
 }
+
+/// Measures the shipped single-scatter collapse and a Kubelka-Munk two-flux
+/// slab against the random-walk reference.
+///
+/// This is an instrument, not a gate: it prints the numbers behind
+/// `docs/prism_material_pipeline_refactor_zh.md` §17.7.71. Run it with
+/// `cargo test -p prism_render_shading --lib probe_two_flux -- --ignored --nocapture`
+/// after touching either model or the reference walk.
+///
+/// It exists because the two-flux model is *much* closer in the transmitted
+/// share (0.037 vs the reference's 0.0365 at albedo 0.8, optical depth 5, where
+/// the collapse reports 0.80) but books a large share as *reflected*, and the
+/// layered transport has no medium-reflection outlet to send that energy to.
+/// Switching without that outlet would darken transmissive materials instead of
+/// conserving energy, so the probe keeps the comparison reproducible until the
+/// outlet exists.
+#[test]
+#[ignore = "measurement probe for the multi-scatter model choice, not a gate"]
+fn probe_two_flux_against_the_reference_walk() {
+    fn km(absorption: f32, scattering: f32, thickness: f32) -> (f32, f32) {
+        let sigma_t = absorption + scattering;
+        if sigma_t <= 0.0 {
+            return (0.0, 1.0);
+        }
+        let albedo = scattering / sigma_t;
+        if albedo >= 1.0 {
+            let sd = scattering * thickness;
+            return (sd / (1.0 + sd), 1.0 / (1.0 + sd));
+        }
+        let a_km = 1.0 / albedo;
+        let b = (a_km * a_km - 1.0).sqrt();
+        let sd = scattering * thickness;
+        let sh = (b * sd).sinh();
+        let ch = (b * sd).cosh();
+        let den = a_km * sh + b * ch;
+        (sh / den, b / den)
+    }
+    for albedo in [0.5f32, 0.8, 0.95] {
+        for sigma_t in [1.0f32, 3.0, 5.0] {
+            let sigma_s = albedo * sigma_t;
+            let sigma_a = sigma_t - sigma_s;
+            let thickness = 1.0;
+            let Some(transport) = reference_transmitted(sigma_a, sigma_s, thickness, 20_000) else {
+                eprintln!("[flux] skip a={albedo} tau={sigma_t}");
+                continue;
+            };
+            let model = super::medium_collapse([sigma_a; 3], sigma_s, thickness, 1.0, false)[0];
+            let (km_r, km_t) = km(sigma_a, sigma_s, thickness);
+            eprintln!(
+                "[flux] a={albedo:.2} tau={sigma_t:.1} ref_t={:.5} ref_r={:.5} model_t={:.5} km_t={:.5} km_r={:.5}",
+                transport.transmitted.x,
+                transport.reflected.x,
+                model,
+                km_t,
+                km_r
+            );
+        }
+    }
+}
