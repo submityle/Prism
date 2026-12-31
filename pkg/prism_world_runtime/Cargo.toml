@@ -16,6 +16,7 @@ prism_world_residency = { path = "../prism_world_residency" }
 prism_asset = { path = "../prism_asset", optional = true }
 prism_asset_container = { path = "../prism_asset_container", optional = true }
 prism_world_terrain = { path = "../prism_world_terrain", optional = true, default-features = false, features = ["scatter"] }
+prism_world_sim = { path = "../prism_world_sim", optional = true, default-features = false }
 prism_tasks = { path = "../prism_tasks", optional = true, default-features = false, features = ["std"] }
 prism_world_gpu = { path = "../prism_world_gpu", optional = true, default-features = false }
 prism_ecs = { path = "../prism_ecs", optional = true, default-features = false }
@@ -62,6 +63,12 @@ world_frame = ["streaming_tick", "dep:prism_scene", "dep:prism_world_frame"]
 # grid into a recorded load demand. Off by default because it pulls the terrain
 # crate into a crate that otherwise only needs world and IO.
 nav_host = ["dep:prism_world_terrain"]
+# Carries the world simulation's per-cell erosion and deposition into the terrain
+# heightfield edit transaction: samples are snapped to lattice indices, merged per
+# sample, written through `prepare_sample_writes`/`apply` and reported with the
+# terrain edit path's five invalidation lists. Off by default because it pulls both
+# the terrain and the simulation crate into a crate that otherwise needs neither.
+carve_bridge = ["dep:prism_world_terrain", "dep:prism_world_sim"]
 
 [[test]]
 name = "cell_payload_zero_copy"

@@ -150,6 +150,8 @@ mod scatter_persist_tests;
 mod asset_container_cell_io;
 #[cfg(feature = "asset_container")]
 mod asset_container_provider;
+#[cfg(feature = "carve_bridge")]
+mod carve_bridge;
 #[cfg(feature = "std")]
 mod file_provider;
 #[cfg(feature = "gpu_proxy")]
@@ -173,6 +175,16 @@ mod reactor_cell_io;
 mod residency_proxy_host;
 #[cfg(feature = "std")]
 mod scheduled_io;
+#[cfg(feature = "carve_bridge")]
+pub use carve_bridge::{
+    apply_carve_bridge, carves_from_tick, lattice_sample_index, lattice_sample_owners,
+    prepare_carve_bridge, revert_carve_bridge, CarveBridgeCommit, CarveBridgeConfig,
+    CarveBridgeError, CarveBridgeInvalidation, CarveBridgeLimits, CarveBridgePlan,
+    CarveBridgePolicy, CarveBridgeRevert, CarveBridgeStats, CarveCellLayout, CarveSampleBatch,
+    SampleOwners, SurfaceDelta, SurfaceDeltaKind, CARVE_BRIDGE_CELL_BYTES, CARVE_BRIDGE_CELL_WORK,
+    CARVE_BRIDGE_FIXED_BYTES, CARVE_BRIDGE_SAMPLE_BYTES, CARVE_BRIDGE_SAMPLE_WORK,
+    CARVE_BRIDGE_VERSION, CARVE_BRIDGE_WRITE_BYTES, CARVE_BRIDGE_WRITE_WORK,
+};
 #[cfg(feature = "streaming_tick")]
 pub use hlod_tick_host::{
     HlodHostConfig, HlodHostError, HlodHostFailure, HlodHostFrame, HlodHostLoad, HlodTickHost,
@@ -224,6 +236,9 @@ pub use world_frame_streaming::{
 
 #[cfg(all(test, feature = "asset_container"))]
 mod asset_container_provider_tests;
+#[cfg(all(test, feature = "carve_bridge"))]
+#[path = "../text/unit/carve_bridge.rs"]
+mod carve_bridge_tests;
 #[cfg(all(test, feature = "std"))]
 mod file_provider_tests;
 #[cfg(all(test, feature = "gpu_proxy"))]
