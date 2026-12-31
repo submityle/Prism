@@ -4795,3 +4795,26 @@ Charlie Λ 掠射低估，`sheen_directional_albedo` 用 clamp 收口）。因�
 
 * 本轮没有改任何容差；唯一的物理近似选择是“只缩放前向份额”，依据写进 §17.7.77.1 的实测表。
 * `g < 0` 保持不缩放是有意的：identity 在该区间已经足够近，缩放会显著变差；这条限制已写进文档。
+
+## 8.95 2026-12-31 L33 光谱采样的非负基
+
+8.95.1 结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p prism_render_material --lib` | **1158 passed / 0 failed** |
+| `cargo test -p prism_render_shading --lib layered` | **79 passed / 0 failed / 2 ignored** |
+| `cargo test -p prism_render_shading --lib spectral` | 5 passed / 0 failed |
+| `spectral_film_basis_fit_reproduces_the_shipped_constants` | 拟合逐位复现四个波长，权重量纲 `1e-6` 内一致、全非负、每通道和为 1，薄膜集最差 `<= 0.065` |
+| `photopic_bake_is_the_documented_recipe` | 旧 photopic 配方（含负权重）逐位钉住，`wavelength_from_cdf` 反演一致 |
+| `film_spectrum_selector_changes_the_number` | `cos = 0.6` 分离度 `0.0855`；断言的“每角 `> 0.05`、最差与最好之间至少一处 `> 0.10`”成立 |
+| `spectral_filmed_stacks_validate_and_stay_inside_the_budget` | 发射寄存器改用 `spectral_film_basis_fit()` 期望值后通过 |
+| `physical_gpu_spectral_filmed_layers_match_cpu_sampler` | **1 passed / 181.37 s**，`tested=4 max_abs=0.000712 max_rel=0.000655` |
+| GPU 分离度打印 | `coarse_film separation=0.109538`、`strong_dispersion_film separation=1.806174` |
+| 探针（已删除）| `photopic signed 0.080684`、`photopic riemann+ 0.111178`、`quad-460-670 riemann+ 0.083262`、贪心非负基 **`0.062391`** |
+
+8.95.2 说明
+
+* 本轮唯一的行为性改动是把 shipped 基从“photopic 分位 + 有符号白校准权重”换成“拟合的非负凸组合”。生成器、寄存器布局、`FilmSpectrum` 语义都没有变，所以 GPU 对拍只是数值重跑。
+* 没有调任何容差来掩盖差异：`film_spectrum_selector_changes_the_number` 的阈值下调是因为**物理分离度确实变小**（非负基更接近三通道平均），原因写在断言注释与 §17.7.78.6。
+* 探针在提交前删除，两张表（候选集、贪心过程）作为 §17.7.78.2 / §17.7.78.3 的记录保留；`spectral_film_basis_fit` 本身承担了“可重生成”的职责，比探针更严格。
