@@ -1288,3 +1288,46 @@ atlas 再翻一倍。
 §34 写的 GI 击点阴影现在可以动工了：层带与 uniform 尺寸已定稿（1232 字节、38 层），
 面索引与逆投影也已在架构 crate 里。仍然要解决的还是那两条非局部问题——
 history 失效签名，以及"每击点每灯一次采样"的预算（只对 cull token 表里的最近 N 盏做）。
+
+## §36 GI 击点阴影：数据层已落库，采样与失效待做（2026-12-31）
+
+### 36.1 已落库的部分
+
+`659cb6aa6b feat(lighting): publish the shadow tables in the incident suffix`：执行表后缀的
+header word 5 变成 flags（bit0 = 带阴影块），块自描述长度后跟 308 个 uniform word 与
+608 个矩阵 word（列主序 `mat4x4`，按层索引，**world-to-light-clip**，不是已求逆的矩阵）。
+
+- 无阴影时 flags 为 0，发布字节与历史布局**逐字节相同**——由
+  `incident_shadow_absent_publication_is_byte_identical_to_the_historical_layout`
+  对着手写的旧布局向量钉住，而不是对着新加的 helper。
+- 反向读取器 `read_shadow_block` 用与 shader `native_incident_area_base` 同一套算法
+  从 header 现算块起点，所以两侧不可能对"块从哪开始"有分歧；它也拒绝更长的切片
+  （后缀是执行表最后一段），不静默裁剪。
+- 拒绝全部具名且 fail-closed：字节长度、layer_count、每组 base+count（点光按 **6 面**
+  折算占位）、矩阵非有限、flags/块保留位非 0、截断、块自描述长度不自洽。
+
+### 36.2 为什么必须走后缀而不是新绑定
+
+evaluator 的 storage buffer 用量：group 0 两个（trace hits、evaluations）+ group 1 五个
+（headers/parameters/texture rows/VT page table/VT config）+ group 2 一个（执行表）= **8**，
+正好是可移植下限；带 light tree 时是 9（§16.6 的门控就是为这条）。
+再加一个 storage buffer 会在可移植适配器上直接建不出 pipeline layout。
+
+采样资源侧反而宽松：evaluator 目前只用 1 张采样纹理（VT 页表的 `D2Array`）与 1 个过滤
+采样器，上限各 16，所以阴影 atlas 作为 `texture_depth_2d_array` + `sampler_comparison`
+再加两个是可行的。深度采样要用 `textureSampleCompareLevel`（显式 LOD 0），compute
+阶段不能用带隐式导数的 `textureSampleCompare`。
+
+### 36.3 还缺的两步（都不是纯加代码）
+
+1. **生产接线**：`ShadowFramePlan → ShadowPublication` 的转换要落在
+   `lighting_trace_gpu.rs`/`systems.rs`（数据层刻意只收窄结构，不收 plan）。前置是确认
+   阴影 pass 在 GI trace 之前、且 atlas 句柄能从 `systems.rs` 传到 `LightingTraceInputs`；
+   如果顺序不成立，这不是"改个参数"能解决的，需要改帧图。
+2. **shader 解码与采样**：`native_incident_lighting_is_valid` 目前仍要求 header word 5..7
+   为 0（所以生产路径继续走无阴影发布），要先把它改成"flags 只允许 bit0"，再加
+   `native_incident_shadow_block_base()` 与逐灯采样——点光要按面选层并做 6 面里的
+   逆投影，聚光/区域光按各自槽位的层。
+3. **history 失效**：遮挡关系变化不会改 `radiance_revision`，所以要给
+   `HistoryEpochs` 加一个遮挡 epoch（阴影槽位分配变化、caster 集合变化、atlas 重建）。
+   否则移动遮挡体会在若干帧里留下旧 GI（§34 就写了这条）。
