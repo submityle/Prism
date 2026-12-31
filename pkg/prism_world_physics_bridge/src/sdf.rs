@@ -85,6 +85,15 @@ pub use broad_phase::{
     SdfBroadPhase, SdfBroadPhaseCandidate, SdfBroadPhaseCell, SdfBroadPhaseConfig,
     SdfBroadPhaseError, SdfBroadPhaseLimits, SdfBroadPhaseReport, SdfBroadPhaseSphere,
 };
+mod hydrodynamics;
+pub use hydrodynamics::{
+    SdfHydroBody, SdfHydroBodyState, SdfHydroChannel, SdfHydroConfig, SdfHydroError,
+    SdfHydroImmersion, SdfHydroReport, SdfHydroSample, SdfHydroSurface, SDF_HYDRO_MAX_ABS_COORD_MM,
+    SDF_HYDRO_MAX_ABS_VELOCITY_MM_S, SDF_HYDRO_MAX_AREA_MM2, SDF_HYDRO_MAX_DENSITY_KG_M3,
+    SDF_HYDRO_MAX_DT_US, SDF_HYDRO_MAX_GRAVITY_MM_S2, SDF_HYDRO_MAX_HEIGHT_MM,
+    SDF_HYDRO_MAX_MASS_G, SDF_HYDRO_MM_PER_M, SDF_HYDRO_Q16_ONE, SDF_HYDRO_US_PER_S,
+    SDF_HYDRO_WATER_DENSITY_KG_M3, SDF_HYDRO_WORK_PER_BODY, SDF_HYDRO_WORK_PER_SAMPLE,
+};
 mod rebake;
 pub use rebake::{
     SdfRebakeError, SdfRebakeLimits, SdfRebakePoint, SdfRebakeRegion, SdfRebakeReport,
