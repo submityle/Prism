@@ -501,6 +501,10 @@ fn relative_spin(a: Body, b: Body, t: vec3<f32>) -> f32 {
 // alone; the solve below then only has to make the relative velocity at the
 // anchors zero.
 fn solve_joint(j: u32) {
+    solve_joint_scaled(j, relaxation_of(joints[j]));
+}
+
+fn solve_joint_scaled(j: u32, relax: f32) {
     let joint = joints[j];
     let a = bodies[joint.ab.x];
     let b = bodies[joint.ab.y];
@@ -518,7 +522,6 @@ fn solve_joint(j: u32) {
     let relative = arm_velocity(a, ra) - arm_velocity(b, rb);
     let inv_k = point_block_inverse(a, b, ra, rb);
     let delta = -(inv_k * relative);
-    let relax = relaxation_of(joint);
     // A joint between two frozen bodies has no mass; a joint with mass but a
     // singular block (a lever arm that gives no purchase on any axis) would
     // otherwise emit NaN.
@@ -740,13 +743,20 @@ fn joint_solve(@builtin(global_invocation_id) gid: vec3<u32>) {
 // `joint_project`, and it is the same projection the biased iterations run: the
 // solved constraint is a velocity, and re-solving it against the corrected pose
 // is what removes the velocity the pose change exposed.
+//
+// Unlike the velocity iterations this pass applies the full correction rather
+// than `relaxation_of`, exactly as the contact relax pass does: it is the last
+// thing to touch the velocity this substep, nothing re-solves after it, so
+// under-relaxing here would leave `1 - 1/fanout` of the residual velocity - and
+// of the warm-started impulse that produced it - to persist into the next
+// substep, where the warm start would replay it again.
 @compute @workgroup_size(64)
 fn joint_relax(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = gid.x;
     if (j >= params.counts.x) {
         return;
     }
-    solve_joint(j);
+    solve_joint_scaled(j, 1.0);
 }
 
 // ---------------------------------------------------------------------------

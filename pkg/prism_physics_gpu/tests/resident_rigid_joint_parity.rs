@@ -279,14 +279,19 @@ impl Twin {
             let warm = self.warm_start_rows();
             self.apply_rows(warm);
             for _ in 0..self.velocity_iterations {
-                let rows = self.solve_rows();
+                let rows = self.solve_rows(false);
                 self.apply_rows(rows);
             }
             self.integrate_positions();
             let projection = self.project_rows();
             self.apply_position_rows(projection);
             for _ in 0..self.relax_iterations {
-                let rows = self.solve_rows();
+                // The relax pass applies the full correction, exactly as the
+                // contact relax pass does: it is the last thing to touch the
+                // velocity this substep, so under-relaxing it would leave
+                // `1 - 1/fanout` of the residual (and of the warm-started
+                // impulse that produced it) to survive into the next substep.
+                let rows = self.solve_rows(true);
                 self.apply_rows(rows);
             }
         }
@@ -374,7 +379,7 @@ impl Twin {
         column
     }
 
-    fn solve_rows(&mut self) -> Vec<Row> {
+    fn solve_rows(&mut self, full_relax: bool) -> Vec<Row> {
         let mut rows = Vec::with_capacity(self.joints.len() * 6);
         let bodies = &self.bodies;
         for joint in &mut self.joints {
@@ -395,7 +400,7 @@ impl Twin {
                 joint.accumulated_angular = Vec3::ZERO;
                 continue;
             }
-            let relax = 1.0 / joint.fanout;
+            let relax = if full_relax { 1.0 } else { 1.0 / joint.fanout };
             let relaxed = delta * relax;
             joint.accumulated += relaxed;
             rows.push(Row::at_anchors(joint.a, joint.b, Vec3::new(relaxed.x, 0.0, 0.0), ra, rb));
