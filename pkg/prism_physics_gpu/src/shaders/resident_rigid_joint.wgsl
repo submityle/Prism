@@ -47,6 +47,11 @@ const MAX_RECOVERY_SPEED: f32 = 3.0;
 const MAX_ROWS: u32 = 8u;
 const POINT_ROWS: u32 = 3u;
 
+const JOINT_KIND_BALL: u32 = 0u;
+const JOINT_KIND_REVOLUTE: u32 = 1u;
+const JOINT_FLAG_LIMIT: u32 = 1u;
+const JOINT_FLAG_MOTOR: u32 = 2u;
+
 const SHAPE_SPHERE: u32 = 0u;
 const SHAPE_BOX: u32 = 1u;
 const SHAPE_HALFSPACE: u32 = 2u;
@@ -238,11 +243,16 @@ fn body_fanout(index: u32) -> u32 {
 // Per-body joint-row incidence: count, scan (host records it), fill, sort
 // ---------------------------------------------------------------------------
 
-// Rows this joint contributes. The point constraint is three rows today; the
-// angular rows added by the limits and motor extend this, and every pass sizes
-// itself from this one function.
+// Rows this joint contributes to the per-body incidence table. Every joint
+// reserves the full set rather than only the rows its kind uses: the table is
+// sized once at construction from `MAX_ROWS` per slot, the passes that fill it
+// would otherwise need one branch per kind, and the surplus rows are zeroed
+// impulses the gather adds and discards. A ball joint therefore carries five
+// unused rows per body; at the capacities this stage is built for that is a few
+// hundred kilobytes, and a uniform table keeps the fill and gather passes free
+// of kind-dependent control flow.
 fn row_count(joint: Joint) -> u32 {
-    return POINT_ROWS;
+    return MAX_ROWS;
 }
 
 // Clears the per-body row histogram, its fill cursors and the fanout, for
@@ -368,7 +378,25 @@ fn joint_warm_start(@builtin(global_invocation_id) gid: vec3<u32>) {
     write_row(j, 0u, vec3<f32>(accumulated.linear.x, 0.0, 0.0), ra, rb);
     write_row(j, 1u, vec3<f32>(0.0, accumulated.linear.y, 0.0), ra, rb);
     write_row(j, 2u, vec3<f32>(0.0, 0.0, accumulated.linear.z), ra, rb);
-    clear_upper_rows(j);
+    if (joint.ab.z == JOINT_KIND_REVOLUTE) {
+        let axis = hinge_axis(joint, a);
+        write_torque_row(j, 3u, accumulated.angular.x * hinge_tangent(axis, false));
+        write_torque_row(j, 4u, accumulated.angular.y * hinge_tangent(axis, true));
+    }
+    // The stop cancel and the motor are not warm started: a stop is a unilateral
+    // constraint that must not push when it is not violated, and a drive that
+    // replayed last substep's effort would inject momentum it did not earn.
+    clear_rows(j, 5u);
+}
+
+// A row that carries a pure torque: no linear impulse, and the same torque on
+// both bodies so the gather's standard `+torque_a` / `-torque_b` yields
+// `+inv_inertia_a * torque` on a and the opposite on b.
+fn write_torque_row(j: u32, row: u32, torque: vec3<f32>) {
+    let slot = j * MAX_ROWS + row;
+    joint_pairs[slot].p = vec4<f32>(0.0);
+    joint_pairs[slot].torque_a = vec4<f32>(torque, 0.0);
+    joint_pairs[slot].torque_b = vec4<f32>(torque, 0.0);
 }
 
 fn write_row(j: u32, row: u32, impulse: vec3<f32>, ra: vec3<f32>, rb: vec3<f32>) {
@@ -378,12 +406,83 @@ fn write_row(j: u32, row: u32, impulse: vec3<f32>, ra: vec3<f32>, rb: vec3<f32>)
     joint_pairs[slot].torque_b = vec4<f32>(cross(rb, impulse), 0.0);
 }
 
-// Zeroes the rows this joint does not use, so a row that was active in an
-// earlier iteration cannot be applied again.
-fn clear_upper_rows(j: u32) {
-    for (var r = POINT_ROWS; r < MAX_ROWS; r = r + 1u) {
+// Zeroes rows `from` and up, so a row the producing pass did not write cannot be
+// applied with a value left over from an earlier pass. Rows carry per-pass
+// meaning: the same row index is a velocity impulse in `joint_solve` and a pose
+// correction in `joint_project`, which is safe only because each pass writes
+// every row it uses and clears the rest.
+fn clear_rows(j: u32, first: u32) {
+    for (var r = first; r < MAX_ROWS; r = r + 1u) {
         joint_pairs[j * MAX_ROWS + r] = Impulse();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Angular rows: hinge basis, stops, motor
+// ---------------------------------------------------------------------------
+
+// How far body b has turned away from its construction pose relative to body a,
+// as a quaternion in body a's frame. The hinge angle and the ball cone are both
+// read off this one quantity, so a joint whose bodies were authored in different
+// orientations still measures zero at construction.
+fn relative_deviation(joint: Joint, a: Body, b: Body) -> vec4<f32> {
+    let rest = q_mul(q_conj(joint.rest_a), joint.rest_b);
+    let now = q_mul(q_conj(a.rot), b.rot);
+    return q_mul(q_conj(rest), now);
+}
+
+// Two deterministic directions spanning the plane normal to `axis`. The helper
+// axis is the world axis least aligned with the hinge, so the pair never
+// degenerates; the choice is a pure function of the hinge direction, so every
+// work-item derives the same basis.
+fn hinge_tangent(axis: vec3<f32>, second: bool) -> vec3<f32> {
+    var helper = vec3<f32>(0.0, 0.0, 1.0);
+    if (abs(axis.z) > 0.9) {
+        helper = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    let t0 = normalize(cross(helper, axis));
+    if (!second) {
+        return t0;
+    }
+    return cross(axis, t0);
+}
+
+// The hinge direction in world space, from body a's authored axis.
+fn hinge_axis(joint: Joint, a: Body) -> vec3<f32> {
+    return normalize(q_rot(a.rot, joint.axis_a.xyz));
+}
+
+// The hinge angle: the signed rotation of b relative to a about the hinge
+// direction, zero at construction, in `(-pi, pi]`.
+fn hinge_angle(joint: Joint, a: Body, b: Body) -> f32 {
+    let deviation = relative_deviation(joint, a, b);
+    return 2.0 * atan2(dot(deviation.xyz, normalize(joint.axis_a.xyz)), deviation.w);
+}
+
+// The ball joint's cone: the total angle b has swung away from its construction
+// pose relative to a, always non-negative. This bounds swing and twist together,
+// which is stricter than a swing-only cone but is the one scalar a ball joint
+// can bound without a second authored axis.
+fn cone_angle(joint: Joint, a: Body, b: Body) -> f32 {
+    let deviation = relative_deviation(joint, a, b);
+    return 2.0 * atan2(length(deviation.xyz), abs(deviation.w));
+}
+
+// How much relative angular velocity one unit of torque buys about `t`: the
+// angular analogue of `effective_inverse_mass`, returned already inverted so the
+// callers multiply by the velocity error.
+fn angular_inverse_mass(a: Body, b: Body, t: vec3<f32>) -> f32 {
+    let k = dot(t, inv_inertia_apply(a, t) + inv_inertia_apply(b, t));
+    if (!(k > 1e-9)) {
+        return 0.0;
+    }
+    return 1.0 / k;
+}
+
+// The signed rotation rate of b relative to a about `t`, the derivative the
+// hinge rows and the stop cancel drive to zero.
+fn relative_spin(a: Body, b: Body, t: vec3<f32>) -> f32 {
+    return dot(a.ang.xyz - b.ang.xyz, t);
 }
 
 // ---------------------------------------------------------------------------
@@ -419,24 +518,98 @@ fn solve_joint(j: u32) {
     let relative = arm_velocity(a, ra) - arm_velocity(b, rb);
     let inv_k = point_block_inverse(a, b, ra, rb);
     let delta = -(inv_k * relative);
+    let relax = relaxation_of(joint);
     // A joint between two frozen bodies has no mass; a joint with mass but a
     // singular block (a lever arm that gives no purchase on any axis) would
     // otherwise emit NaN.
     if (!any(delta != delta) && length(delta) < 1e30) {
-        let relaxed = delta * relaxation_of(joint);
+        let relaxed = delta * relax;
         accumulated.linear = vec4<f32>(accumulated.linear.xyz + relaxed, 0.0);
-        joint_impulses[j] = accumulated;
         write_row(j, 0u, vec3<f32>(relaxed.x, 0.0, 0.0), ra, rb);
         write_row(j, 1u, vec3<f32>(0.0, relaxed.y, 0.0), ra, rb);
         write_row(j, 2u, vec3<f32>(0.0, 0.0, relaxed.z), ra, rb);
     } else {
+        accumulated = JointImpulse();
         for (var r = 0u; r < MAX_ROWS; r = r + 1u) {
             joint_pairs[j * MAX_ROWS + r] = Impulse();
         }
-        accumulated = JointImpulse();
         joint_impulses[j] = accumulated;
+        return;
     }
-    clear_upper_rows(j);
+    // Angular rows. A revolute joint removes the two rotation axes normal to its
+    // hinge, so it drives the relative spin about each of them to zero and
+    // leaves the spin about the hinge free; a ball joint leaves every axis free.
+    var angular = accumulated.angular;
+    let is_revolute = joint.ab.z == JOINT_KIND_REVOLUTE;
+    var axis = vec3<f32>(0.0);
+    if (is_revolute) {
+        axis = hinge_axis(joint, a);
+        let t0 = hinge_tangent(axis, false);
+        let t1 = hinge_tangent(axis, true);
+        let c0 = -relative_spin(a, b, t0) * angular_inverse_mass(a, b, t0) * relax;
+        let c1 = -relative_spin(a, b, t1) * angular_inverse_mass(a, b, t1) * relax;
+        write_torque_row(j, 3u, c0 * t0);
+        write_torque_row(j, 4u, c1 * t1);
+        angular.x = angular.x + c0;
+        angular.y = angular.y + c1;
+    } else {
+        write_torque_row(j, 3u, vec3<f32>(0.0));
+        write_torque_row(j, 4u, vec3<f32>(0.0));
+    }
+
+    // The stop and the motor both act about a single direction: the hinge for a
+    // revolute joint, the current swing axis for a ball cone.
+    var axis_of_action = axis;
+    var lower = -3e38;
+    var upper = 3e38;
+    var driven = is_revolute;
+    if (is_revolute) {
+        if ((joint.ab.w & JOINT_FLAG_LIMIT) != 0u) {
+            lower = joint.limit.x;
+            upper = joint.limit.y;
+        }
+    } else if ((joint.ab.w & JOINT_FLAG_LIMIT) != 0u) {
+        let deviation = relative_deviation(joint, a, b);
+        let swing = length(deviation.xyz);
+        if (swing > 1e-6) {
+            axis_of_action = normalize(q_rot(a.rot, deviation.xyz / swing));
+            lower = 0.0;
+            upper = joint.limit.z;
+            driven = true;
+        }
+    }
+    if (driven) {
+        let angle = select(cone_angle(joint, a, b), hinge_angle(joint, a, b), is_revolute);
+        // Positive means b is turning away from a about the action axis.
+        let spin = -relative_spin(a, b, axis_of_action);
+        // A stop is unilateral: it cancels the spin that drives deeper into it
+        // and does nothing otherwise. Cancelling the velocity rather than
+        // projecting the angle is what keeps the stop from pumping energy in:
+        // the pose correction below moves no velocity, and this row only ever
+        // removes velocity that points into the stop.
+        var stop = 0.0;
+        if ((angle >= upper && spin > 0.0) || (angle <= lower && spin < 0.0)) {
+            stop = spin * angular_inverse_mass(a, b, axis_of_action);
+        }
+        write_torque_row(j, 5u, stop * axis_of_action);
+    } else {
+        write_torque_row(j, 5u, vec3<f32>(0.0));
+    }
+    // The motor is a bounded drive: it asks for the velocity that reaches the
+    // target and applies at most the effort the author allowed for one substep.
+    // Feeding a stop does not fight it, because the stop row above is solved in
+    // the same iteration and only removes what points into the stop.
+    if (is_revolute && (joint.ab.w & JOINT_FLAG_MOTOR) != 0u) {
+        let current = -relative_spin(a, b, axis);
+        let request = -(joint.motor.x - current) * angular_inverse_mass(a, b, axis);
+        let effort = max(0.0, joint.motor.y) * params.info.y;
+        let drive = clamp(request, -effort, effort) * relax;
+        write_torque_row(j, 6u, drive * axis);
+    } else {
+        write_torque_row(j, 6u, vec3<f32>(0.0));
+    }
+    accumulated.angular = angular;
+    joint_impulses[j] = accumulated;
 }
 
 // The inverse of the point constraint's 3x3 effective-mass block: how much
@@ -485,8 +658,61 @@ fn joint_project(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var r = 0u; r < MAX_ROWS; r = r + 1u) {
             joint_pairs[j * MAX_ROWS + r] = Impulse();
         }
+        return;
     }
-    clear_upper_rows(j);
+
+    // Angular pose correction, the position-level counterpart of the angular
+    // rows: realign a drifted hinge, then pull a stop that was overshot back onto
+    // its limit. Neither touches a velocity, so neither can add kinetic energy.
+    let is_revolute = joint.ab.z == JOINT_KIND_REVOLUTE;
+    if (is_revolute) {
+        let axis_a = hinge_axis(joint, a);
+        let axis_b = normalize(q_rot(b.rot, joint.axis_b.xyz));
+        let alignment = cross(axis_b, axis_a);
+        let swing = length(alignment);
+        var realign = vec3<f32>(0.0);
+        if (swing > 1e-7) {
+            let angle = atan2(swing, dot(axis_b, axis_a));
+            let direction = alignment / swing;
+            realign = -angle * angular_inverse_mass(a, b, direction) * direction;
+        }
+        write_torque_row(j, 3u, realign * params.info.x);
+    } else {
+        write_torque_row(j, 3u, vec3<f32>(0.0));
+    }
+
+    var action_axis = vec3<f32>(0.0);
+    var lower = -3e38;
+    var upper = 3e38;
+    var bounded = false;
+    if (is_revolute && (joint.ab.w & JOINT_FLAG_LIMIT) != 0u) {
+        action_axis = hinge_axis(joint, a);
+        lower = joint.limit.x;
+        upper = joint.limit.y;
+        bounded = true;
+    } else if (!is_revolute && (joint.ab.w & JOINT_FLAG_LIMIT) != 0u) {
+        let deviation = relative_deviation(joint, a, b);
+        let swing_length = length(deviation.xyz);
+        if (swing_length > 1e-6) {
+            action_axis = normalize(q_rot(a.rot, deviation.xyz / swing_length));
+            lower = 0.0;
+            upper = joint.limit.z;
+            bounded = true;
+        }
+    }
+    if (bounded) {
+        let angle = select(cone_angle(joint, a, b), hinge_angle(joint, a, b), is_revolute);
+        let clamped = clamp(angle, lower, upper);
+        let overshoot = clamped - angle;
+        write_torque_row(
+            j,
+            4u,
+            -overshoot * angular_inverse_mass(a, b, action_axis) * params.info.x * action_axis,
+        );
+    } else {
+        write_torque_row(j, 4u, vec3<f32>(0.0));
+    }
+    clear_rows(j, 5u);
 }
 
 // Under-relaxes a joint that shares a body with other joints: the delta was

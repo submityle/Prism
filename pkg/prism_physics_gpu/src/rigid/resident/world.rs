@@ -929,7 +929,9 @@ impl GpuResidentRigidWorld {
                 joint_row_capacity,
                 JOINT_ROWS,
             ],
-            info: [1.0, 0.0, 0.0, 0.0],
+            // x the fraction of the pose error one projection removes, y the
+            // substep duration the motor's effort cap is expressed against.
+            info: [1.0, config.substep(), 0.0, 0.0],
         };
         let joint_params = buffer::uniform(&device, "resident-rigid-joint-params", &joint_params_value);
         let joint_rows = buffer::storage_rw_zeroed(
